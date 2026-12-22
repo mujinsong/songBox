@@ -28,9 +28,10 @@
   - `memory_reservation_for_growth(0)`
   从而在 `vm.overcommit_memory = 0` 的默认 Linux 内核限制下安全运行池化分配器，避免 `ENOMEM`。
 - **热页常驻、64 分片表、无锁亲和调度与 1-Call MMIO 快路径**：
-  - `envs` 拆分为 **64 分片** `RwLock<HashMap<...>>`（`(env_id as usize) & 63`），`snapshots` 拆分为 **16 分片**（`(snap_id as usize) & 15`）；`create_envs` 与 `fork_n` 先按分片分桶再按序加锁批量写入，消除大批量创建时的全局写锁竞争。
+  - `envs` 拆分为 **64 分片** `RwLock<HashMap<...>>`（`(env_id as usize) & 63`），`snapshots` 拆分为 **16 分片**（`(snap_id as usize) & 15`）；`create_envs`、`fork_n` 与 `remove_envs` 均先按分片分桶再按序加锁批量操作，`remove_snapshot` 支持多轮 RL 扁平内存回收。
   - `WorkerPoolQueue` 使用 `slot_busy: Box<[AtomicBool]>` + `waiters: AtomicUsize` + `SeqCst` fence/Condvar 兜底：优先尝试当前 `rayon::current_thread_index() % n` 无锁借用，再从 `preferred_env_id % n` 环形扫描；`step_batch` 单元素路径直接内联执行，避免 Rayon 唤醒抖动。
-  - `HotWorker` 实例化时探测 `guest_alloc(8) == IN_BUF_BASE (0x0040)`：命中 SongBox 静态 MMIO 协议且载荷 `<= 16,320 B` 时，宿主直接写入 `0x0040` 并将 `guest_alloc + guest_step + guest_free` 3 次跨边界调用压缩为 **1 次 Wasm 调用**。
+  - `HotWorker` 实例化时探测 `guest_alloc(8) == IN_BUF_BASE (0x0040)`：命中 SongBox 静态 MMIO 协议且载荷 `<= 16,320 B` 时，宿主直接写入 `0x0040` 并将 `guest_alloc + guest_step + guest_free` 3 次跨边界调用压缩为 **1 次 Wasm 调用**；Guest 侧 `write_bytes_prefix_to_mem` 与 `read_bytes_from_mem` 采用 **4 字节字对齐 `mem_store32`/`mem_load32` 展开循环**。
+  - `evaluate()` 在单次 `HotWorker` 借用内融合 `guest_verify` + 按需 `guest_canonical_state`，非 Trap 返回后调用 `invalidate_heap_pin()` 仅失效堆区指针并保留 `0x0000..0x10000` 全零 MMIO 前缀指针（`ZERO_CHUNK_4K` / `ZERO_PAGE_64K`），减半后续恢复拷贝量。
   - 配合 `loaded_small_ptrs` / `loaded_page_ptrs` 跳过未变块拷贝，并以 `zero_dirty_mmio()` 仅清零控制头与本步触碰的输入/输出区（仅在触发宿主总线回调时才擦除 `0x4000..0x8000`），规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与整页 `memset` 开销。
 - **零双层 JSON 的原生 PyO3 对象与 GIL 释放**：`crates/songbox-py/src/lib.rs` 直接暴露 `#[pyclass]` 的 `StepOutcome` / `EvalOutcome`（`.response` / `.report` 通过 `OnceLock<Py<PyAny>>` 按需惰性解析），并在 `reset_batch`、`step_batch`、`fork_n`、`state_hash_batch`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)` 交由 Rust Rayon 线程池多核并行执行。
 
@@ -44,7 +45,7 @@
      - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，同样支持前导零页直跳，并与 `ZERO_PAGE_64K` 和父快照比对后复用 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
   2. `globals`：全部可变 Wasm Globals 镜像值（`I32` / `I64` / `F32` / `F64`）。
   3. `HostCtx`：宿主侧逻辑时钟、`ChaCha8Rng` 随机流内部状态、`Arc<BTreeMap>` CoW 虚拟文件系统、语义 HTTP 桩及事务 Outbox 游标。
-- **按需惰性 $O(1)$ 状态去重与事务回滚**：`TripletSnapshot` 使用 `OnceLock<[u8; 32]>` 惰性缓存 `canonical_state_hash` 与 `raw_memory_hash`（默认 `eager_state_hash = false`，避免每步二次调用 `guest_canonical_state()`）。显式调用 `state_hash()` 或并行 `state_hash_batch()` 时计算一次 **BLAKE3** 摘要并缓存，剥离读操作顺序与分配器空闲链表历史噪声，供图结构 RL（MCTS / GiGPO）精确去重；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
+- **按需惰性 $O(1)$ 状态去重与二进制 `SBFK` v1 编码**：`guest_canonical_state()` 通过 `Buffer` 输出定长前缀分帧二进制（头 `"SBFK" + v1`，`write_int_le` / `write_int64_le` / `write_string_utf16le`），彻底消除 `Json` AST 堆分配与浮点转十进制开销（`canonical_state_json()` 保留用于调试与纯单元测试）。`TripletSnapshot` 使用 `OnceLock<[u8; 32]>` 惰性缓存 `canonical_state_hash` 与 `raw_memory_hash`（默认 `eager_state_hash = false`），冷态批量 `state_hash_batch()` 实测 **206k hashes/s**，缓存态读取达 **1.06M hashes/s**；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
 
 ### 2.3 确定性虚拟宿主总线与同内存双层判题
 
@@ -74,7 +75,7 @@
   1. `consume_fuel(true)`：每步精确指令步数计费，死循环在 `OutOfFuel` 时安全 Trap。
   2. `epoch_interruption(true)`：后台 1 ms 定时器线程驱动墙钟超时 `EpochTimeout`。
   3. `StoreLimitsBuilder::new().memory_size(...)`：线性内存页硬上限拦截内存炸弹。
-- **OpenTelemetry 与轨迹导出**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（Trace + Metrics：steps、fuel、traps、compliance pruned、latency histogram），并维护环形 `TrajectoryRecord` 缓冲区导出 JSONL。
+- **OpenTelemetry、$O(1)$ 轨迹环与 MCP 技能缓存**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（Trace + Metrics：steps、fuel、traps、compliance pruned、latency histogram），使用 `VecDeque` 环形 `TrajectoryRecord` 缓冲区实现 $O(1)$ `pop_front` / `push_back` 并导出 JSONL；`SandboxPool::handle_mcp_rpc` 缓存已解析的 `Arc<SkillPackage>` 避免每次 RPC 重复读盘；Python SDK 在 `sdk/python/songbox/rl.py` 提供 `GRPOGroupRunner`（支持 `cleanup_branches=True` / `cleanup_group()`）与 `VectorSandboxEnv` 向量化适配器，C-ABI 与 Go SDK 全量对齐 `ForkN` / `EvaluateBatch` / `RegisterHTTPStub` / `SnapshotStats` / `RemoveEnv(s)` / `RemoveSnapshot`。
 
 ---
 
@@ -118,5 +119,4 @@
 - **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server 以及 OpenTelemetry SDK + JSONL 轨迹导出。
 - **后续性能优化方向**：
   - 按需扩展标准 Wasm Component Model / WIT 适配器以对接更多生态组件。
-  - 引入基于 `guest_canonical_state` 二进制编码（如 MessagePack / 定长字段）的哈希快路径，进一步降低冷态首次计算 `state_hash_batch()` 的开销。
-  - 探索将 `finrisk_env` 热点批处理与 RL 框架（如 veRL / OpenRLHF）直接集成的端到端示例。
+  - 探索将 `VectorSandboxEnv` / `GRPOGroupRunner` 直接对接 veRL / OpenRLHF 分布式训练脚本的端到端示例。

@@ -121,9 +121,8 @@ pub fn guest_verify(_ptr : Int32, _len : Int32) -> Int32 {
 ///|
 #export_name("guest_canonical_state")
 pub fn guest_canonical_state() -> Int32 {
-  let json_str = match env_ref.val {
-    Some(s) => s.canonical_state_json().stringify()
-    None => "{}"
+  match env_ref.val {
+    Some(s) => @sdk.write_output_bytes(@sdk.STATUS_OK, s.encode_canonical_bytes())
+    None => @sdk.write_output_bytes(@sdk.STATUS_OK, b"")
   }
-  @sdk.write_output_utf8(@sdk.STATUS_OK, json_str)
 }

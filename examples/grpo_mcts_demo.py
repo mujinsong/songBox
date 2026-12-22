@@ -6,7 +6,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from songbox import CodeModeEngine, GRPOGroupRunner, SandboxPool
+from songbox import CodeModeEngine, GRPOGroupRunner, SandboxPool, VectorSandboxEnv
 
 ROOT = Path(__file__).resolve().parents[1]
 WASM_PATH = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
@@ -81,15 +81,34 @@ def main() -> None:
             max_turns=6,
             branch_seed_offset=None,  # zero-copy identical seed for max state dedup
             fuel_budget=250_000,
+            cleanup_branches=True,  # flat O(1) memory across multi-epoch RL loops
         )
-        print("[1/2] GRPO Group Rollout Complete")
+        m_after = pool.pool_metrics()
+        print("[1/3] GRPO Group Rollout Complete (with flat-memory cleanup)")
         print(f"      parent_snapshot={group.parent_snapshot_id}, branches={len(group.branch_ids)}")
         print(f"      rewards={group.rewards}")
         print(f"      advantages={[round(a, 3) for a in group.advantages]}")
         print(
             f"      pruned={sum(group.pruned_mask)}/{len(group.branch_ids)}, "
             f"steps_executed={group.steps_executed}, steps_saved={group.steps_saved_by_pruning}, "
-            f"unique_terminal_states={group.unique_terminal_states}"
+            f"unique_terminal_states={group.unique_terminal_states}, "
+            f"live_envs_after_cleanup={m_after['live_envs']}, stored_snapshots={m_after['stored_snapshots']}"
+        )
+
+        # 2b. VectorSandboxEnv (Gymnasium / veRL-style vectorized adapter)
+        vec = VectorSandboxEnv(pool, num_envs=2, base_seed=500, max_turns=4)
+        _obs, _info = vec.reset()
+        _, vec_rewards, vec_term, vec_trunc, _ = vec.step(
+            [
+                {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+                {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},
+            ]
+        )
+        reclaimed = vec.close()
+        print("[2/3] VectorSandboxEnv Step & Close Complete")
+        print(
+            f"      rewards={vec_rewards}, terminated={vec_term}, truncated={vec_trunc}, "
+            f"reclaimed_envs={reclaimed}"
         )
 
         # 3. Code Mode 4-step static self-healing + pooled `.cwasm` JIT skill promotion.
@@ -116,14 +135,14 @@ pub fn skill_run(seed : Int32) -> Int32 {
                 param=42,
             )
             exec2 = cm.run_script_jit(fixed, param=99)
-            print("[2/2] Code Mode Self-Healing & JIT Promotion Complete")
+            print("[3/3] Code Mode Self-Healing & JIT Promotion Complete")
             print(f"      check_rounds={len(history)}, distilled_prompt={history[0].compact_prompt}")
             print(
                 f"      cold_compile={exec1.compile_ms:.1f}ms (ret={exec1.return_value}), "
                 f"cached_jit={exec2.exec_us}us (cache_hit={exec2.cache_hit}, ret={exec2.return_value})"
             )
         else:
-            print("[2/2] Skipping Code Mode JIT demo (local moon binary not found)")
+            print("[3/3] Skipping Code Mode JIT demo (local moon binary not found)")
 
 
 if __name__ == "__main__":

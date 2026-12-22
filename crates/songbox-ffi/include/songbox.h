@@ -40,6 +40,9 @@ uint64_t songbox_snapshot(SongBoxPool* pool, uint64_t env_id);
 /* Forks a new env from snapshot_id (pass has_seed_offset=0 for O(1) CoW Arc fork); returns env ID (0 on error). */
 uint64_t songbox_fork(SongBoxPool* pool, uint64_t snapshot_id, int32_t has_seed_offset, uint64_t seed_offset);
 
+/* Forks `count` new envs from snapshot_id; returns JSON array of env IDs. */
+char* songbox_fork_n(SongBoxPool* pool, uint64_t snapshot_id, uint64_t count, int32_t has_seed_offset, uint64_t seed_offset);
+
 /* Rolls back env_id to snapshot_id. Returns 0 on success, -1 on error. */
 int32_t songbox_rollback(SongBoxPool* pool, uint64_t env_id, uint64_t snapshot_id);
 
@@ -51,6 +54,24 @@ char* songbox_state_hash_batch(SongBoxPool* pool, const char* env_ids_json);
 
 /* Runs co-located guest_verify; returns EvalOutcome JSON. */
 char* songbox_evaluate(SongBoxPool* pool, uint64_t env_id);
+
+/* Runs co-located guest_verify across a batch of env IDs in parallel; returns JSON array of EvalOutcome. */
+char* songbox_evaluate_batch(SongBoxPool* pool, const char* env_ids_json);
+
+/* Registers a semantic HTTP stub response. Returns 0 on success, -1 on error. */
+int32_t songbox_register_http_stub(SongBoxPool* pool, const char* endpoint, const char* query_json, const char* response_json);
+
+/* Returns snapshot CoW memory stats JSON {"logical_bytes", "stored_bytes", "reused_pages", "is_cow_tier"}. */
+char* songbox_snapshot_stats(SongBoxPool* pool, uint64_t snapshot_id);
+
+/* Removes one environment. Returns 1 if removed, 0 if not found, -1 on error. */
+int32_t songbox_remove_env(SongBoxPool* pool, uint64_t env_id);
+
+/* Removes a batch of environments. Returns count removed (>= 0), or -1 on error. */
+int64_t songbox_remove_envs(SongBoxPool* pool, const char* env_ids_json);
+
+/* Removes one snapshot. Returns 1 if removed, 0 if not found, -1 on error. */
+int32_t songbox_remove_snapshot(SongBoxPool* pool, uint64_t snapshot_id);
 
 /* Exports MCP tool list JSON from a SKILL.md directory. */
 char* songbox_export_mcp_tools(const char* skill_dir);

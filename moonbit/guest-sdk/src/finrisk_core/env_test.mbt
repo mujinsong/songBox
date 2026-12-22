@@ -229,3 +229,22 @@ test "canonical_state_invariant_to_readonly_lookup_ordering" {
 
   assert_eq(a.canonical_state_json().stringify(), b.canonical_state_json().stringify())
 }
+
+///|
+test "binary_canonical_bytes_invariant_and_distinct" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let a = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(a.step(@finrisk_core.AgentAction::LookupCustomer(user_id="USR-1001"), 100L, 0UL, fx))
+  ignore(a.step(@finrisk_core.AgentAction::VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 200L, 0UL, fx))
+
+  let b = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(b.step(@finrisk_core.AgentAction::VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 200L, 0UL, fx))
+  ignore(b.step(@finrisk_core.AgentAction::LookupCustomer(user_id="USR-1001"), 300L, 0UL, fx))
+
+  let ba = a.encode_canonical_bytes()
+  let bb = b.encode_canonical_bytes()
+  assert_eq(ba, bb)
+
+  ignore(b.step(@finrisk_core.AgentAction::RunAmlRiskScan(account_id="ACC-1001"), 400L, 0UL, fx))
+  assert_not_eq(ba, b.encode_canonical_bytes())
+}

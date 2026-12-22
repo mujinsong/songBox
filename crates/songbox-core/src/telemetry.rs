@@ -5,6 +5,7 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::TracerProvider;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -63,7 +64,7 @@ pub struct TelemetryHub {
     max_memory_watermark_bytes: AtomicU64,
     worker_hot_hits: AtomicU64,
     worker_hot_misses: AtomicU64,
-    trajectories: Mutex<Vec<TrajectoryRecord>>,
+    trajectories: Mutex<VecDeque<TrajectoryRecord>>,
     max_trajectory_records: usize,
 }
 
@@ -99,7 +100,7 @@ impl TelemetryHub {
             max_memory_watermark_bytes: AtomicU64::new(0),
             worker_hot_hits: AtomicU64::new(0),
             worker_hot_misses: AtomicU64::new(0),
-            trajectories: Mutex::new(Vec::with_capacity(max_trajectory_records.min(1024))),
+            trajectories: Mutex::new(VecDeque::with_capacity(max_trajectory_records.min(1024))),
             max_trajectory_records,
         }
     }
@@ -174,9 +175,9 @@ impl TelemetryHub {
         if self.max_trajectory_records > 0 {
             let mut guard = self.trajectories.lock();
             if guard.len() >= self.max_trajectory_records {
-                guard.remove(0);
+                guard.pop_front();
             }
-            guard.push(rec);
+            guard.push_back(rec);
         }
     }
 
@@ -227,7 +228,7 @@ impl TelemetryHub {
     }
 
     pub fn drain_trajectories(&self) -> Vec<TrajectoryRecord> {
-        std::mem::take(&mut *self.trajectories.lock())
+        self.trajectories.lock().drain(..).collect()
     }
 
     pub fn export_trajectories_jsonl(&self, path: impl AsRef<Path>) -> std::io::Result<usize> {

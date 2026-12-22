@@ -288,8 +288,12 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     grpo_fork_ms = (time.perf_counter() - t_grpo) * 1000.0
     grpo_per_fork_us = (grpo_fork_ms * 1000.0) / len(grpo_branch_ids)
 
-    # 4. Lazy OnceLock BLAKE3 state_hash(): populate once, then measure O(1) cached read throughput
+    # 4. Lazy OnceLock BLAKE3 state_hash(): measure cold binary batch hash + O(1) cached reads
+    t_cold_hash = time.perf_counter()
     _ = pool.state_hash_batch(env_ids)
+    cold_hash_ms = (time.perf_counter() - t_cold_hash) * 1000.0
+    cold_hashes_per_sec = len(env_ids) / max(cold_hash_ms / 1000.0, 1e-9)
+
     t_hash = time.perf_counter()
     _hashes = [pool.state_hash(eid) for eid in env_ids]
     hash_ms = (time.perf_counter() - t_hash) * 1000.0
@@ -375,6 +379,7 @@ pub fn skill_run(seed : Int32) -> Int32 {
         "grpo_fork_8000_ms": round(grpo_fork_ms, 2),
         "grpo_fork_avg_us": round(grpo_per_fork_us, 3),
         "state_hash_per_sec": round(hashes_per_sec, 1),
+        "state_hash_cold_batch_per_sec": round(cold_hashes_per_sec, 1),
         "state_hash_dedup_hit_rate": round(dedup_hit_rate_turn4, 4),
         "compliance_pruned_branches": pruned_branches,
         "compliance_candidate_branches": n_candidates,

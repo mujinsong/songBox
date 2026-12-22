@@ -116,3 +116,25 @@ pub fn ComplianceDFA::canonical_json(self : ComplianceDFA) -> Json {
     "violations": Json::array(vs),
   }
 }
+
+///|
+pub fn ComplianceDFA::encode_canonical_into(
+  self : ComplianceDFA,
+  buf : Buffer,
+) -> Unit {
+  let ms = self.milestones.copy()
+  ms.sort()
+  buf.write_int_le(ms.length())
+  for m in ms {
+    write_str_framed(buf, m)
+  }
+  buf.write_byte(if self.poisoned { b'\x01' } else { b'\x00' })
+  buf.write_int_le(self.violations.length())
+  for v in self.violations {
+    write_str_framed(buf, v.rule_id)
+    write_str_framed(buf, v.severity)
+    buf.write_int_le(v.step_idx)
+    write_str_framed(buf, v.action)
+    write_str_framed(buf, v.reason)
+  }
+}

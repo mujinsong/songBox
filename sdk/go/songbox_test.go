@@ -23,6 +23,14 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	}
 	defer pool.Close()
 
+	if err := pool.RegisterHTTPStub(
+		"/risk/detail",
+		`{"tier":"gold","account_id":"ACC-1001"}`,
+		`{"risk_tier":"low","flag":"go_parity"}`,
+	); err != nil {
+		t.Fatalf("RegisterHTTPStub failed: %v", err)
+	}
+
 	envs, err := pool.CreateEnvs(2, 42, "{}")
 	if err != nil || len(envs) != 2 {
 		t.Fatalf("CreateEnvs failed: %v %v", envs, err)
@@ -109,5 +117,54 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	res := rpc["result"].(map[string]any)
 	if res["isError"] != false {
 		t.Fatalf("unexpected MCP error: %s", rpcResp)
+	}
+
+	// Verify ForkN, EvaluateBatch, SnapshotStats, RemoveEnvs & RemoveSnapshot parity.
+	siblings, err := pool.ForkN(snap, 3, &offset)
+	if err != nil || len(siblings) != 3 {
+		t.Fatalf("ForkN failed: %v %v", siblings, err)
+	}
+	detailOut, err := pool.StepTransactional(siblings[0], `{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}`, 0)
+	if err != nil || detailOut.Status != 0 {
+		t.Fatalf("get_account_risk_detail failed: %v %+v", err, detailOut)
+	}
+	var detailBody map[string]any
+	if err := json.Unmarshal([]byte(detailOut.ResponseJSON), &detailBody); err != nil {
+		t.Fatalf("detail json invalid: %v", err)
+	}
+	dataMap := detailBody["data"].(map[string]any)
+	stubMap := dataMap["risk_stub"].(map[string]any)
+	if stubMap["flag"] != "go_parity" {
+		t.Fatalf("expected stub flag go_parity, got %s", detailOut.ResponseJSON)
+	}
+	evals, err := pool.EvaluateBatch(siblings)
+	if err != nil || len(evals) != 3 {
+		t.Fatalf("EvaluateBatch failed: %v %v", evals, err)
+	}
+	stats, err := pool.SnapshotStats(snap)
+	if err != nil || stats.LogicalBytes == 0 {
+		t.Fatalf("SnapshotStats failed: %v %+v", err, stats)
+	}
+	removed, err := pool.RemoveEnvs(siblings)
+	if err != nil || removed != 3 {
+		t.Fatalf("RemoveEnvs failed: removed=%d err=%v", removed, err)
+	}
+	snapRemoved, err := pool.RemoveSnapshot(snap)
+	if err != nil || !snapRemoved {
+		t.Fatalf("RemoveSnapshot failed: removed=%v err=%v", snapRemoved, err)
+	}
+	metricsRaw, err := pool.MetricsJSON()
+	if err != nil {
+		t.Fatalf("MetricsJSON failed: %v", err)
+	}
+	var metrics map[string]any
+	if err := json.Unmarshal([]byte(metricsRaw), &metrics); err != nil {
+		t.Fatalf("MetricsJSON unmarshal failed: %v", err)
+	}
+	if int(metrics["live_envs"].(float64)) != 3 {
+		t.Fatalf("expected 3 live_envs after RemoveEnvs, got %v", metrics["live_envs"])
+	}
+	if int(metrics["stored_snapshots"].(float64)) != 0 {
+		t.Fatalf("expected 0 stored_snapshots after RemoveSnapshot, got %v", metrics["stored_snapshots"])
 	}
 }

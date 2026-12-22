@@ -571,6 +571,46 @@ impl HotWorker {
         self.dirty_high_water = self.memory.data_size(&self.store);
     }
 
+    /// Invalidates heap pinning after a non-trapping read-only scratch call (`guest_verify` /
+    /// `guest_canonical_state`) while preserving the known-zero `0x0000..0x10000` MMIO prefix
+    /// pointers so the next restore skips copying the zero MMIO page.
+    pub fn invalidate_heap_pin(&mut self) {
+        self.pinned_env_id = None;
+        self.pinned_generation = 0;
+        let mem_len = self.memory.data_size(&self.store);
+        if self.uses_static_mmio_in_buf && mem_len >= MMIO_SCRATCH_END {
+            debug_assert!(self.memory.data(&self.store)[..MMIO_SCRATCH_END]
+                .iter()
+                .all(|&b| b == 0));
+            if mem_len <= crate::snapshot::SMALL_SNAPSHOT_THRESHOLD_BYTES {
+                let total_chunks = mem_len / crate::snapshot::SMALL_CHUNK_SIZE;
+                let zero_chunks =
+                    (MMIO_SCRATCH_END / crate::snapshot::SMALL_CHUNK_SIZE).min(total_chunks);
+                self.loaded_page_ptrs.clear();
+                self.loaded_small_ptrs.clear();
+                self.loaded_small_ptrs.resize(total_chunks, 0);
+                let zptr = crate::snapshot::zero_chunk_4k_ptr();
+                for slot in &mut self.loaded_small_ptrs[..zero_chunks] {
+                    *slot = zptr;
+                }
+            } else {
+                let total_pages = mem_len / crate::snapshot::WASM_PAGE_SIZE;
+                let zero_pages =
+                    (MMIO_SCRATCH_END / crate::snapshot::WASM_PAGE_SIZE).min(total_pages);
+                self.loaded_small_ptrs.clear();
+                self.loaded_page_ptrs.clear();
+                self.loaded_page_ptrs.resize(total_pages, 0);
+                let zptr = crate::snapshot::zero_page_64k_ptr();
+                for slot in &mut self.loaded_page_ptrs[..zero_pages] {
+                    *slot = zptr;
+                }
+            }
+            self.dirty_high_water = mem_len;
+        } else {
+            self.invalidate_pin();
+        }
+    }
+
     fn read_mmio_output(&self) -> (i32, String, bool, usize, usize) {
         let data = self.memory.data(&self.store);
         if data.len() < HDR_END {
@@ -604,23 +644,23 @@ impl HotWorker {
         )
     }
 
-    fn read_canonical_guest_state(&mut self) -> Vec<u8> {
+    fn read_canonical_guest_state(&mut self) -> Option<Vec<u8>> {
         if self.fn_canonical.is_none() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         self.clear_loaded_ptrs();
         let _ = self.store.set_fuel(1_000_000);
         self.store.set_epoch_deadline(50);
         let Some(ref fn_canon) = self.fn_canonical else {
-            return Vec::new();
+            return Some(Vec::new());
         };
         if fn_canon.call(&mut self.store, ()).is_err() {
-            return Vec::new();
+            return None;
         }
         let (bytes, out_ptr, out_len) = {
             let data = self.memory.data(&self.store);
             if data.len() < HDR_END {
-                return Vec::new();
+                return None;
             }
             let read_u32 = |off: usize| -> u32 {
                 u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
@@ -629,20 +669,27 @@ impl HotWorker {
             let out_len = read_u32(HDR_OUT_LEN) as usize;
             let bytes = match out_ptr.checked_add(out_len) {
                 Some(end) if end <= data.len() => data[out_ptr..end].to_vec(),
-                _ => Vec::new(),
+                _ => return None,
             };
             (bytes, out_ptr, out_len)
         };
         self.zero_dirty_mmio(0, 0, out_ptr, out_len);
-        bytes
+        Some(bytes)
     }
 
-    /// Computes canonical guest JSON on demand when `state_hash()` is called on an uncached snapshot.
-    /// Invalidates the worker pin afterward because `guest_canonical_state` may allocate scratch objects.
+    /// Computes canonical guest state bytes on demand when `state_hash()` is called on an uncached snapshot.
+    /// Preserves known-zero MMIO prefix pointers on success while invalidating heap pinning.
     pub fn compute_canonical_guest_state(&mut self) -> Vec<u8> {
-        let bytes = self.read_canonical_guest_state();
-        self.invalidate_pin();
-        bytes
+        match self.read_canonical_guest_state() {
+            Some(bytes) => {
+                self.invalidate_heap_pin();
+                bytes
+            }
+            None => {
+                self.invalidate_pin();
+                Vec::new()
+            }
+        }
     }
 
     pub fn init_fresh(
@@ -686,6 +733,7 @@ impl HotWorker {
         &mut self,
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
+        need_canonical_state: bool,
     ) -> Result<WorkerExecResult> {
         let res = self.exec_with_payload(
             CallKind::Verify,
@@ -695,9 +743,26 @@ impl HotWorker {
             false,
             false,
         );
-        // Temporary Perceus allocations during `guest_verify` must not leave stale pinned state.
-        self.invalidate_pin();
-        res
+        // Temporary Perceus allocations during `guest_verify` must not leave stale pinned heap state,
+        // while keeping known-zero MMIO prefix pointers intact on clean non-trapping returns.
+        match res {
+            Ok(mut exec) if exec.trap_kind.is_none() => {
+                if need_canonical_state {
+                    if let Some(bytes) = self.read_canonical_guest_state() {
+                        exec.canonical_guest_json = Some(bytes);
+                    } else {
+                        self.invalidate_pin();
+                        return Ok(exec);
+                    }
+                }
+                self.invalidate_heap_pin();
+                Ok(exec)
+            }
+            other => {
+                self.invalidate_pin();
+                other
+            }
+        }
     }
 
     fn exec_with_payload(
@@ -803,7 +868,7 @@ impl HotWorker {
         self.zero_dirty_mmio(ptr, encoded.len(), out_ptr, out_len);
 
         let canonical_guest_json = if eager_state_hash {
-            Some(self.read_canonical_guest_state())
+            self.read_canonical_guest_state()
         } else {
             None
         };

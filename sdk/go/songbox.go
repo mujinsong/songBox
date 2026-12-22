@@ -53,6 +53,14 @@ type EvalOutcome struct {
 	StateHashHex string `json:"state_hash_hex"`
 }
 
+// SnapshotStats reports adaptive CoW memory deduplication metrics for one snapshot.
+type SnapshotStats struct {
+	LogicalBytes int  `json:"logical_bytes"`
+	StoredBytes  int  `json:"stored_bytes"`
+	ReusedPages  int  `json:"reused_pages"`
+	IsCowTier    bool `json:"is_cow_tier"`
+}
+
 // Pool wraps a native Rust + Wasmtime SandboxPool handle.
 type Pool struct {
 	ptr *C.SongBoxPool
@@ -201,6 +209,25 @@ func (p *Pool) Fork(snapshotID uint64, seedOffset *uint64) (uint64, error) {
 	return id, nil
 }
 
+// ForkN spawns `count` sibling environments from a snapshot ID in one call.
+func (p *Pool) ForkN(snapshotID uint64, count uint64, seedOffset *uint64) ([]uint64, error) {
+	hasOffset := C.int32_t(0)
+	offset := C.uint64_t(0)
+	if seedOffset != nil {
+		hasOffset = 1
+		offset = C.uint64_t(*seedOffset)
+	}
+	raw := C.songbox_fork_n(p.ptr, C.uint64_t(snapshotID), C.uint64_t(count), hasOffset, offset)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var ids []uint64
+	if err := json.Unmarshal([]byte(takeCString(raw)), &ids); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 // Rollback restores an environment to a previously captured snapshot.
 func (p *Pool) Rollback(envID uint64, snapshotID uint64) error {
 	rc := C.songbox_rollback(p.ptr, C.uint64_t(envID), C.uint64_t(snapshotID))
@@ -246,6 +273,80 @@ func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
 		return EvalOutcome{}, err
 	}
 	return out, nil
+}
+
+// EvaluateBatch runs co-located guest_verify across multiple environments in parallel.
+func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
+	idsB, _ := json.Marshal(envIDs)
+	cIDs := C.CString(string(idsB))
+	defer C.free(unsafe.Pointer(cIDs))
+	raw := C.songbox_evaluate_batch(p.ptr, cIDs)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []EvalOutcome
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RegisterHTTPStub registers a semantic HTTP stub response on the deterministic host bus.
+func (p *Pool) RegisterHTTPStub(endpoint string, queryJSON string, responseJSON string) error {
+	cEp := C.CString(endpoint)
+	cQuery := C.CString(queryJSON)
+	cResp := C.CString(responseJSON)
+	defer C.free(unsafe.Pointer(cEp))
+	defer C.free(unsafe.Pointer(cQuery))
+	defer C.free(unsafe.Pointer(cResp))
+	rc := C.songbox_register_http_stub(p.ptr, cEp, cQuery, cResp)
+	if rc != 0 {
+		return lastError()
+	}
+	return nil
+}
+
+// SnapshotStats returns adaptive CoW memory deduplication metrics for a snapshot ID.
+func (p *Pool) SnapshotStats(snapshotID uint64) (SnapshotStats, error) {
+	raw := C.songbox_snapshot_stats(p.ptr, C.uint64_t(snapshotID))
+	if raw == nil {
+		return SnapshotStats{}, lastError()
+	}
+	var st SnapshotStats
+	if err := json.Unmarshal([]byte(takeCString(raw)), &st); err != nil {
+		return SnapshotStats{}, err
+	}
+	return st, nil
+}
+
+// RemoveEnv releases one environment handle from the sharded pool table.
+func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
+	rc := C.songbox_remove_env(p.ptr, C.uint64_t(envID))
+	if rc < 0 {
+		return false, lastError()
+	}
+	return rc == 1, nil
+}
+
+// RemoveEnvs releases a batch of environment handles in shard-grouped order.
+func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
+	idsB, _ := json.Marshal(envIDs)
+	cIDs := C.CString(string(idsB))
+	defer C.free(unsafe.Pointer(cIDs))
+	n := int64(C.songbox_remove_envs(p.ptr, cIDs))
+	if n < 0 {
+		return 0, lastError()
+	}
+	return n, nil
+}
+
+// RemoveSnapshot releases a stored snapshot handle from the sharded snapshot table.
+func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
+	rc := C.songbox_remove_snapshot(p.ptr, C.uint64_t(snapshotID))
+	if rc < 0 {
+		return false, lastError()
+	}
+	return rc == 1, nil
 }
 
 // ExportMCPTools extracts MCP tool definitions from a SKILL.md directory.

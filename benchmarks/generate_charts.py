@@ -155,7 +155,7 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
 
 - **10,000-Env Spawn Time** (`.cwasm` mmap + CoW `Arc` template fork): **{sb["create_10k_ms"]:.2f} ms**
 - **5-Turn Vectorized Rollout** (`{sb["rollout_total_steps"]:,}` stateful tool transitions): **{sb["rollout_wall_sec"]:.3f} s** (`p50 = {sb["step_p50_us"]:.1f} us`, `p99 = {sb["step_p99_us"]:.1f} us`)
-- **O(1) BLAKE3 `state_hash()` Throughput**: **{sb["state_hash_per_sec"]:,.0f} hashes/s** (Turn-4 post-unfreeze dedup hit rate **`{sb["state_hash_dedup_hit_rate"]*100:.2f}%`** across 10,000 identical business states)
+- **O(1) BLAKE3 `state_hash()` Throughput**: **{sb["state_hash_per_sec"]:,.0f} hashes/s** cached / **{sb.get("state_hash_cold_batch_per_sec", 0.0):,.0f} hashes/s** cold binary batch (Turn-4 post-unfreeze dedup hit rate **`{sb["state_hash_dedup_hit_rate"]*100:.2f}%`** across 10,000 identical business states)
 - **ComplianceDFA Early Branch Pruning**: Pruned **{sb["compliance_pruned_branches"]}/{sb["compliance_candidate_branches"]}** non-compliant branches at Turn 1, saving **{sb["compliance_steps_saved_pct"]:.2f}%** of wasted environment transitions.
 
 ## 3. Methodology & Reproducibility

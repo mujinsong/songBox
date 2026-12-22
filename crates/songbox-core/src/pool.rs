@@ -204,6 +204,7 @@ pub struct SandboxPool {
     rayon_pool: rayon::ThreadPool,
     envs: Box<[RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>; ENV_SHARDS]>,
     snapshots: Box<[RwLock<HashMap<u64, Arc<TripletSnapshot>>>; SNAP_SHARDS]>,
+    skill_cache: RwLock<HashMap<PathBuf, Arc<crate::mcp_bridge::SkillPackage>>>,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
     policy: Arc<CapabilityPolicy>,
     next_env_id: AtomicU64,
@@ -274,6 +275,7 @@ impl SandboxPool {
             rayon_pool,
             envs: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
             snapshots: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
+            skill_cache: RwLock::new(HashMap::new()),
             http_stubs: RwLock::new(http_stubs),
             policy,
             next_env_id: AtomicU64::new(1),
@@ -781,6 +783,7 @@ impl SandboxPool {
             let env = env_arc.lock();
             (Arc::clone(&env.state), env.generation)
         };
+        let cached_hash = snap.canonical_state_hash.get().copied();
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
         if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
@@ -792,11 +795,20 @@ impl SandboxPool {
         let exec = w.call_verify(
             self.config.default_fuel_budget,
             self.config.default_epoch_deadline_ms,
+            cached_hash.is_none(),
         )?;
         drop(w);
         drop(lease);
 
-        let state_hash_hex = self.state_hash_hex(env_id)?;
+        let state_hash_hex = if let Some(h) = cached_hash {
+            hex_hash(&h)
+        } else if let Some(ref canon) = exec.canonical_guest_json {
+            let h = TripletSnapshot::compute_canonical_state_hash(canon, &snap.host_ctx);
+            let _ = snap.canonical_state_hash.set(h);
+            hex_hash(&h)
+        } else {
+            self.state_hash_hex(env_id)?
+        };
         self.telemetry.record_verify();
         Ok(EvalOutcome {
             env_id,
@@ -909,8 +921,68 @@ impl SandboxPool {
         }
     }
 
+    pub fn load_skill_package(
+        &self,
+        skill_dir: impl AsRef<Path>,
+    ) -> Result<Arc<crate::mcp_bridge::SkillPackage>> {
+        let key = skill_dir.as_ref().to_path_buf();
+        if let Some(pkg) = self.skill_cache.read().get(&key).cloned() {
+            return Ok(pkg);
+        }
+        let loaded = Arc::new(crate::mcp_bridge::SkillPackage::load_from_dir(&key)?);
+        let mut guard = self.skill_cache.write();
+        Ok(Arc::clone(guard.entry(key).or_insert(loaded)))
+    }
+
+    pub fn handle_mcp_rpc(
+        &self,
+        skill_dir: impl AsRef<Path>,
+        env_id: u64,
+        request_json: &str,
+        fuel_budget: Option<u64>,
+    ) -> Result<String> {
+        let pkg = self.load_skill_package(skill_dir)?;
+        Ok(pkg.handle_mcp_rpc(self, env_id, request_json, fuel_budget))
+    }
+
     pub fn remove_env(&self, env_id: u64) -> bool {
         self.env_shard(env_id).write().remove(&env_id).is_some()
+    }
+
+    pub fn remove_envs(&self, env_ids: &[u64]) -> usize {
+        if env_ids.len() <= 2 {
+            let mut removed = 0usize;
+            for &id in env_ids {
+                if self.remove_env(id) {
+                    removed += 1;
+                }
+            }
+            return removed;
+        }
+        let mut buckets: [Vec<u64>; ENV_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for &id in env_ids {
+            let shard_idx = (id as usize) & (ENV_SHARDS - 1);
+            buckets[shard_idx].push(id);
+        }
+        let mut removed = 0usize;
+        for (shard_idx, ids) in buckets.into_iter().enumerate() {
+            if !ids.is_empty() {
+                let mut shard = self.envs[shard_idx].write();
+                for id in ids {
+                    if shard.remove(&id).is_some() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    pub fn remove_snapshot(&self, snapshot_id: u64) -> bool {
+        self.snap_shard(snapshot_id)
+            .write()
+            .remove(&snapshot_id)
+            .is_some()
     }
 
     #[inline]

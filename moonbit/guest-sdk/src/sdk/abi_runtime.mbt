@@ -39,19 +39,14 @@ pub fn abi_free(_ptr : Int32, _size : Int32) -> Unit {
 }
 
 ///|
-/// Write UTF-8 JSON output into the reserved MMIO output buffer and update header fields.
+/// Write raw bytes into the reserved MMIO output buffer and update header fields.
 /// Returns `status` code (0=Ok, 1=DomainError, 2=ComplianceViolation, 3=ProtocolError).
-pub fn write_output_utf8(
+pub fn write_output_bytes(
   status : Int32,
-  json_str : String,
+  bytes : Bytes,
   prune_branch? : Bool = false,
 ) -> Int32 {
-  let bytes = @utf8.encode(json_str)
-  let cap = OUT_BUF_CAP
-  let n = if bytes.length() <= cap { bytes.length() } else { cap }
-  for i = 0; i < n; i = i + 1 {
-    mem_store8(OUT_BUF_BASE + i, bytes[i].to_int())
-  }
+  let n = write_bytes_prefix_to_mem(OUT_BUF_BASE, bytes, OUT_BUF_CAP)
   mem_store32(HDR_MAGIC, MMIO_MAGIC)
   mem_store32(HDR_VERSION, MMIO_VERSION)
   mem_store32(HDR_OUT_PTR, OUT_BUF_BASE)
@@ -60,4 +55,15 @@ pub fn write_output_utf8(
   mem_store32(HDR_PRUNE_FLAG, if prune_branch { 1 } else { 0 })
   mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE)
   status
+}
+
+///|
+/// Write UTF-8 JSON output into the reserved MMIO output buffer and update header fields.
+/// Returns `status` code (0=Ok, 1=DomainError, 2=ComplianceViolation, 3=ProtocolError).
+pub fn write_output_utf8(
+  status : Int32,
+  json_str : String,
+  prune_branch? : Bool = false,
+) -> Int32 {
+  write_output_bytes(status, @utf8.encode(json_str), prune_branch=prune_branch)
 }

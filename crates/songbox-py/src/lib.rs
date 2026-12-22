@@ -393,6 +393,14 @@ impl PySandboxPool {
         self.inner.remove_env(env_id)
     }
 
+    fn remove_envs(&self, py: Python<'_>, env_ids: Vec<u64>) -> usize {
+        py.allow_threads(|| self.inner.remove_envs(&env_ids))
+    }
+
+    fn remove_snapshot(&self, snapshot_id: u64) -> bool {
+        self.inner.remove_snapshot(snapshot_id)
+    }
+
     #[pyo3(signature = (skill_dir, env_id, request_json, fuel_budget = None))]
     fn handle_mcp_rpc(
         &self,
@@ -402,9 +410,10 @@ impl PySandboxPool {
         request_json: &str,
         fuel_budget: Option<u64>,
     ) -> PyResult<String> {
-        let pkg = SkillPackage::load_from_dir(skill_dir).map_err(py_err)?;
+        let dir = skill_dir.to_string();
         let req = request_json.to_string();
-        Ok(py.allow_threads(|| pkg.handle_mcp_rpc(&self.inner, env_id, &req, fuel_budget)))
+        py.allow_threads(|| self.inner.handle_mcp_rpc(dir, env_id, &req, fuel_budget))
+            .map_err(py_err)
     }
 }
 

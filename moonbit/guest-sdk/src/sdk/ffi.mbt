@@ -91,12 +91,33 @@ pub extern "wasm" fn wasm_memory_pages() -> Int32 =
   #|(func (result i32) memory.size)
 
 ///|
-pub fn write_bytes_to_mem(addr : Int32, data : Bytes) -> Int32 {
-  let len = data.length()
-  for i = 0; i < len; i = i + 1 {
-    mem_store8(addr + i, data[i].to_int())
+pub fn write_bytes_prefix_to_mem(
+  addr : Int32,
+  data : Bytes,
+  max_len : Int32,
+) -> Int32 {
+  let raw_len = data.length()
+  let n = if raw_len <= max_len { raw_len } else { max_len }
+  let mut i = 0
+  let limit = n - 3
+  while i < limit {
+    let w = data[i].to_int() |
+      (data[i + 1].to_int() << 8) |
+      (data[i + 2].to_int() << 16) |
+      (data[i + 3].to_int() << 24)
+    mem_store32(addr + i, w)
+    i = i + 4
   }
-  len
+  while i < n {
+    mem_store8(addr + i, data[i].to_int())
+    i = i + 1
+  }
+  n
+}
+
+///|
+pub fn write_bytes_to_mem(addr : Int32, data : Bytes) -> Int32 {
+  write_bytes_prefix_to_mem(addr, data, data.length())
 }
 
 ///|
@@ -105,10 +126,27 @@ pub fn read_bytes_from_mem(addr : Int32, len : Int32) -> Bytes {
     return b""
   }
   let buf = FixedArray::make(len, b'\x00')
-  for i = 0; i < len; i = i + 1 {
+  let mut i = 0
+  let limit = len - 3
+  while i < limit {
+    let w = mem_load32(addr + i)
+    buf[i] = (w & 0xFF).to_byte()
+    buf[i + 1] = ((w >> 8) & 0xFF).to_byte()
+    buf[i + 2] = ((w >> 16) & 0xFF).to_byte()
+    buf[i + 3] = ((w >> 24) & 0xFF).to_byte()
+    i = i + 4
+  }
+  while i < len {
     buf[i] = mem_load8_u(addr + i).to_byte()
+    i = i + 1
   }
   Bytes::from_array(buf[:])
+}
+
+///|
+pub fn write_str_framed(buf : Buffer, s : String) -> Unit {
+  buf.write_int_le(s.length())
+  buf.write_string_utf16le(s[:])
 }
 
 ///|

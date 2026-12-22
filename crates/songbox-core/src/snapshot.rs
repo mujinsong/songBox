@@ -14,6 +14,16 @@ static ZERO_PAGE_64K: LazyLock<Arc<[u8; WASM_PAGE_SIZE]>> =
     LazyLock::new(|| Arc::from(Box::new([0u8; WASM_PAGE_SIZE])));
 
 #[inline]
+pub fn zero_chunk_4k_ptr() -> usize {
+    Arc::as_ptr(&ZERO_CHUNK_4K) as usize
+}
+
+#[inline]
+pub fn zero_page_64k_ptr() -> usize {
+    Arc::as_ptr(&ZERO_PAGE_64K) as usize
+}
+
+#[inline]
 fn is_all_zero(slice: &[u8]) -> bool {
     let mut chunks = slice.chunks_exact(8);
     for w in &mut chunks {

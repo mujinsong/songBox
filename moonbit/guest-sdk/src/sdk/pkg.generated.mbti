@@ -2,6 +2,7 @@
 package "songbox/sdk/sdk"
 
 import {
+  "moonbitlang/core/buffer",
   "moonbitlang/core/json",
 }
 
@@ -78,9 +79,15 @@ pub fn read_utf8(Int32, Int32) -> String
 
 pub fn wasm_memory_pages() -> Int32
 
+pub fn write_bytes_prefix_to_mem(Int32, Bytes, Int32) -> Int32
+
 pub fn write_bytes_to_mem(Int32, Bytes) -> Int32
 
+pub fn write_output_bytes(Int32, Bytes, prune_branch? : Bool) -> Int32
+
 pub fn write_output_utf8(Int32, String, prune_branch? : Bool) -> Int32
+
+pub fn write_str_framed(@buffer.Buffer, String) -> Unit
 
 // Errors
 
@@ -103,6 +110,7 @@ pub(all) struct ComplianceDFA {
   short_circuit_on_violation : Bool
 }
 pub fn ComplianceDFA::canonical_json(Self) -> @json.Json
+pub fn ComplianceDFA::encode_canonical_into(Self, @buffer.Buffer) -> Unit
 pub fn ComplianceDFA::has_milestone(Self, String) -> Bool
 pub fn ComplianceDFA::is_clean(Self) -> Bool
 pub fn ComplianceDFA::mark_milestone(Self, String) -> Unit

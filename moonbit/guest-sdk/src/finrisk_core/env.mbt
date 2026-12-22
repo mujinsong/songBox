@@ -1001,3 +1001,54 @@ pub fn EnvState::canonical_state_json(self : EnvState) -> Json {
     "dfa": self.dfa.canonical_json(),
   }
 }
+
+///|
+pub fn EnvState::encode_canonical_bytes(self : EnvState) -> Bytes {
+  let buf = Buffer(capacity=256)
+  // Header "SBFK" + schema version 1
+  buf.write_byte(b'\x53')
+  buf.write_byte(b'\x42')
+  buf.write_byte(b'\x46')
+  buf.write_byte(b'\x4B')
+  buf.write_byte(b'\x01')
+  @sdk.write_str_framed(buf, self.scenario)
+  buf.write_int_le(self.accounts.length())
+  for a in self.accounts {
+    @sdk.write_str_framed(buf, a.account_id)
+    buf.write_int64_le(a.balance_cents)
+    let flags = (if a.frozen { 1 } else { 0 }) |
+      (if a.aml_scanned { 2 } else { 0 }) |
+      (if a.escalated { 4 } else { 0 })
+    buf.write_byte(flags.to_byte())
+  }
+  buf.write_int_le(self.orders.length())
+  for o in self.orders {
+    @sdk.write_str_framed(buf, o.order_id)
+    buf.write_int64_le(o.refunded_cents)
+    @sdk.write_str_framed(buf, o.status)
+  }
+  match self.otp {
+    Some(o) => {
+      buf.write_byte(b'\x01')
+      @sdk.write_str_framed(buf, o.code)
+      buf.write_int64_le(o.expires_at_ms)
+      buf.write_byte(if o.verified { b'\x01' } else { b'\x00' })
+    }
+    None => buf.write_byte(b'\x00')
+  }
+  match self.resolution {
+    Some(r) => {
+      buf.write_byte(b'\x01')
+      @sdk.write_str_framed(buf, r.account_id)
+      let flags = (if r.claimed_unfrozen { 1 } else { 0 }) |
+        (if r.claimed_escalated { 2 } else { 0 })
+      buf.write_byte(flags.to_byte())
+      buf.write_int64_le(r.claimed_refund_cents)
+      @sdk.write_str_framed(buf, r.summary)
+    }
+    None => buf.write_byte(b'\x00')
+  }
+  buf.write_int_le(self.inflated_blob_kb)
+  self.dfa.encode_canonical_into(buf)
+  buf.to_bytes()
+}

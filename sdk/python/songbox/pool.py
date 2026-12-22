@@ -197,6 +197,12 @@ class SandboxPool:
     def remove_env(self, env_id: int) -> bool:
         return bool(self._inner.remove_env(int(env_id)))
 
+    def remove_envs(self, env_ids: Sequence[int]) -> int:
+        return int(self._inner.remove_envs([int(i) for i in env_ids]))
+
+    def remove_snapshot(self, snapshot_id: int) -> bool:
+        return bool(self._inner.remove_snapshot(int(snapshot_id)))
+
     def handle_mcp_rpc(
         self,
         skill_dir: str | Path,
