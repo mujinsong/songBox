@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+from typing import Any, List, Optional, Tuple
+
+class StepOutcome:
+    env_id: int
+    status: int
+    response_json: str
+    prune_branch: bool
+    fuel_consumed: int
+    memory_bytes: int
+    latency_us: int
+    trap_kind: Optional[str]
+    rolled_back: bool
+    state_hash_hex: str
+    memory_hash_hex: str
+
+    @property
+    def response(self) -> Any: ...
+    def __repr__(self) -> str: ...
+
+class EvalOutcome:
+    env_id: int
+    status: int
+    report_json: str
+    fuel_consumed: int
+    latency_us: int
+    state_hash_hex: str
+
+    @property
+    def report(self) -> Any: ...
+    def __repr__(self) -> str: ...
+
+class NativeSandboxPool:
+    def __init__(
+        self,
+        wasm_path: str,
+        cache_dir: str = ".songbox_cache",
+        num_workers: Optional[int] = None,
+        max_memory_bytes: int = 2097152,
+        keep_resident_bytes: int = 262144,
+        default_fuel_budget: int = 2000000,
+        default_epoch_deadline_ms: int = 200,
+        base_clock_ms: int = 1700000000000,
+        clock_step_delta_ms: int = 1000,
+        codec: str = "json",
+        allow_clock: bool = True,
+        allow_rng: bool = True,
+        allow_memfs: bool = True,
+        allow_outbox: bool = True,
+        max_trajectory_records: int = 8192,
+        eager_state_hash: bool = False,
+    ) -> None: ...
+    def create_envs(
+        self,
+        count: int,
+        base_seed: int = 42,
+        init_config_json: str = "{}",
+    ) -> List[int]: ...
+    def reset_batch(
+        self,
+        env_ids: List[int],
+        seeds: List[int],
+        config_jsons: List[str],
+    ) -> List[StepOutcome]: ...
+    def step(
+        self,
+        env_id: int,
+        action_json: str,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> StepOutcome: ...
+    def step_transactional(
+        self,
+        env_id: int,
+        action_json: str,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> StepOutcome: ...
+    def step_batch(
+        self,
+        env_ids: List[int],
+        actions: List[str],
+        transactional: bool = True,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> List[StepOutcome]: ...
+    def snapshot(self, env_id: int) -> int: ...
+    def fork(
+        self, snapshot_id: int, branch_seed_offset: Optional[int] = None
+    ) -> int: ...
+    def fork_n(
+        self,
+        snapshot_id: int,
+        count: int,
+        branch_seed_offset: Optional[int] = None,
+    ) -> List[int]: ...
+    def rollback(self, env_id: int, snapshot_id: int) -> None: ...
+    def state_hash(self, env_id: int) -> str: ...
+    def state_hash_batch(self, env_ids: List[int]) -> List[str]: ...
+    def memory_hash(self, env_id: int) -> str: ...
+    def evaluate(self, env_id: int) -> EvalOutcome: ...
+    def evaluate_batch(self, env_ids: List[int]) -> List[EvalOutcome]: ...
+    def register_http_stub(
+        self, endpoint: str, query_json: str, response_json: str
+    ) -> None: ...
+    def read_memfs(self, env_id: int, path: str) -> Optional[List[int]]: ...
+    def write_memfs(self, env_id: int, path: str, data: List[int]) -> bool: ...
+    def drain_outbox(self, env_id: int) -> str: ...
+    def snapshot_stats(self, snapshot_id: int) -> Tuple[int, int, int, bool]: ...
+    def pool_metrics(self) -> str: ...
+    def telemetry_snapshot(self) -> str: ...
+    def drain_trajectories(self) -> str: ...
+    def export_trajectories_jsonl(self, path: str) -> int: ...
+    def remove_env(self, env_id: int) -> bool: ...
+    def handle_mcp_rpc(
+        self,
+        skill_dir: str,
+        env_id: int,
+        request_json: str,
+        fuel_budget: Optional[int] = None,
+    ) -> str: ...
+
+class NativeCodeModeEngine:
+    def __init__(
+        self,
+        workspace_dir: str,
+        cache_dir: str = ".songbox_cache/codemode",
+        moon_bin: str = "moon",
+        moon_home: Optional[str] = None,
+    ) -> None: ...
+    @staticmethod
+    def schema_to_mbti(pkg_name: str, tools_json: str) -> str: ...
+    def register_symbols(self, symbols: List[str]) -> None: ...
+    def check_and_distill(self, script_src: str) -> str: ...
+    def run_script_jit(
+        self, script_src: str, param: int = 0, fuel_budget: int = 2000000
+    ) -> str: ...
+    def cached_skill_count(self) -> int: ...
+
+class NativeSkillPackage:
+    @staticmethod
+    def from_dir(dir: str) -> NativeSkillPackage: ...
+    def to_openai_tools_json(self) -> str: ...
+    def to_mcp_tools_json(self) -> str: ...
+    def metadata_json(self) -> str: ...

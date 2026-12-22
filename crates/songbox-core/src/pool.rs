@@ -11,10 +11,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use wasmtime::{Engine, Linker, Module};
+
+const ENV_SHARDS: usize = 64;
+const SNAP_SHARDS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
@@ -102,36 +105,68 @@ struct EnvRecord {
 
 struct WorkerPoolQueue {
     workers: Vec<Mutex<HotWorker>>,
-    free_list: Mutex<Vec<usize>>,
+    slot_busy: Box<[AtomicBool]>,
+    waiters: AtomicUsize,
+    sleep_lock: Mutex<()>,
     cv: parking_lot::Condvar,
 }
 
 impl WorkerPoolQueue {
     fn new(workers: Vec<HotWorker>) -> Self {
         let n = workers.len();
+        let slot_busy = (0..n).map(|_| AtomicBool::new(false)).collect();
         Self {
             workers: workers.into_iter().map(Mutex::new).collect(),
-            free_list: Mutex::new((0..n).collect()),
+            slot_busy,
+            waiters: AtomicUsize::new(0),
+            sleep_lock: Mutex::new(()),
             cv: parking_lot::Condvar::new(),
         }
     }
 
+    #[inline]
+    fn try_claim(&self, idx: usize) -> bool {
+        !self.slot_busy[idx].load(Ordering::Relaxed)
+            && self.slot_busy[idx]
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    #[inline]
+    fn try_acquire(&self, preferred_env_id: u64) -> Option<usize> {
+        let n = self.slot_busy.len();
+        if n == 0 {
+            return None;
+        }
+        if let Some(tidx) = rayon::current_thread_index() {
+            let idx = tidx % n;
+            if self.try_claim(idx) {
+                return Some(idx);
+            }
+        }
+        let start = (preferred_env_id as usize) % n;
+        for off in 0..n {
+            let idx = (start + off) % n;
+            if self.try_claim(idx) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     fn acquire(&self, preferred_env_id: u64) -> WorkerLease<'_> {
-        let mut free = self.free_list.lock();
+        if let Some(idx) = self.try_acquire(preferred_env_id) {
+            return WorkerLease { pool: self, idx };
+        }
+        let mut guard = self.sleep_lock.lock();
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
         loop {
-            if let Some(pos) = free.iter().position(|&idx| {
-                self.workers[idx]
-                    .try_lock()
-                    .map(|w| w.pinned_env_id == Some(preferred_env_id))
-                    .unwrap_or(false)
-            }) {
-                let idx = free.swap_remove(pos);
+            if let Some(idx) = self.try_acquire(preferred_env_id) {
+                self.waiters.fetch_sub(1, Ordering::Relaxed);
                 return WorkerLease { pool: self, idx };
             }
-            if let Some(idx) = free.pop() {
-                return WorkerLease { pool: self, idx };
-            }
-            self.cv.wait(&mut free);
+            self.cv.wait(&mut guard);
         }
     }
 }
@@ -149,9 +184,12 @@ impl<'a> WorkerLease<'a> {
 
 impl Drop for WorkerLease<'_> {
     fn drop(&mut self) {
-        let mut free = self.pool.free_list.lock();
-        free.push(self.idx);
-        self.pool.cv.notify_one();
+        self.pool.slot_busy[self.idx].store(false, Ordering::Release);
+        fence(Ordering::SeqCst);
+        if self.pool.waiters.load(Ordering::Relaxed) > 0 {
+            let _guard = self.pool.sleep_lock.lock();
+            self.pool.cv.notify_one();
+        }
     }
 }
 
@@ -164,8 +202,8 @@ pub struct SandboxPool {
     artifact: AotArtifactInfo,
     workers: WorkerPoolQueue,
     rayon_pool: rayon::ThreadPool,
-    envs: RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>,
-    snapshots: RwLock<HashMap<u64, Arc<TripletSnapshot>>>,
+    envs: Box<[RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>; ENV_SHARDS]>,
+    snapshots: Box<[RwLock<HashMap<u64, Arc<TripletSnapshot>>>; SNAP_SHARDS]>,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
     policy: Arc<CapabilityPolicy>,
     next_env_id: AtomicU64,
@@ -234,8 +272,8 @@ impl SandboxPool {
             artifact,
             workers: WorkerPoolQueue::new(workers),
             rayon_pool,
-            envs: RwLock::new(HashMap::new()),
-            snapshots: RwLock::new(HashMap::new()),
+            envs: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
+            snapshots: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
             http_stubs: RwLock::new(http_stubs),
             policy,
             next_env_id: AtomicU64::new(1),
@@ -300,10 +338,11 @@ impl SandboxPool {
         };
 
         let mut env_ids = Vec::with_capacity(count);
-        let mut map = self.envs.write();
-        map.reserve(count);
+        let mut buckets: [Vec<(u64, Arc<Mutex<EnvRecord>>)>; ENV_SHARDS] =
+            std::array::from_fn(|_| Vec::new());
+        let base_id = self.next_env_id.fetch_add(count as u64, Ordering::Relaxed);
         for i in 0..count {
-            let id = self.next_env_id.fetch_add(1, Ordering::Relaxed);
+            let id = base_id.wrapping_add(i as u64);
             let state = if i == 0 {
                 Arc::clone(&template)
             } else {
@@ -312,15 +351,25 @@ impl SandboxPool {
                 host_ctx.rng = rand::SeedableRng::seed_from_u64(host_ctx.rng_seed);
                 Arc::new(template.clone_with_host_ctx(host_ctx))
             };
-            map.insert(
+            let shard_idx = (id as usize) & (ENV_SHARDS - 1);
+            buckets[shard_idx].push((
                 id,
                 Arc::new(Mutex::new(EnvRecord {
                     state,
                     generation: 1,
                     step_idx: 0,
                 })),
-            );
+            ));
             env_ids.push(id);
+        }
+        for (shard_idx, items) in buckets.into_iter().enumerate() {
+            if !items.is_empty() {
+                let mut shard = self.envs[shard_idx].write();
+                shard.reserve(items.len());
+                for (id, rec) in items {
+                    shard.insert(id, rec);
+                }
+            }
         }
         Ok(env_ids)
     }
@@ -435,9 +484,16 @@ impl SandboxPool {
             ));
         }
         self.telemetry.record_batch();
-        let outcomes: Vec<StepOutcome> = self
-            .rayon_pool
-            .install(|| {
+        let outcomes: Vec<StepOutcome> = if env_ids.len() == 1 {
+            vec![self.exec_step(
+                env_ids[0],
+                &actions[0],
+                transactional,
+                fuel_budget,
+                epoch_deadline_ms,
+            )?]
+        } else {
+            self.rayon_pool.install(|| {
                 env_ids
                     .par_iter()
                     .zip(actions.par_iter())
@@ -451,7 +507,8 @@ impl SandboxPool {
                         )
                     })
                     .collect::<Result<Vec<_>>>()
-            })?;
+            })?
+        };
         if !self.telemetry.record_trajectories_enabled() {
             let mut fuel = 0u64;
             let mut traps = 0u64;
@@ -588,7 +645,7 @@ impl SandboxPool {
         let env_arc = self.get_env_arc(env_id)?;
         let snap = Arc::clone(&env_arc.lock().state);
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
-        self.snapshots.write().insert(snap_id, snap);
+        self.snap_shard(snap_id).write().insert(snap_id, snap);
         self.telemetry.record_snapshot();
         Ok(snap_id)
     }
@@ -604,26 +661,23 @@ impl SandboxPool {
         count: usize,
         branch_seed_offset: Option<u64>,
     ) -> Result<Vec<u64>> {
-        let base_snap = self
-            .snapshots
-            .read()
-            .get(&snapshot_id)
-            .cloned()
-            .ok_or(SongBoxError::SnapshotNotFound(snapshot_id))?;
+        let base_snap = self.get_snap_arc(snapshot_id)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(count);
-        let mut map = self.envs.write();
-        map.reserve(count);
-        for i in 0..count {
-            let env_id = self.next_env_id.fetch_add(1, Ordering::Relaxed);
+        let base_id = self.next_env_id.fetch_add(count as u64, Ordering::Relaxed);
+        if count == 1 {
+            let env_id = base_id;
             let snap = match branch_seed_offset {
                 Some(offset) => {
                     let mut host_ctx = base_snap.host_ctx.clone();
-                    host_ctx.reseed_branch(offset.wrapping_add(i as u64));
+                    host_ctx.reseed_branch(offset);
                     Arc::new(base_snap.clone_with_host_ctx(host_ctx))
                 }
                 None => Arc::clone(&base_snap), // O(1) zero-copy Arc CoW fork!
             };
-            map.insert(
+            self.env_shard(env_id).write().insert(
                 env_id,
                 Arc::new(Mutex::new(EnvRecord {
                     state: snap,
@@ -632,18 +686,46 @@ impl SandboxPool {
                 })),
             );
             out.push(env_id);
+        } else {
+            let mut buckets: [Vec<(u64, Arc<Mutex<EnvRecord>>)>; ENV_SHARDS] =
+                std::array::from_fn(|_| Vec::new());
+            for i in 0..count {
+                let env_id = base_id.wrapping_add(i as u64);
+                let snap = match branch_seed_offset {
+                    Some(offset) => {
+                        let mut host_ctx = base_snap.host_ctx.clone();
+                        host_ctx.reseed_branch(offset.wrapping_add(i as u64));
+                        Arc::new(base_snap.clone_with_host_ctx(host_ctx))
+                    }
+                    None => Arc::clone(&base_snap), // O(1) zero-copy Arc CoW fork!
+                };
+                let shard_idx = (env_id as usize) & (ENV_SHARDS - 1);
+                buckets[shard_idx].push((
+                    env_id,
+                    Arc::new(Mutex::new(EnvRecord {
+                        state: snap,
+                        generation: 1,
+                        step_idx: 0,
+                    })),
+                ));
+                out.push(env_id);
+            }
+            for (shard_idx, items) in buckets.into_iter().enumerate() {
+                if !items.is_empty() {
+                    let mut shard = self.envs[shard_idx].write();
+                    shard.reserve(items.len());
+                    for (id, rec) in items {
+                        shard.insert(id, rec);
+                    }
+                }
+            }
         }
         self.telemetry.record_fork(count as u64);
         Ok(out)
     }
 
     pub fn rollback(&self, env_id: u64, snapshot_id: u64) -> Result<()> {
-        let snap = self
-            .snapshots
-            .read()
-            .get(&snapshot_id)
-            .cloned()
-            .ok_or(SongBoxError::SnapshotNotFound(snapshot_id))?;
+        let snap = self.get_snap_arc(snapshot_id)?;
         let env_arc = self.get_env_arc(env_id)?;
         let mut env = env_arc.lock();
         env.state = snap;
@@ -769,22 +851,12 @@ impl SandboxPool {
     }
 
     pub fn snapshot_is_cow_tier(&self, snapshot_id: u64) -> Result<bool> {
-        let snap = self
-            .snapshots
-            .read()
-            .get(&snapshot_id)
-            .cloned()
-            .ok_or(SongBoxError::SnapshotNotFound(snapshot_id))?;
+        let snap = self.get_snap_arc(snapshot_id)?;
         Ok(snap.memory.is_cow_tier())
     }
 
     pub fn snapshot_stats(&self, snapshot_id: u64) -> Result<(usize, usize, usize, bool)> {
-        let snap = self
-            .snapshots
-            .read()
-            .get(&snapshot_id)
-            .cloned()
-            .ok_or(SongBoxError::SnapshotNotFound(snapshot_id))?;
+        let snap = self.get_snap_arc(snapshot_id)?;
         Ok((
             snap.memory.total_logical_bytes(),
             snap.memory.stored_bytes(),
@@ -806,19 +878,26 @@ impl SandboxPool {
     }
 
     pub fn pool_metrics(&self) -> PoolMetrics {
-        let live_envs = self.envs.read().len();
-        let snaps = self.snapshots.read();
+        let mut live_envs = 0usize;
+        for shard in self.envs.iter() {
+            live_envs += shard.read().len();
+        }
+        let mut stored_snapshots = 0usize;
         let mut stored_bytes = 0usize;
         let mut cow_count = 0usize;
-        for s in snaps.values() {
-            stored_bytes += s.memory.stored_bytes();
-            if s.memory.is_cow_tier() {
-                cow_count += 1;
+        for shard in self.snapshots.iter() {
+            let snaps = shard.read();
+            stored_snapshots += snaps.len();
+            for s in snaps.values() {
+                stored_bytes += s.memory.stored_bytes();
+                if s.memory.is_cow_tier() {
+                    cow_count += 1;
+                }
             }
         }
         PoolMetrics {
             live_envs,
-            stored_snapshots: snaps.len(),
+            stored_snapshots,
             worker_slots: self.config.num_workers,
             wasm_bytes_len: self.artifact.wasm_bytes_len,
             cwasm_bytes_len: self.artifact.cwasm_bytes_len,
@@ -831,15 +910,33 @@ impl SandboxPool {
     }
 
     pub fn remove_env(&self, env_id: u64) -> bool {
-        self.envs.write().remove(&env_id).is_some()
+        self.env_shard(env_id).write().remove(&env_id).is_some()
+    }
+
+    #[inline]
+    fn env_shard(&self, env_id: u64) -> &RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>> {
+        &self.envs[(env_id as usize) & (ENV_SHARDS - 1)]
+    }
+
+    #[inline]
+    fn snap_shard(&self, snap_id: u64) -> &RwLock<HashMap<u64, Arc<TripletSnapshot>>> {
+        &self.snapshots[(snap_id as usize) & (SNAP_SHARDS - 1)]
     }
 
     fn get_env_arc(&self, env_id: u64) -> Result<Arc<Mutex<EnvRecord>>> {
-        self.envs
+        self.env_shard(env_id)
             .read()
             .get(&env_id)
             .cloned()
             .ok_or(SongBoxError::EnvNotFound(env_id))
+    }
+
+    fn get_snap_arc(&self, snap_id: u64) -> Result<Arc<TripletSnapshot>> {
+        self.snap_shard(snap_id)
+            .read()
+            .get(&snap_id)
+            .cloned()
+            .ok_or(SongBoxError::SnapshotNotFound(snap_id))
     }
 }
 

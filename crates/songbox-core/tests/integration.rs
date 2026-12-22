@@ -1,7 +1,7 @@
 use serde_json::json;
 use songbox_core::{
-    instrument_mutable_globals, schema_to_mbti, CodeModeEngine, PoolConfig, SandboxPool,
-    SkillPackage, ToolContract,
+    distill_moon_json_output, instrument_mutable_globals, schema_to_mbti, CodeModeEngine,
+    PoolConfig, SandboxPool, SkillPackage, ToolContract,
 };
 use std::path::PathBuf;
 
@@ -206,10 +206,64 @@ fn test_codemode_schema_and_mcp_bridge() {
     let pkg = SkillPackage::load_from_dir(&skill_dir).unwrap();
     assert!(pkg.tools.len() >= 10);
 
-    // Ensure CodeModeEngine constructor works cleanly with local moon binary.
+    // Ensure CodeModeEngine constructor works cleanly with local or PATH moon binary.
     let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../moonbit/codemode-workspace");
-    let moon_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon/bin/moon");
+    let local_moon = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon/bin/moon");
+    let (moon_bin, moon_home) = if local_moon.exists() {
+        (
+            local_moon,
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon")),
+        )
+    } else {
+        (
+            PathBuf::from("moon"),
+            std::env::var_os("MOON_HOME").map(PathBuf::from),
+        )
+    };
     let cache = temp_cache_dir("codemode");
-    let _cm = CodeModeEngine::new(ws, &cache, moon_bin, None).unwrap();
+    let cm = CodeModeEngine::new(ws, &cache, moon_bin, moon_home).unwrap();
+
+    // Verify enhanced diagnostic distillation rules (type mismatch, non-exhaustive match, checked error).
+    let diag_json = [
+        r#"{"$message_type":"diagnostic","level":"error","error_code":4014,"loc":"script.mbt:4:5","message":"Expr Type Mismatch: has type Int64, wanted Int"}"#,
+        r#"{"$message_type":"diagnostic","level":"error","error_code":3010,"loc":"script.mbt:6:3","message":"Partial match: missing case None"}"#,
+        r#"{"$message_type":"diagnostic","level":"error","error_code":4080,"loc":"script.mbt:9:3","message":"Function with error can only be called inside a raise context"}"#,
+    ]
+    .join("\n");
+    let diag = distill_moon_json_output(&diag_json, "", &[], 12.0);
+    assert_eq!(diag.error_count, 3);
+    assert!(diag.compact_prompt.contains("align expression type"));
+    assert!(diag.compact_prompt.contains("exhaustive match"));
+    assert!(diag.compact_prompt.contains("catch"));
+
+    // Verify pooled `.cwasm` JIT skill execution is fast on cache hits.
+    let script = r#"///|
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  match @tools.get_account("ACC-1001") {
+    Some(acc) => acc.balance_cents.to_int() + seed
+    None => -1
+  }
+}
+"#;
+    let first = cm.run_script_jit(script, 7, 2_000_000).unwrap();
+    assert!(first.ok, "first JIT run failed: {:?}", first.diagnostics);
+    assert!(!first.cache_hit);
+    assert_eq!(first.return_value, 120007);
+
+    let mut samples = Vec::with_capacity(20);
+    for i in 0..20 {
+        let hit = cm.run_script_jit(script, 10 + i, 2_000_000).unwrap();
+        assert!(hit.ok);
+        assert!(hit.cache_hit);
+        assert_eq!(hit.return_value, 120010 + i);
+        samples.push(hit.exec_us);
+    }
+    samples.sort_unstable();
+    let p50_us = samples[samples.len() / 2];
+    assert!(
+        p50_us < 50,
+        "expected sub-50us cached JIT p50 with pooled engine + cached linker, got {p50_us}us (samples={samples:?})"
+    );
     let _ = std::fs::remove_dir_all(&cache);
 }

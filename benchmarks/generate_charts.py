@@ -109,9 +109,10 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
     )
 
     banner = (
-        f'ComplianceDFA Early Pruning: {sb["compliance_steps_saved_pct"]:.1f}% steps saved '
-        f'({sb["compliance_pruned_branches"]}/{sb["compliance_candidate_branches"]} violating branches pruned at Turn 1)  |  '
-        f'Co-located Verify hot/cold p50: {sb["verify_hot_p50_us"]:.1f} / {sb["verify_cold_p50_us"]:.1f} us  |  '
+        f'ComplianceDFA Pruning: {sb["compliance_steps_saved_pct"]:.1f}% saved '
+        f'({sb["compliance_pruned_branches"]}/{sb["compliance_candidate_branches"]} pruned T1)  |  '
+        f'Verify hot/cold p50: {sb["verify_hot_p50_us"]:.1f}/{sb["verify_cold_p50_us"]:.1f} us  |  '
+        f'CodeMode JIT p50: {sb.get("codemode_jit_p50_us", 0.0):.1f} us  |  '
         f'.wasm: {sb["wasm_size_kb"]:.1f} KB'
     )
 
@@ -148,6 +149,7 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
 | **Snapshot + Fork Latency (p50 / p99)** | **{sb["fork_single_p50_us"]:.2f} / {sb["fork_single_p99_us"]:.2f} us** | {py["pickle_ipc_fork_p50_us"]:.1f} / {py["pickle_ipc_fork_p99_us"]:.1f} us | 150,000 / 350,000 us |
 | **GRPO Batch Fork (8,000 branches)** | **{sb["grpo_fork_8000_ms"]:.2f} ms ({sb["grpo_fork_avg_us"]:.3f} us/branch)** | N/A | N/A |
 | **Verifier Latency (hot / cold p50)** | **{sb["verify_hot_p50_us"]:.2f} / {sb["verify_cold_p50_us"]:.2f} us** | {py["external_verify_p50_us"]:.2f} us (IPC p50) | 1,200 us |
+| **Code Mode JIT Cached Exec (p50 / p99)** | **{sb.get("codemode_jit_p50_us", 0.0):.1f} / {sb.get("codemode_jit_p99_us", 0.0):.1f} us** (cold `{sb.get("codemode_cold_compile_ms", 0.0):.1f} ms`) | N/A | N/A |
 
 ## 2. MCTS / GRPO State Deduplication & ComplianceDFA Pruning
 

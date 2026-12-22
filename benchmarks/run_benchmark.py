@@ -227,15 +227,15 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     envs_only_mb = max(0.0, (rss_after_10k_kb - rss_after_pool_kb) / 1024.0)
     kb_per_env = (envs_only_mb * 1024.0) / num_envs
 
-    # 2a. Hot-pinned throughput (apples-to-apples vs hot Python workers: zero snapshot-swap misses)
-    hot_envs = env_ids[:num_workers]
+    # 2a. Hot-pinned throughput (16 hot envs -> avoids Rayon wakeup dominating 2-item batches)
+    hot_envs = env_ids[:16]
     hot_actions = [
         json.dumps({"action": "lookup_customer", "args": {"user_id": "USR-1001"}}),
         json.dumps({"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}),
     ]
     hot_steps = 0
     t_hot = time.perf_counter()
-    for r in range(1000):
+    for r in range(250):
         act = hot_actions[r % 2]
         pool.step_batch(hot_envs, [act] * len(hot_envs), transactional=True)
         hot_steps += len(hot_envs)
@@ -319,6 +319,35 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
         ev = pool.evaluate(eid)
         cold_verify_us.append(float(ev.latency_us))
 
+    # 7. Code Mode pooled `.cwasm` JIT cached invocation latency
+    codemode_cold_compile_ms = 0.0
+    codemode_jit_us: List[float] = []
+    moon_bin = ROOT / ".toolchains/moon/bin/moon"
+    codemode_ws = ROOT / "moonbit/codemode-workspace"
+    if moon_bin.exists() and codemode_ws.exists():
+        from songbox import CodeModeEngine
+
+        cm = CodeModeEngine(
+            codemode_ws,
+            cache_dir=cache_dir / "codemode",
+            moon_bin=str(moon_bin),
+            moon_home=str(ROOT / ".toolchains/moon"),
+        )
+        script = """///|
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  match @tools.get_account("ACC-1001") {
+    Some(acc) => acc.balance_cents.to_int() + seed
+    None => -1
+  }
+}
+"""
+        cold = cm.run_script_jit(script, param=7)
+        codemode_cold_compile_ms = float(cold.compile_ms)
+        for i in range(100):
+            hit = cm.run_script_jit(script, param=i)
+            codemode_jit_us.append(float(hit.exec_us))
+
     max_envs_16gb = int((16 * 1024 * 1024) / max(active_kb_per_env, 1.0))
 
     return {
@@ -354,6 +383,9 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
         "verify_hot_p99_us": round(percentile(hot_verify_us, 99), 2),
         "verify_cold_p50_us": round(percentile(cold_verify_us, 50), 2),
         "verify_cold_p99_us": round(percentile(cold_verify_us, 99), 2),
+        "codemode_cold_compile_ms": round(codemode_cold_compile_ms, 2),
+        "codemode_jit_p50_us": round(percentile(codemode_jit_us, 50), 2),
+        "codemode_jit_p99_us": round(percentile(codemode_jit_us, 99), 2),
     }
 
 
@@ -379,7 +411,8 @@ def main() -> None:
           f"10k active RSS = {songbox_res['active_rss_10k_mb']:.1f} MB "
           f"({songbox_res['active_kb_per_env']:.1f} KB/env) | "
           f"fork p50 = {songbox_res['fork_single_p50_us']:.2f} us | "
-          f"verify hot/cold p50 = {songbox_res['verify_hot_p50_us']:.1f}/{songbox_res['verify_cold_p50_us']:.1f} us")
+          f"verify hot/cold p50 = {songbox_res['verify_hot_p50_us']:.1f}/{songbox_res['verify_cold_p50_us']:.1f} us | "
+          f"CodeMode JIT p50 = {songbox_res['codemode_jit_p50_us']:.1f} us")
 
     docker_ref = {
         "label": "Docker Container (ref)",

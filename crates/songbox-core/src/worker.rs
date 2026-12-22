@@ -1,5 +1,6 @@
 use crate::abi::{
-    AbiCodec, HDR_LAST_STATUS, HDR_OUT_LEN, HDR_OUT_PTR, HDR_PRUNE_FLAG,
+    AbiCodec, HDR_LAST_STATUS, HDR_OUT_LEN, HDR_OUT_PTR, HDR_PRUNE_FLAG, IN_BUF_BASE, IN_BUF_CAP,
+    MMIO_SCRATCH_END,
 };
 use crate::error::{Result, SongBoxError};
 use crate::host_bus::HostCtx;
@@ -328,6 +329,7 @@ pub struct HotWorker {
     fn_step: TypedFunc<(i32, i32), i32>,
     fn_verify: TypedFunc<(i32, i32), i32>,
     fn_canonical: Option<TypedFunc<(), i32>>,
+    uses_static_mmio_in_buf: bool,
     pub pinned_env_id: Option<u64>,
     pub pinned_generation: u64,
     dirty_high_water: usize,
@@ -345,15 +347,26 @@ impl HotWorker {
         codec: AbiCodec,
         default_host_ctx: HostCtx,
     ) -> Result<Self> {
-        let (store, instance, memory, mut_globals, fn_alloc, fn_free, fn_init, fn_step, fn_verify, fn_canonical) =
-            instantiate_slot(
-                &engine,
-                &module,
-                &linker,
-                &mut_global_names,
-                max_memory_bytes,
-                default_host_ctx,
-            )?;
+        let (
+            store,
+            instance,
+            memory,
+            mut_globals,
+            fn_alloc,
+            fn_free,
+            fn_init,
+            fn_step,
+            fn_verify,
+            fn_canonical,
+            uses_static_mmio_in_buf,
+        ) = instantiate_slot(
+            &engine,
+            &module,
+            &linker,
+            &mut_global_names,
+            max_memory_bytes,
+            default_host_ctx,
+        )?;
         let initial_len = memory.data_size(&store);
         Ok(Self {
             engine,
@@ -372,6 +385,7 @@ impl HotWorker {
             fn_step,
             fn_verify,
             fn_canonical,
+            uses_static_mmio_in_buf,
             pinned_env_id: None,
             pinned_generation: 0,
             dirty_high_water: initial_len,
@@ -387,15 +401,26 @@ impl HotWorker {
     }
 
     fn reinstantiate(&mut self, host_ctx: HostCtx) -> Result<()> {
-        let (store, instance, memory, mut_globals, fn_alloc, fn_free, fn_init, fn_step, fn_verify, fn_canonical) =
-            instantiate_slot(
-                &self.engine,
-                &self.module,
-                &self.linker,
-                &self.mut_global_names,
-                self.max_memory_bytes,
-                host_ctx,
-            )?;
+        let (
+            store,
+            instance,
+            memory,
+            mut_globals,
+            fn_alloc,
+            fn_free,
+            fn_init,
+            fn_step,
+            fn_verify,
+            fn_canonical,
+            uses_static_mmio_in_buf,
+        ) = instantiate_slot(
+            &self.engine,
+            &self.module,
+            &self.linker,
+            &self.mut_global_names,
+            self.max_memory_bytes,
+            host_ctx,
+        )?;
         self.store = store;
         self._instance = instance;
         self.memory = memory;
@@ -406,6 +431,7 @@ impl HotWorker {
         self.fn_step = fn_step;
         self.fn_verify = fn_verify;
         self.fn_canonical = fn_canonical;
+        self.uses_static_mmio_in_buf = uses_static_mmio_in_buf;
         self.dirty_high_water = self.memory.data_size(&self.store);
         self.clear_loaded_ptrs();
         self.pinned_env_id = None;
@@ -459,7 +485,16 @@ impl HotWorker {
     ) -> TripletSnapshot {
         let parent_mem = parent.map(|p| &p.memory);
         let mem_bytes = self.memory.data(&self.store);
-        let memory = MemorySnapshot::capture(mem_bytes, parent_mem);
+        let known_zero_prefix = if self.uses_static_mmio_in_buf {
+            MMIO_SCRATCH_END
+        } else {
+            0
+        };
+        let memory = MemorySnapshot::capture_with_zero_prefix(
+            mem_bytes,
+            parent_mem,
+            known_zero_prefix,
+        );
         // Linear memory now matches `memory` bit-for-bit; record chunk/page pointers so the next
         // swap onto this worker skips identical zero/static/unchanged chunks!
         memory.populate_loaded_ptrs(&mut self.loaded_small_ptrs, &mut self.loaded_page_ptrs);
@@ -684,7 +719,12 @@ impl HotWorker {
         // subsequent restore/rollback is guaranteed bit-exact.
         self.clear_loaded_ptrs();
 
-        let ptr = if len > 0 {
+        let use_static_in_buf =
+            self.uses_static_mmio_in_buf && len > 0 && encoded.len() <= IN_BUF_CAP;
+
+        let ptr = if use_static_in_buf {
+            IN_BUF_BASE as i32
+        } else if len > 0 {
             match self.fn_alloc.call(&mut self.store, len) {
                 Ok(p) if p >= 0 => p,
                 Ok(_) => {
@@ -753,7 +793,7 @@ impl HotWorker {
             });
         }
 
-        if len > 0 {
+        if len > 0 && !use_static_in_buf {
             let _ = self.fn_free.call(&mut self.store, (ptr, len));
         }
         let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
@@ -828,6 +868,7 @@ fn instantiate_slot(
     TypedFunc<(i32, i32), i32>,
     TypedFunc<(i32, i32), i32>,
     Option<TypedFunc<(), i32>>,
+    bool,
 )> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(max_memory_bytes)
@@ -867,6 +908,21 @@ fn instantiate_slot(
         .get_typed_func::<(), i32>(&mut store, "guest_canonical_state")
         .ok();
 
+    let uses_static_mmio_in_buf = if memory.data_size(&store) >= MMIO_SCRATCH_END {
+        match fn_alloc.call(&mut store, 8) {
+            Ok(p) if p == IN_BUF_BASE as i32 => {
+                let _ = fn_free.call(&mut store, (p, 8));
+                let data = memory.data_mut(&mut store);
+                let hdr_end = HDR_END.min(data.len());
+                data[..hdr_end].fill(0);
+                true
+            }
+            _ => false,
+        }
+    } else {
+        false
+    };
+
     Ok((
         store,
         instance,
@@ -878,5 +934,6 @@ fn instantiate_slot(
         fn_step,
         fn_verify,
         fn_canonical,
+        uses_static_mmio_in_buf,
     ))
 }

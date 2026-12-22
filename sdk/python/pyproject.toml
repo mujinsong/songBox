@@ -15,4 +15,4 @@ where = ["."]
 include = ["songbox*"]
 
 [tool.setuptools.package-data]
-songbox = ["*.so", "*.pyd", "*.dylib"]
+songbox = ["*.so", "*.pyd", "*.dylib", "py.typed", "*.pyi"]

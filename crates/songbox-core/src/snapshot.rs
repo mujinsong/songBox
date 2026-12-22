@@ -95,9 +95,18 @@ pub enum MemorySnapshot {
 
 impl MemorySnapshot {
     pub fn capture(mem: &[u8], parent: Option<&MemorySnapshot>) -> Self {
+        Self::capture_with_zero_prefix(mem, parent, 0)
+    }
+
+    pub fn capture_with_zero_prefix(
+        mem: &[u8],
+        parent: Option<&MemorySnapshot>,
+        known_zero_prefix_bytes: usize,
+    ) -> Self {
         let wasm_page_count = (mem.len() / WASM_PAGE_SIZE) as u32;
         if mem.len() <= SMALL_SNAPSHOT_THRESHOLD_BYTES {
             let num_chunks = mem.len() / SMALL_CHUNK_SIZE;
+            let zero_prefix_chunks = (known_zero_prefix_bytes / SMALL_CHUNK_SIZE).min(num_chunks);
             let parent_chunks = match parent {
                 Some(Self::SmallCowChunks { chunks, .. }) => Some(chunks.as_ref()),
                 _ => None,
@@ -107,6 +116,12 @@ impl MemorySnapshot {
             for idx in 0..num_chunks {
                 let start = idx * SMALL_CHUNK_SIZE;
                 let slice = &mem[start..start + SMALL_CHUNK_SIZE];
+                if idx < zero_prefix_chunks {
+                    debug_assert!(is_all_zero(slice));
+                    out_chunks.push(Arc::clone(&ZERO_CHUNK_4K));
+                    reused_or_zero += 1;
+                    continue;
+                }
                 if is_all_zero(slice) {
                     out_chunks.push(Arc::clone(&ZERO_CHUNK_4K));
                     reused_or_zero += 1;
@@ -132,6 +147,8 @@ impl MemorySnapshot {
             };
         }
 
+        let zero_prefix_pages =
+            (known_zero_prefix_bytes / WASM_PAGE_SIZE).min(wasm_page_count as usize);
         let parent_pages = match parent {
             Some(Self::LargeCowPages { pages, .. }) => Some(pages.as_ref()),
             _ => None,
@@ -141,6 +158,18 @@ impl MemorySnapshot {
         for page_idx in 0..(wasm_page_count as usize) {
             let start = page_idx * WASM_PAGE_SIZE;
             let slice = &mem[start..start + WASM_PAGE_SIZE];
+            if page_idx < zero_prefix_pages {
+                debug_assert!(is_all_zero(slice));
+                if let Some(pp) = parent_pages {
+                    if let Some(existing) = pp.get(page_idx) {
+                        if Arc::ptr_eq(existing, &ZERO_PAGE_64K) {
+                            reused += 1;
+                        }
+                    }
+                }
+                out_pages.push(Arc::clone(&ZERO_PAGE_64K));
+                continue;
+            }
             if let Some(pp) = parent_pages {
                 if let Some(existing) = pp.get(page_idx) {
                     if existing.as_slice() == slice {

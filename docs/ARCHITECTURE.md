@@ -27,7 +27,11 @@
   - `memory_guard_size(64 * 1024)`
   - `memory_reservation_for_growth(0)`
   从而在 `vm.overcommit_memory = 0` 的默认 Linux 内核限制下安全运行池化分配器，避免 `ENOMEM`。
-- **热页常驻与手术式 MMIO 脏区清零**：`PoolingAllocationConfig` 仅面向热执行工作槽位（`num_workers * 2 + 4`）预分配槽位并设置 `linear_memory_keep_resident(256 * 1024)`；万级逻辑环境以 `TripletSnapshot` 形式复用这些热槽位，配合 `loaded_small_ptrs` / `loaded_page_ptrs` 跳过未变块拷贝，并以 `zero_dirty_mmio()` 仅清零控制头与本步触碰的输入/输出区（仅在触发宿主总线回调时才擦除 `0x4000..0x8000`），规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与整页 `memset` 开销。
+- **热页常驻、64 分片表、无锁亲和调度与 1-Call MMIO 快路径**：
+  - `envs` 拆分为 **64 分片** `RwLock<HashMap<...>>`（`(env_id as usize) & 63`），`snapshots` 拆分为 **16 分片**（`(snap_id as usize) & 15`）；`create_envs` 与 `fork_n` 先按分片分桶再按序加锁批量写入，消除大批量创建时的全局写锁竞争。
+  - `WorkerPoolQueue` 使用 `slot_busy: Box<[AtomicBool]>` + `waiters: AtomicUsize` + `SeqCst` fence/Condvar 兜底：优先尝试当前 `rayon::current_thread_index() % n` 无锁借用，再从 `preferred_env_id % n` 环形扫描；`step_batch` 单元素路径直接内联执行，避免 Rayon 唤醒抖动。
+  - `HotWorker` 实例化时探测 `guest_alloc(8) == IN_BUF_BASE (0x0040)`：命中 SongBox 静态 MMIO 协议且载荷 `<= 16,320 B` 时，宿主直接写入 `0x0040` 并将 `guest_alloc + guest_step + guest_free` 3 次跨边界调用压缩为 **1 次 Wasm 调用**。
+  - 配合 `loaded_small_ptrs` / `loaded_page_ptrs` 跳过未变块拷贝，并以 `zero_dirty_mmio()` 仅清零控制头与本步触碰的输入/输出区（仅在触发宿主总线回调时才擦除 `0x4000..0x8000`），规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与整页 `memset` 开销。
 - **零双层 JSON 的原生 PyO3 对象与 GIL 释放**：`crates/songbox-py/src/lib.rs` 直接暴露 `#[pyclass]` 的 `StepOutcome` / `EvalOutcome`（`.response` / `.report` 通过 `OnceLock<Py<PyAny>>` 按需惰性解析），并在 `reset_batch`、`step_batch`、`fork_n`、`state_hash_batch`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)` 交由 Rust Rayon 线程池多核并行执行。
 
 ### 2.2 微秒级三元组快照与分层 CoW 分叉（破局状态不可逆）
@@ -35,9 +39,9 @@
 - **锁定 `--target wasm` 连续线性内存后端**：MoonBit 在该后端采用编译期 **Perceus 精确引用计数**，无后台追踪式 GC 线程，堆状态紧凑驻留在连续线性内存中，轮次边界调用栈自然归零。
 - **自动导出全部未导出可变 Globals**：编译器通常将影子栈指针与分配器游标存放在未导出的可变 Wasm `Global` 中；`instrument_mutable_globals()` 在编译前利用 `wasmparser` + `wasm-encoder` 扫描 `ImportSection`、`GlobalSection` 与 `ExportSection`，将缺失导出的可变全局变量自动补充为 `__songbox_mut_global_{idx}`，确保快照与恢复 **100% 一致**（`finrisk_env.wasm` 共自动捕获 8 个可变 Globals）。
 - **原子“三元组快照”契约 (`TripletSnapshot`)**：
-  1. `MemorySnapshot`（自适应 4 KiB / 64 KiB 分层写时复制）：
-     - `SmallCowChunks`（`<= 256 KiB`）：按 **4 KiB 子页**切片，全零块统一去重至全局单例 `ZERO_CHUNK_4K`（消除 `[0..0x10000]` 64 KiB MMIO 前导零冗余），未变更的静态/堆块与父快照共享 `Arc<[u8; 4096]>` 指针。
-     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，与 `ZERO_PAGE_64K` 和父快照比对后复用 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
+  1. `MemorySnapshot`（自适应 4 KiB / 64 KiB 分层写时复制 + 前导零直跳）：
+     - `SmallCowChunks`（`<= 256 KiB`）：按 **4 KiB 子页**切片；当确认静态 MMIO 协议清零完毕时，`capture_with_zero_prefix(..., 0x10000)` 直接将前 16 个块绑定至全局单例 `ZERO_CHUNK_4K`（跳过 `is_all_zero` 全量扫描），未变更的静态/堆块与父快照共享 `Arc<[u8; 4096]>` 指针。
+     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，同样支持前导零页直跳，并与 `ZERO_PAGE_64K` 和父快照比对后复用 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
   2. `globals`：全部可变 Wasm Globals 镜像值（`I32` / `I64` / `F32` / `F64`）。
   3. `HostCtx`：宿主侧逻辑时钟、`ChaCha8Rng` 随机流内部状态、`Arc<BTreeMap>` CoW 虚拟文件系统、语义 HTTP 桩及事务 Outbox 游标。
 - **按需惰性 $O(1)$ 状态去重与事务回滚**：`TripletSnapshot` 使用 `OnceLock<[u8; 32]>` 惰性缓存 `canonical_state_hash` 与 `raw_memory_hash`（默认 `eager_state_hash = false`，避免每步二次调用 `guest_canonical_state()`）。显式调用 `state_hash()` 或并行 `state_hash_batch()` 时计算一次 **BLAKE3** 摘要并缓存，剥离读操作顺序与分配器空闲链表历史噪声，供图结构 RL（MCTS / GiGPO）精确去重；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
@@ -59,9 +63,9 @@
 实现位于 `crates/songbox-core/src/codemode.rs` 与 `sdk/python/songbox/codemode.py`：
 
 1. **契约高密度注入**：`schema_to_mbti()` 将冗长 JSON Schema / MCP Tool 列表转换为极简 `.mbti` 签名与强类型桩函数，大幅压缩上下文 Token。
-2. **常驻热检与报错蒸馏**：基于预热的 `moonbit/codemode-workspace/` 调用 `moon check --target wasm --output-json`，解析 NDJSON 结构化诊断并用 Levenshtein 编辑距离在已知符号表中模糊匹配拼写错误（如 `balnce_cents` → `did you mean balance_cents?`），压缩为几十 Token 的纠错提示。
+2. **常驻热检与报错蒸馏**：基于预热的 `moonbit/codemode-workspace/` 调用 `moon check --target wasm --output-json`，解析 NDJSON 结构化诊断并用 Levenshtein 编辑距离在已知符号表中模糊匹配拼写错误（如 `balnce_cents` → `did you mean balance_cents?`），同时为类型不匹配、`match` 漏分支（`Partial match` / `missing case`）、`Option` 与未处理 `raise` 受检错误生成高密度纠错提示，压缩为几十 Token。
 3. **快照兜底的原子执行**：`run_atomic_workflow()` 在静态检查通过后先对环境拍下 `TripletSnapshot`，再执行 JIT 模块与工具调用序列；任一环节失败或触发违规即刻无损回滚。
-4. **动态脚本 JIT 晋升**：验证通过的脚本按源码 BLAKE3 哈希编译为 `.cwasm` 并缓存在进程内 `skill_cache` 中，后续同类请求直接命中缓存以微秒级延迟调用。
+4. **动态脚本池化 JIT 晋升**：`CodeModeEngine` 使用 32 槽位 `PoolingAllocationConfig`（`linear_memory_keep_resident = 128 KiB`）、预构建并共享的 `jit_linker` 以及后台 1ms `EpochTicker` 看门狗；验证通过的脚本按源码 BLAKE3 哈希编译为 `.cwasm` 并缓存在进程内 `skill_cache` 中，后续同类请求直接命中缓存（实测 **6.0 µs `p50`**）。
 
 ### 2.5 多租户 MCP 插件细粒度隔离与可观测性
 

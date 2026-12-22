@@ -1,5 +1,6 @@
 use crate::aot_cache::AotCacheManager;
 use crate::error::{Result, SongBoxError};
+use crate::worker::EpochTicker;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -7,8 +8,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Instant;
-use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
+use wasmtime::{
+    Config, Engine, InstanceAllocationStrategy, Linker, Module, PoolingAllocationConfig, Store,
+    StoreLimits, StoreLimitsBuilder,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolContract {
@@ -219,13 +224,38 @@ pub fn distill_moon_json_output(
             .unwrap_or("")
             .to_string();
 
-        let suggestion = if let Some(tok) = extract_suspect_token(&raw_message) {
-            nearest_symbol(&tok, known_symbols).map(|near| format!("did you mean `{near}`?"))
-        } else if raw_message.contains("Option") || raw_message.contains("?") {
-            Some("handle Option with `match { Some(v) => .., None => .. }`".to_string())
-        } else {
-            None
-        };
+        let suggestion = extract_suspect_token(&raw_message)
+            .and_then(|tok| nearest_symbol(&tok, known_symbols))
+            .map(|near| format!("did you mean `{near}`?"))
+            .or_else(|| {
+                if raw_message.contains("Expr Type Mismatch")
+                    || (raw_message.contains("has type") && raw_message.contains("wanted"))
+                {
+                    Some(
+                        "align expression type with expected signature (check Int/Int64/String conversions)"
+                            .to_string(),
+                    )
+                } else if raw_message.contains("missing case")
+                    || raw_message.contains("Partial match")
+                    || raw_message.contains("not exhaustive")
+                {
+                    Some(
+                        "add missing match arm(s) or wildcard `_ => ...` for exhaustive match"
+                            .to_string(),
+                    )
+                } else if raw_message.contains("Function with error")
+                    || raw_message.contains("raise")
+                {
+                    Some(
+                        "handle raised error with `catch` / `try?` or mark function with `!`"
+                            .to_string(),
+                    )
+                } else if raw_message.contains("Option") || raw_message.contains("?") {
+                    Some("handle Option with `match { Some(v) => .., None => .. }`".to_string())
+                } else {
+                    None
+                }
+            });
 
         items.push(DistilledItem {
             error_code,
@@ -284,6 +314,8 @@ pub struct CodeModeEngine {
     moon_home: Option<PathBuf>,
     aot_cache: AotCacheManager,
     jit_engine: Engine,
+    jit_linker: Arc<Linker<StoreLimits>>,
+    _epoch_ticker: EpochTicker,
     skill_cache: Mutex<HashMap<String, Module>>,
     known_symbols: Mutex<Vec<String>>,
     workspace_lock: Mutex<()>,
@@ -299,11 +331,23 @@ impl CodeModeEngine {
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
         cfg.epoch_interruption(true);
+        cfg.memory_init_cow(true);
         cfg.memory_reservation(2 * 1024 * 1024);
         cfg.memory_guard_size(64 * 1024);
         cfg.memory_reservation_for_growth(0);
+        let mut pooling = PoolingAllocationConfig::default();
+        pooling
+            .total_core_instances(32)
+            .total_memories(32)
+            .total_tables(32)
+            .max_memory_size(2 * 1024 * 1024)
+            .linear_memory_keep_resident(128 * 1024)
+            .table_keep_resident(16 * 1024);
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
         let jit_engine = Engine::new(&cfg)?;
-        let aot_cache = AotCacheManager::new(cache_dir, "songbox:codemode:jit:v1")?;
+        let jit_linker = Arc::new(Linker::new(&jit_engine));
+        let epoch_ticker = EpochTicker::start(jit_engine.clone(), 1);
+        let aot_cache = AotCacheManager::new(cache_dir, "songbox:codemode:jit:v2:pool32")?;
 
         let default_symbols = vec![
             "account_id".to_string(),
@@ -321,6 +365,8 @@ impl CodeModeEngine {
             moon_home,
             aot_cache,
             jit_engine,
+            jit_linker,
+            _epoch_ticker: epoch_ticker,
             skill_cache: Mutex::new(HashMap::new()),
             known_symbols: Mutex::new(default_symbols),
             workspace_lock: Mutex::new(()),
@@ -468,8 +514,7 @@ impl CodeModeEngine {
         store.limiter(|l| l);
         store.set_fuel(fuel_budget.max(10_000))?;
         store.set_epoch_deadline(1_000);
-        let linker = Linker::new(&self.jit_engine);
-        let instance = linker.instantiate(&mut store, module)?;
+        let instance = self.jit_linker.instantiate(&mut store, module)?;
         let func = instance
             .get_typed_func::<i32, i32>(&mut store, "skill_run")
             .map_err(|e| SongBoxError::ProtocolError(format!("missing skill_run export: {e}")))?;

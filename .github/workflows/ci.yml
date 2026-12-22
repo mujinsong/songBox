@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+
+      - name: Install MoonBit CLI
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+          echo "MOON_HOME=$HOME/.moon" >> "$GITHUB_ENV"
+
+      - name: Check, test, and build MoonBit guest SDK
+        working-directory: moonbit/guest-sdk
+        run: |
+          moon check --target wasm
+          moon test --target wasm
+          moon build --target wasm --release --target-dir target
+
+      - name: Check and build Code Mode workspace
+        working-directory: moonbit/codemode-workspace
+        run: |
+          moon check --target wasm
+          moon build --target wasm --release --target-dir target
+
+      - name: Build & test Rust workspace
+        run: |
+          cargo build --workspace --release
+          cargo test --workspace --release
+
+      - name: Build Python wheel & run pytest
+        run: |
+          cp target/release/lib_native.so sdk/python/songbox/_native.abi3.so
+          python -m pip install --upgrade pip build wheel pytest
+          python -m build --no-isolation --wheel sdk/python
+          python -m pip install --force-reinstall sdk/python/dist/*.whl
+          pytest -v sdk/python/tests
+
+      - name: Test Go SDK (CGO)
+        working-directory: sdk/go
+        env:
+          CGO_ENABLED: "1"
+          LD_LIBRARY_PATH: ${{ github.workspace }}/target/release
+        run: |
+          go test -v ./...
