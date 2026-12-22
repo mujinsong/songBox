@@ -47,8 +47,8 @@ def test_codemode_warm_check_distill_self_heal_and_jit_cache(tmp_path):
     cm = CodeModeEngine(
         CODEMODE_WS,
         cache_dir=tmp_path / "cm_cache",
-        moon_bin=str(MOON_BIN),
-        moon_home=str(ROOT / ".toolchains/moon"),
+        moon_bin=".toolchains/moon/bin/moon",
+        moon_home=".toolchains/moon",
     )
     buggy_script = """///|
 #export_name("skill_run")

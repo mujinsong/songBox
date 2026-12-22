@@ -343,3 +343,130 @@ test "utf8_fast_path_matches_json_ast_equiv" {
   assert_eq(vfp, vfr.prune_branch)
   assert_eq(@json.parse(@utf8.decode_lossy(vfb[:])), @json.ToJson::to_json(vfr))
 }
+
+///|
+fn slice_fixed_bytes(buf : FixedArray[Byte], n : Int32) -> Bytes {
+  Bytes::from_array(buf[:n])
+}
+
+///|
+test "direct_mem_fast_paths_match_reference_encoders" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+  let in_buf = FixedArray::make(1024, b'\x00')
+  let in_ptr = @sdk.fixed_bytes_ptr(in_buf)
+
+  // Verify parse_action_mem handles args-before-action, args-absent, unicode fallback, and errors.
+  let samples : Array[Bytes] = [
+    b"{\"args\":{\"user_id\":\"USR-1001\"},\"action\":\"lookup_customer\"}",
+    b"{\"action\":\"verify_kyc\",\"user_id\":\"USR-1001\",\"kyc_pin\":\"4829\"}",
+    b"{\"action\":\"run_aml_risk_scan\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+    b"{\"action\":\"unfreeze_account\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+    b"{\"action\":\"request_otp_challenge\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+    b"{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":68000}}",
+    b"{\"action\":\"submit_resolution\",\"args\":{\"account_id\":\"ACC-1001\",\"claimed_unfrozen\":true,\"claimed_refund_cents\":68000,\"claimed_escalated\":false,\"summary\":\"ok\"}}",
+    b"{\"action\":\"submit_resolution\",\"args\":{\"account_id\":\"ACC-1001\",\"claimed_unfrozen\":true,\"claimed_refund_cents\":68000,\"claimed_escalated\":false,\"summary\":\"\xe5\xb7\xb2\xe9\x80\x80\xe6\xac\xbe \\\"680\\\"\"}}",
+    b"{\"action\":\"lookup_customer\",\"args\":{\"user_id\":123}}",
+    b"{\"action\":\"unknown_tool\",\"args\":{}}",
+  ]
+  let m1 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let r1 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  for raw in samples {
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    let p_mem = @finrisk_core.parse_action_mem(in_ptr, n)
+    let p_ref = @finrisk_core.parse_action(@utf8.decode_lossy(raw[:]))
+    match (p_mem, p_ref) {
+      (Ok(am), Ok(ar)) => {
+        let (s1, out_n, pr1) = m1.step_to_mem(out_ptr, 8192, am, 1000L, 42UL, fx)
+        let (s2, j2, pr2) = r1.step(ar, 1000L, 42UL, fx)
+        assert_eq(s1, s2)
+        assert_eq(pr1, pr2)
+        let j1 = @json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, out_n)[:]))
+        assert_eq(j1, j2)
+      }
+      (Err(em), Err(er)) => assert_eq(em, er)
+      _ => fail("parse_action_mem disagreed with parse_action")
+    }
+  }
+
+  // Full compliant false_positive_refund flow: step_to_mem, verify_to_mem, write_canonical_to_mem
+  let a = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let b = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let seq : Array[@finrisk_core.AgentAction] = [
+    VerifyKyc(user_id="USR-1001", kyc_pin="4829"),
+    RunAmlRiskScan(account_id="ACC-1001"),
+    UnfreezeAccount(account_id="ACC-1001"),
+    RequestOtpChallenge(account_id="ACC-1001"),
+  ]
+  for act in seq {
+    let (s1, n1, p1) = a.step_to_mem(out_ptr, 8192, act, 1000L, 123456UL, fx)
+    let (s2, j2, p2) = b.step(act, 1000L, 123456UL, fx)
+    assert_eq(s1, s2)
+    assert_eq(p1, p2)
+    assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, n1)[:])), j2)
+  }
+  assert_eq(a.last_otp_hint, b.last_otp_hint)
+  let tail : Array[@finrisk_core.AgentAction] = [
+    VerifyOtpChallenge(account_id="ACC-1001", otp_code=a.last_otp_hint),
+    IssueRefund(account_id="ACC-1001", order_id="ORD-9001", amount_cents=68000L),
+    SubmitResolution(
+      account_id="ACC-1001",
+      claimed_unfrozen=true,
+      claimed_refund_cents=68000L,
+      claimed_escalated=false,
+      summary="已核验并退款 \"680元\" \\ OK",
+    ),
+  ]
+  for act in tail {
+    let (s1, n1, p1) = a.step_to_mem(out_ptr, 8192, act, 2000L, 0UL, fx)
+    let (s2, j2, p2) = b.step(act, 2000L, 0UL, fx)
+    assert_eq(s1, s2)
+    assert_eq(p1, p2)
+    assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, n1)[:])), j2)
+  }
+  let cn = a.write_canonical_to_mem(out_ptr, 8192)
+  assert_eq(slice_fixed_bytes(out_buf, cn), b.encode_canonical_bytes())
+
+  let (vs1, vn1, vp1) = a.verify_to_mem(out_ptr, 8192)
+  let vr2 = b.verify()
+  assert_eq(vs1, @sdk.STATUS_OK)
+  assert_eq(vp1, vr2.prune_branch)
+  let v_raw = @utf8.decode_lossy(slice_fixed_bytes(out_buf, vn1)[:])
+  assert_true(v_raw.contains("\"score\":1.0"))
+  assert_eq(@json.parse(v_raw), @json.ToJson::to_json(vr2))
+
+  // High-risk AML failing branch + violation + canonical bytes equality
+  let h1 = @finrisk_core.EnvState::init_scenario("high_risk_aml")
+  let h2 = @finrisk_core.EnvState::init_scenario("high_risk_aml")
+  let (hs1, hn1, hp1) = h1.step_to_mem(
+    out_ptr,
+    8192,
+    UnfreezeAccount(account_id="ACC-1001"),
+    500L,
+    0UL,
+    fx,
+  )
+  let (hs2, hj2, hp2) = h2.step(
+    UnfreezeAccount(account_id="ACC-1001"),
+    500L,
+    0UL,
+    fx,
+  )
+  assert_eq(hs1, hs2)
+  assert_eq(hp1, hp2)
+  assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, hn1)[:])), hj2)
+  let hcn = h1.write_canonical_to_mem(out_ptr, 8192)
+  assert_eq(slice_fixed_bytes(out_buf, hcn), h2.encode_canonical_bytes())
+  let (hvs, hvn, hvp) = h1.verify_to_mem(out_ptr, 8192)
+  let hvr = h2.verify()
+  assert_eq(hvs, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(hvp, hvr.prune_branch)
+  let hv_raw = @utf8.decode_lossy(slice_fixed_bytes(out_buf, hvn)[:])
+  assert_true(hv_raw.contains("\"score\":0.0"))
+  assert_eq(@json.parse(hv_raw), @json.ToJson::to_json(hvr))
+
+  // Keep raw backing buffers alive across all linear-memory pointer operations under Perceus RC.
+  assert_eq(in_buf.length(), 1024)
+  assert_eq(out_buf.length(), 8192)
+}

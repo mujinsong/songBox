@@ -39,14 +39,20 @@ pub fn abi_free(_ptr : Int32, _size : Int32) -> Unit {
 }
 
 ///|
-/// Write raw bytes into the reserved MMIO output buffer and update header fields.
+/// Commit an output written directly into `OUT_BUF_BASE` and update MMIO header fields.
 /// Returns `status` code (0=Ok, 1=DomainError, 2=ComplianceViolation, 3=ProtocolError).
-pub fn write_output_bytes(
+pub fn commit_mmio_output(
   status : Int32,
-  bytes : Bytes,
+  out_len : Int32,
   prune_branch? : Bool = false,
 ) -> Int32 {
-  let n = write_bytes_prefix_to_mem(OUT_BUF_BASE, bytes, OUT_BUF_CAP)
+  let n = if out_len < 0 {
+    0
+  } else if out_len > OUT_BUF_CAP {
+    OUT_BUF_CAP
+  } else {
+    out_len
+  }
   mem_store32(HDR_MAGIC, MMIO_MAGIC)
   mem_store32(HDR_VERSION, MMIO_VERSION)
   mem_store32(HDR_OUT_PTR, OUT_BUF_BASE)
@@ -55,6 +61,18 @@ pub fn write_output_bytes(
   mem_store32(HDR_PRUNE_FLAG, if prune_branch { 1 } else { 0 })
   mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE)
   status
+}
+
+///|
+/// Write raw bytes into the reserved MMIO output buffer and update header fields.
+/// Returns `status` code (0=Ok, 1=DomainError, 2=ComplianceViolation, 3=ProtocolError).
+pub fn write_output_bytes(
+  status : Int32,
+  bytes : Bytes,
+  prune_branch? : Bool = false,
+) -> Int32 {
+  let n = write_bytes_prefix_to_mem(OUT_BUF_BASE, bytes, OUT_BUF_CAP)
+  commit_mmio_output(status, n, prune_branch=prune_branch)
 }
 
 ///|

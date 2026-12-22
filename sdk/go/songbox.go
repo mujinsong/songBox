@@ -26,6 +26,12 @@ type PoolConfig struct {
 	BaseClockMs            uint64 `json:"base_clock_ms,omitempty"`
 	ClockStepDeltaMs       uint64 `json:"clock_step_delta_ms,omitempty"`
 	EagerStateHash         bool   `json:"eager_state_hash,omitempty"`
+	SkillDir               string `json:"skill_dir,omitempty"`
+	AllowClock             *bool  `json:"allow_clock,omitempty"`
+	AllowRNG               *bool  `json:"allow_rng,omitempty"`
+	AllowMemFS             *bool  `json:"allow_memfs,omitempty"`
+	AllowHTTP              *bool  `json:"allow_http,omitempty"`
+	AllowOutbox            *bool  `json:"allow_outbox,omitempty"`
 }
 
 // StepOutcome captures the result, telemetry, and state hashes of one Wasm transition.
@@ -45,12 +51,67 @@ type StepOutcome struct {
 
 // EvalOutcome captures the co-located guest_verify report and latency.
 type EvalOutcome struct {
-	EnvID        uint64 `json:"env_id"`
-	Status       int    `json:"status"`
-	ReportJSON   string `json:"report_json"`
-	FuelConsumed uint64 `json:"fuel_consumed"`
-	LatencyUs    uint64 `json:"latency_us"`
-	StateHashHex string `json:"state_hash_hex"`
+	EnvID          uint64  `json:"env_id"`
+	Status         int     `json:"status"`
+	ReportJSON     string  `json:"report_json"`
+	FuelConsumed   uint64  `json:"fuel_consumed"`
+	LatencyUs      uint64  `json:"latency_us"`
+	StateHashHex   string  `json:"state_hash_hex"`
+	Score          float64 `json:"score"`
+	HardGatePassed bool    `json:"hard_gate_passed"`
+}
+
+// GeneratedContract holds compressed MoonBit .mbti signatures and stub bindings.
+type GeneratedContract struct {
+	MBTI             string   `json:"mbti"`
+	MoonBitStubs     string   `json:"moonbit_stubs"`
+	KnownSymbols     []string `json:"known_symbols"`
+	RawSchemaChars   int      `json:"raw_schema_chars"`
+	MBTIChars        int      `json:"mbti_chars"`
+	CompressionRatio float64  `json:"compression_ratio"`
+}
+
+// DistilledItem represents one distilled MoonBit static diagnostic entry.
+type DistilledItem struct {
+	ErrorCode  int64   `json:"error_code"`
+	Loc        string  `json:"loc"`
+	RawMessage string  `json:"raw_message"`
+	Suggestion *string `json:"suggestion"`
+}
+
+// DistilledDiagnostics summarizes compact static check output for LLM self-healing.
+type DistilledDiagnostics struct {
+	OK              bool            `json:"ok"`
+	CheckLatencyMs  float64         `json:"check_latency_ms"`
+	ErrorCount      int             `json:"error_count"`
+	CompactPrompt   string          `json:"compact_prompt"`
+	EstimatedTokens int             `json:"estimated_tokens"`
+	Items           []DistilledItem `json:"items"`
+}
+
+// CodeModeConfig configures a warm MoonBit CodeModeEngine instance.
+type CodeModeConfig struct {
+	WorkspaceDir string `json:"workspace_dir"`
+	CacheDir     string `json:"cache_dir,omitempty"`
+	MoonBin      string `json:"moon_bin,omitempty"`
+	MoonHome     string `json:"moon_home,omitempty"`
+}
+
+// CodeModeExecResult reports compilation, cache hit, Fuel, and result of a JIT skill run.
+type CodeModeExecResult struct {
+	OK           bool                  `json:"ok"`
+	CacheHit     bool                  `json:"cache_hit"`
+	CompileMs    float64               `json:"compile_ms"`
+	ExecUs       uint64                `json:"exec_us"`
+	ReturnValue  int32                 `json:"return_value"`
+	FuelConsumed uint64                `json:"fuel_consumed"`
+	SkillHash    string                `json:"skill_hash"`
+	Diagnostics  *DistilledDiagnostics `json:"diagnostics"`
+}
+
+// CodeModeEngine wraps a native warm MoonBit static check + JIT .cwasm engine.
+type CodeModeEngine struct {
+	ptr *C.SongBoxCodeMode
 }
 
 // SnapshotStats reports adaptive CoW memory deduplication metrics for one snapshot.
@@ -372,6 +433,17 @@ func (p *Pool) ImportSnapshot(blob []byte) (uint64, error) {
 	return id, nil
 }
 
+// ExportOpenAITools extracts OpenAI function-calling definitions from a SKILL.md directory.
+func ExportOpenAITools(skillDir string) (string, error) {
+	cDir := C.CString(skillDir)
+	defer C.free(unsafe.Pointer(cDir))
+	raw := C.songbox_export_openai_tools(cDir)
+	if raw == nil {
+		return "", lastError()
+	}
+	return takeCString(raw), nil
+}
+
 // ExportMCPTools extracts MCP tool definitions from a SKILL.md directory.
 func ExportMCPTools(skillDir string) (string, error) {
 	cDir := C.CString(skillDir)
@@ -381,6 +453,115 @@ func ExportMCPTools(skillDir string) (string, error) {
 		return "", lastError()
 	}
 	return takeCString(raw), nil
+}
+
+// ExportSkillMBTI extracts a compact MoonBit .mbti contract from a SKILL.md directory.
+func ExportSkillMBTI(skillDir string, pkgName string) (GeneratedContract, error) {
+	cDir := C.CString(skillDir)
+	cPkg := C.CString(pkgName)
+	defer C.free(unsafe.Pointer(cDir))
+	defer C.free(unsafe.Pointer(cPkg))
+	raw := C.songbox_skill_to_mbti(cDir, cPkg)
+	if raw == nil {
+		return GeneratedContract{}, lastError()
+	}
+	var out GeneratedContract
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return GeneratedContract{}, err
+	}
+	return out, nil
+}
+
+// SchemaToMBTI converts JSON Schema tool definitions into compact MoonBit .mbti signatures.
+func SchemaToMBTI(pkgName string, toolsJSON string) (GeneratedContract, error) {
+	cPkg := C.CString(pkgName)
+	cTools := C.CString(toolsJSON)
+	defer C.free(unsafe.Pointer(cPkg))
+	defer C.free(unsafe.Pointer(cTools))
+	raw := C.songbox_schema_to_mbti(cPkg, cTools)
+	if raw == nil {
+		return GeneratedContract{}, lastError()
+	}
+	var out GeneratedContract
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return GeneratedContract{}, err
+	}
+	return out, nil
+}
+
+// NewCodeModeEngine creates a warm MoonBit CodeMode static check and JIT .cwasm engine.
+func NewCodeModeEngine(cfg CodeModeConfig) (*CodeModeEngine, error) {
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	ptr := C.songbox_codemode_create(cs)
+	if ptr == nil {
+		return nil, lastError()
+	}
+	return &CodeModeEngine{ptr: ptr}, nil
+}
+
+// Close destroys the underlying native CodeModeEngine.
+func (c *CodeModeEngine) Close() {
+	if c.ptr != nil {
+		C.songbox_codemode_destroy(c.ptr)
+		c.ptr = nil
+	}
+}
+
+// RegisterSymbols adds known identifiers for Levenshtein typo suggestions.
+func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
+	b, err := json.Marshal(symbols)
+	if err != nil {
+		return err
+	}
+	cs := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cs))
+	if rc := C.songbox_codemode_register_symbols(c.ptr, cs); rc != 0 {
+		return lastError()
+	}
+	return nil
+}
+
+// CheckAndDistill runs warm `moon check --output-json` and distills static errors.
+func (c *CodeModeEngine) CheckAndDistill(scriptSrc string) (DistilledDiagnostics, error) {
+	cs := C.CString(scriptSrc)
+	defer C.free(unsafe.Pointer(cs))
+	raw := C.songbox_codemode_check_and_distill(c.ptr, cs)
+	if raw == nil {
+		return DistilledDiagnostics{}, lastError()
+	}
+	var out DistilledDiagnostics
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return DistilledDiagnostics{}, err
+	}
+	return out, nil
+}
+
+// RunScriptJIT compiles/promotes scriptSrc to .cwasm and executes skill_run(param).
+func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget uint64) (CodeModeExecResult, error) {
+	cs := C.CString(scriptSrc)
+	defer C.free(unsafe.Pointer(cs))
+	raw := C.songbox_codemode_run_jit(c.ptr, cs, C.int32_t(param), C.uint64_t(fuelBudget))
+	if raw == nil {
+		return CodeModeExecResult{}, lastError()
+	}
+	var out CodeModeExecResult
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return CodeModeExecResult{}, err
+	}
+	return out, nil
+}
+
+// CachedSkillCount returns the number of JIT skills cached in memory.
+func (c *CodeModeEngine) CachedSkillCount() uint64 {
+	if c.ptr == nil {
+		return 0
+	}
+	return uint64(C.songbox_codemode_cached_count(c.ptr))
 }
 
 // HandleMCPRPC serves one MCP JSON-RPC 2.0 request against a sandboxed env.

@@ -1,8 +1,11 @@
-use songbox_core::{PoolConfig, SandboxPool, SkillPackage};
+use songbox_core::{
+    schema_to_mbti, CodeModeEngine, PoolConfig, SandboxPool, SkillPackage, ToolContract,
+};
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -33,6 +36,9 @@ unsafe fn read_c_str<'a>(ptr: *const c_char, name: &str) -> Result<&'a str, Stri
 
 #[repr(C)]
 pub struct SongBoxPool(SandboxPool);
+
+#[repr(C)]
+pub struct SongBoxCodeMode(CodeModeEngine);
 
 #[no_mangle]
 pub extern "C" fn songbox_last_error() -> *mut c_char {
@@ -84,6 +90,32 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
         }
         if let Some(e) = val.get("eager_state_hash").and_then(|v| v.as_bool()) {
             cfg.eager_state_hash = e;
+        }
+        if let Some(skill_dir) = val.get("skill_dir").and_then(|v| v.as_str()) {
+            if !skill_dir.is_empty() {
+                cfg = cfg.with_skill_dir(skill_dir).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(b) = val.get("allow_clock").and_then(|v| v.as_bool()) {
+            cfg.policy.allow_clock = b;
+        }
+        if let Some(b) = val.get("allow_rng").and_then(|v| v.as_bool()) {
+            cfg.policy.allow_rng = b;
+        }
+        if let Some(b) = val.get("allow_memfs").and_then(|v| v.as_bool()) {
+            cfg.policy.allow_memfs = b;
+            cfg.policy.max_memfs_bytes = if b { 512 * 1024 } else { 0 };
+        }
+        if let Some(b) = val.get("allow_http").and_then(|v| v.as_bool()) {
+            cfg.policy.allowed_http_prefixes = if b {
+                vec!["/".to_string()]
+            } else {
+                Vec::new()
+            };
+        }
+        if let Some(b) = val.get("allow_outbox").and_then(|v| v.as_bool()) {
+            cfg.policy.allow_outbox = b;
+            cfg.policy.max_outbox_entries = if b { 128 } else { 0 };
         }
         let pool = SandboxPool::new(cfg).map_err(|e| e.to_string())?;
         Ok::<_, String>(Box::into_raw(Box::new(SongBoxPool(pool))))
@@ -725,6 +757,27 @@ pub unsafe extern "C" fn songbox_import_snapshot(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_export_openai_tools(skill_dir: *const c_char) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let dir = read_c_str(skill_dir, "skill_dir")?;
+        let pkg = SkillPackage::load_from_dir(dir).map_err(|e| e.to_string())?;
+        Ok::<_, String>(pkg.to_openai_tools_json().to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_export_openai_tools");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_export_mcp_tools(skill_dir: *const c_char) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -743,6 +796,215 @@ pub unsafe extern "C" fn songbox_export_mcp_tools(skill_dir: *const c_char) -> *
             std::ptr::null_mut()
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_skill_to_mbti(
+    skill_dir: *const c_char,
+    pkg_name: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let dir = read_c_str(skill_dir, "skill_dir")?;
+        let pkg_s = if pkg_name.is_null() {
+            "songbox/skill"
+        } else {
+            read_c_str(pkg_name, "pkg_name")?
+        };
+        let pkg = SkillPackage::load_from_dir(dir).map_err(|e| e.to_string())?;
+        serde_json::to_string(&pkg.to_mbti(pkg_s)).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_skill_to_mbti");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_schema_to_mbti(
+    pkg_name: *const c_char,
+    tools_json: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let pkg_s = read_c_str(pkg_name, "pkg_name")?;
+        let tools_s = read_c_str(tools_json, "tools_json")?;
+        let tools: Vec<ToolContract> =
+            serde_json::from_str(tools_s).map_err(|e| e.to_string())?;
+        let gen = schema_to_mbti(pkg_s, &tools);
+        serde_json::to_string(&gen).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_schema_to_mbti");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_create(
+    config_json: *const c_char,
+) -> *mut SongBoxCodeMode {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let cfg_str = read_c_str(config_json, "config_json")?;
+        let val: serde_json::Value =
+            serde_json::from_str(cfg_str).map_err(|e| format!("invalid codemode config json: {e}"))?;
+        let workspace_dir = val
+            .get("workspace_dir")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "missing workspace_dir".to_string())?;
+        let cache_dir = val
+            .get("cache_dir")
+            .and_then(|v| v.as_str())
+            .unwrap_or(".songbox_cache/codemode");
+        let moon_bin = val
+            .get("moon_bin")
+            .and_then(|v| v.as_str())
+            .unwrap_or("moon");
+        let moon_home = val
+            .get("moon_home")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("MOON_HOME").map(PathBuf::from));
+        let engine = CodeModeEngine::new(workspace_dir, cache_dir, moon_bin, moon_home)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(Box::into_raw(Box::new(SongBoxCodeMode(engine))))
+    }));
+    match res {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_codemode_create");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_destroy(engine: *mut SongBoxCodeMode) {
+    if !engine.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(engine));
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_register_symbols(
+    engine: *mut SongBoxCodeMode,
+    symbols_json: *const c_char,
+) -> i32 {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return Err("null codemode engine".to_string());
+        }
+        let s = read_c_str(symbols_json, "symbols_json")?;
+        let symbols: Vec<String> = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        (*engine).0.register_symbols(symbols);
+        Ok::<_, String>(())
+    }));
+    match res {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_codemode_register_symbols");
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_check_and_distill(
+    engine: *mut SongBoxCodeMode,
+    script_src: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return Err("null codemode engine".to_string());
+        }
+        let src = read_c_str(script_src, "script_src")?;
+        let diag = (*engine).0.check_and_distill(src).map_err(|e| e.to_string())?;
+        serde_json::to_string(&diag).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_codemode_check_and_distill");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_run_jit(
+    engine: *mut SongBoxCodeMode,
+    script_src: *const c_char,
+    param: i32,
+    fuel_budget: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() {
+            return Err("null codemode engine".to_string());
+        }
+        let src = read_c_str(script_src, "script_src")?;
+        let fuel = if fuel_budget == 0 {
+            2_000_000
+        } else {
+            fuel_budget
+        };
+        let out = (*engine)
+            .0
+            .run_script_jit(src, param, fuel)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_codemode_run_jit");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_cached_count(engine: *mut SongBoxCodeMode) -> u64 {
+    if engine.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| (*engine).0.cached_skill_count() as u64)).unwrap_or(0)
 }
 
 #[no_mangle]

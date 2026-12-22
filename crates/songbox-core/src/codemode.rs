@@ -8,12 +8,85 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use wasmtime::{
-    Config, Engine, InstanceAllocationStrategy, Linker, Module, PoolingAllocationConfig, Store,
-    StoreLimits, StoreLimitsBuilder,
+    Config, Engine, Global, InstanceAllocationStrategy, Linker, Memory, Module,
+    PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, Val,
 };
+
+const MAX_WARM_JIT_SLOTS: usize = 16;
+
+struct WarmJitSlot {
+    store: Store<StoreLimits>,
+    func: TypedFunc<i32, i32>,
+    memory: Option<Memory>,
+    initial_mem_bytes: usize,
+    globals: Vec<(Global, Val)>,
+}
+
+struct CachedJitSkill {
+    module: Module,
+    initial_mem: Vec<u8>,
+    warm_slots: Mutex<Vec<WarmJitSlot>>,
+}
+
+fn resolve_abs_path(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn find_wasm_opt(moon_home: Option<&Path>) -> Option<PathBuf> {
+    if let Some(mh) = moon_home {
+        if let Some(parent) = mh.parent() {
+            let candidate = parent.join("binaryen").join("bin").join("wasm-opt");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    Some(PathBuf::from("wasm-opt"))
+}
+
+fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_dir: &Path) -> Vec<u8> {
+    let Some(opt_bin) = find_wasm_opt(moon_home) else {
+        return wasm_bytes;
+    };
+    let pid = std::process::id();
+    let in_path = work_dir.join(format!(".opt_in_{pid}.wasm"));
+    let out_path = work_dir.join(format!(".opt_out_{pid}.wasm"));
+    if fs::write(&in_path, &wasm_bytes).is_err() {
+        return wasm_bytes;
+    }
+    let ok = Command::new(opt_bin)
+        .args(["--all-features", "-O3"])
+        .arg(&in_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let result = if ok {
+        fs::read(&out_path).unwrap_or(wasm_bytes)
+    } else {
+        wasm_bytes
+    };
+    let _ = fs::remove_file(&in_path);
+    let _ = fs::remove_file(&out_path);
+    result
+}
+
+fn trim_trailing_zeros(bytes: &[u8]) -> Vec<u8> {
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == 0 {
+        end -= 1;
+    }
+    bytes[..end].to_vec()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolContract {
@@ -317,7 +390,8 @@ pub struct CodeModeEngine {
     jit_engine: Engine,
     jit_linker: Arc<Linker<StoreLimits>>,
     _epoch_ticker: EpochTicker,
-    skill_cache: Mutex<HashMap<String, Module>>,
+    skill_cache: Mutex<HashMap<String, Arc<CachedJitSkill>>>,
+    total_warm_slots: AtomicUsize,
     known_symbols: Mutex<Vec<String>>,
     workspace_lock: Mutex<()>,
 }
@@ -329,6 +403,22 @@ impl CodeModeEngine {
         moon_bin: impl Into<PathBuf>,
         moon_home: Option<PathBuf>,
     ) -> Result<Self> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let workspace_dir = resolve_abs_path(&cwd, workspace_dir.as_ref());
+        let cache_dir = resolve_abs_path(&cwd, cache_dir.as_ref());
+        let moon_home = moon_home.map(|p| resolve_abs_path(&cwd, &p));
+        let raw_moon_bin: PathBuf = moon_bin.into();
+        let moon_bin = if raw_moon_bin.is_absolute() {
+            raw_moon_bin
+        } else {
+            let rel = cwd.join(&raw_moon_bin);
+            if rel.exists() || raw_moon_bin.components().count() > 1 {
+                rel
+            } else {
+                raw_moon_bin
+            }
+        };
+
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
         cfg.epoch_interruption(true);
@@ -348,9 +438,9 @@ impl CodeModeEngine {
         let jit_engine = Engine::new(&cfg)?;
         let jit_linker = Arc::new(Linker::new(&jit_engine));
         let epoch_ticker = EpochTicker::start(jit_engine.clone(), 1);
-        let skills_dir = cache_dir.as_ref().join("skills");
+        let skills_dir = cache_dir.join("skills");
         fs::create_dir_all(&skills_dir)?;
-        let aot_cache = AotCacheManager::new(cache_dir, "songbox:codemode:jit:v2:pool32")?;
+        let aot_cache = AotCacheManager::new(&cache_dir, "songbox:codemode:jit:v2:pool32")?;
 
         let default_symbols = vec![
             "account_id".to_string(),
@@ -363,8 +453,8 @@ impl CodeModeEngine {
         ];
 
         Ok(Self {
-            workspace_dir: workspace_dir.as_ref().to_path_buf(),
-            moon_bin: moon_bin.into(),
+            workspace_dir,
+            moon_bin,
             moon_home,
             aot_cache,
             skills_dir,
@@ -372,6 +462,7 @@ impl CodeModeEngine {
             jit_linker,
             _epoch_ticker: epoch_ticker,
             skill_cache: Mutex::new(HashMap::new()),
+            total_warm_slots: AtomicUsize::new(0),
             known_symbols: Mutex::new(default_symbols),
             workspace_lock: Mutex::new(()),
         })
@@ -438,8 +529,8 @@ impl CodeModeEngine {
     ) -> Result<CodeModeExecResult> {
         let skill_hash = blake3::hash(script_src.as_bytes()).to_hex().to_string();
 
-        if let Some(module) = self.skill_cache.lock().get(&skill_hash).cloned() {
-            let (ret, fuel_used, exec_us) = self.exec_cached_module(&module, param, fuel_budget)?;
+        if let Some(skill) = self.skill_cache.lock().get(&skill_hash).cloned() {
+            let (ret, fuel_used, exec_us) = self.exec_cached_skill(&skill, param, fuel_budget)?;
             return Ok(CodeModeExecResult {
                 ok: true,
                 cache_hit: true,
@@ -458,15 +549,14 @@ impl CodeModeEngine {
         if disk_wasm_path.exists() {
             let t_load = Instant::now();
             if let Ok(wasm_bytes) = fs::read(&disk_wasm_path) {
-                if let Ok((module, _)) =
+                if let Ok((module, artifact)) =
                     self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)
                 {
                     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                    self.skill_cache
-                        .lock()
-                        .insert(skill_hash.clone(), module.clone());
+                    let skill =
+                        self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
                     let (ret, fuel_used, exec_us) =
-                        self.exec_cached_module(&module, param, fuel_budget)?;
+                        self.exec_cached_skill(&skill, param, fuel_budget)?;
                     return Ok(CodeModeExecResult {
                         ok: true,
                         cache_hit: true,
@@ -518,20 +608,20 @@ impl CodeModeEngine {
         let wasm_path = self
             .workspace_dir
             .join("target/wasm/release/build/runner/runner.wasm");
-        let wasm_bytes = fs::read(&wasm_path)?;
+        let raw_wasm_bytes = fs::read(&wasm_path)?;
+        let wasm_bytes = try_wasm_opt(self.moon_home.as_deref(), raw_wasm_bytes, &self.skills_dir);
         let tmp_wasm = self
             .skills_dir
             .join(format!("{skill_hash}.{}.tmp", std::process::id()));
         if fs::write(&tmp_wasm, &wasm_bytes).is_ok() {
             let _ = fs::rename(&tmp_wasm, &disk_wasm_path);
         }
-        let (module, _) = self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)?;
-        self.skill_cache
-            .lock()
-            .insert(skill_hash.clone(), module.clone());
+        let (module, artifact) = self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)?;
         drop(_guard);
 
-        let (ret, fuel_used, exec_us) = self.exec_cached_module(&module, param, fuel_budget)?;
+        let skill =
+            self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
+        let (ret, fuel_used, exec_us) = self.exec_cached_skill(&skill, param, fuel_budget)?;
         Ok(CodeModeExecResult {
             ok: true,
             cache_hit: false,
@@ -544,23 +634,161 @@ impl CodeModeEngine {
         })
     }
 
-    fn exec_cached_module(&self, module: &Module, param: i32, fuel_budget: u64) -> Result<(i32, u64, u64)> {
-        let t0 = Instant::now();
+    fn instantiate_warm_slot(
+        &self,
+        module: &Module,
+        mut_global_names: &[String],
+    ) -> Result<(WarmJitSlot, Vec<u8>)> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(2 * 1024 * 1024)
             .build();
         let mut store = Store::new(&self.jit_engine, limits);
         store.limiter(|l| l);
-        store.set_fuel(fuel_budget.max(10_000))?;
+        store.set_fuel(10_000_000)?;
         store.set_epoch_deadline(1_000);
         let instance = self.jit_linker.instantiate(&mut store, module)?;
         let func = instance
             .get_typed_func::<i32, i32>(&mut store, "skill_run")
             .map_err(|e| SongBoxError::ProtocolError(format!("missing skill_run export: {e}")))?;
-        let start_fuel = store.get_fuel().unwrap_or(fuel_budget);
-        let ret = func.call(&mut store, param)?;
-        let used = start_fuel.saturating_sub(store.get_fuel().unwrap_or(0));
-        Ok((ret, used, t0.elapsed().as_micros() as u64))
+        let memory = instance.get_memory(&mut store, "memory");
+        let (initial_mem_bytes, initial_mem) = match memory {
+            Some(m) => {
+                let data = m.data(&store);
+                (data.len(), trim_trailing_zeros(data))
+            }
+            None => (0, Vec::new()),
+        };
+        let mut globals = Vec::with_capacity(mut_global_names.len());
+        for name in mut_global_names {
+            if let Some(g) = instance.get_global(&mut store, name) {
+                let val = g.get(&mut store);
+                globals.push((g, val));
+            }
+        }
+        Ok((
+            WarmJitSlot {
+                store,
+                func,
+                memory,
+                initial_mem_bytes,
+                globals,
+            },
+            initial_mem,
+        ))
+    }
+
+    fn build_and_insert_skill(
+        &self,
+        skill_hash: &str,
+        module: Module,
+        mut_global_names: &[String],
+    ) -> Result<Arc<CachedJitSkill>> {
+        let (slot, initial_mem) = self.instantiate_warm_slot(&module, mut_global_names)?;
+        let mut slots = Vec::new();
+        let prev = self.total_warm_slots.fetch_add(1, Ordering::Relaxed);
+        if prev < MAX_WARM_JIT_SLOTS {
+            slots.push(slot);
+        } else {
+            self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
+        }
+        let skill = Arc::new(CachedJitSkill {
+            module,
+            initial_mem,
+            warm_slots: Mutex::new(slots),
+        });
+        self.skill_cache
+            .lock()
+            .insert(skill_hash.to_string(), Arc::clone(&skill));
+        Ok(skill)
+    }
+
+    fn exec_cached_skill(
+        &self,
+        skill: &CachedJitSkill,
+        param: i32,
+        fuel_budget: u64,
+    ) -> Result<(i32, u64, u64)> {
+        let t0 = Instant::now();
+        let (mut slot, counted_in_pool) = match skill.warm_slots.lock().pop() {
+            Some(s) => (s, true),
+            None => {
+                let limits = StoreLimitsBuilder::new()
+                    .memory_size(2 * 1024 * 1024)
+                    .build();
+                let mut store = Store::new(&self.jit_engine, limits);
+                store.limiter(|l| l);
+                store.set_fuel(fuel_budget.max(10_000))?;
+                store.set_epoch_deadline(1_000);
+                let instance = self.jit_linker.instantiate(&mut store, &skill.module)?;
+                let func = instance
+                    .get_typed_func::<i32, i32>(&mut store, "skill_run")
+                    .map_err(|e| {
+                        SongBoxError::ProtocolError(format!("missing skill_run export: {e}"))
+                    })?;
+                let memory = instance.get_memory(&mut store, "memory");
+                let initial_mem_bytes = memory.map(|m| m.data_size(&store)).unwrap_or(0);
+                let globals = Vec::new();
+                (
+                    WarmJitSlot {
+                        store,
+                        func,
+                        memory,
+                        initial_mem_bytes,
+                        globals,
+                    },
+                    false,
+                )
+            }
+        };
+
+        let budget = fuel_budget.max(10_000);
+        slot.store.set_fuel(budget)?;
+        slot.store.set_epoch_deadline(1_000);
+        let start_fuel = slot.store.get_fuel().unwrap_or(budget);
+        let call_res = slot.func.call(&mut slot.store, param);
+        let remaining_fuel = slot.store.get_fuel().unwrap_or(0);
+        let used = start_fuel.saturating_sub(remaining_fuel);
+        let exec_us = t0.elapsed().as_micros() as u64;
+
+        let ret = match call_res {
+            Ok(v) => v,
+            Err(e) => {
+                if counted_in_pool {
+                    self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
+                }
+                return Err(e.into());
+            }
+        };
+
+        if counted_in_pool {
+            let mem_ok = match slot.memory {
+                Some(m) => {
+                    let cur_len = m.data_size(&slot.store);
+                    if cur_len != slot.initial_mem_bytes {
+                        false
+                    } else {
+                        let data = m.data_mut(&mut slot.store);
+                        let pfx_len = skill.initial_mem.len().min(cur_len);
+                        data[..pfx_len].copy_from_slice(&skill.initial_mem[..pfx_len]);
+                        if cur_len > pfx_len {
+                            data[pfx_len..cur_len].fill(0);
+                        }
+                        true
+                    }
+                }
+                None => true,
+            };
+            if mem_ok {
+                for (g, val) in &slot.globals {
+                    let _ = g.set(&mut slot.store, val.clone());
+                }
+                skill.warm_slots.lock().push(slot);
+            } else {
+                self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+
+        Ok((ret, used, exec_us))
     }
 
     pub fn cached_skill_count(&self) -> usize {

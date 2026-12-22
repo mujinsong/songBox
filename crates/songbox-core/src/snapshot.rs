@@ -116,9 +116,90 @@ impl MemorySnapshot {
             let num_chunks = mem.len() / SMALL_CHUNK_SIZE;
             let zero_prefix_chunks = (known_zero_prefix_bytes / SMALL_CHUNK_SIZE).min(num_chunks);
             let parent_chunks = match parent {
-                Some(Self::SmallCowChunks { chunks, .. }) => Some(chunks.as_ref()),
+                Some(Self::SmallCowChunks {
+                    wasm_page_count: p_pages,
+                    chunks,
+                    ..
+                }) if *p_pages == wasm_page_count => Some(chunks),
                 _ => None,
             };
+            if let Some(p_chunks) = parent_chunks {
+                if p_chunks.len() == num_chunks
+                    && p_chunks[..zero_prefix_chunks].iter().all(Option::is_none)
+                {
+                    let mut first_diff = None;
+                    for idx in zero_prefix_chunks..num_chunks {
+                        let start = idx * SMALL_CHUNK_SIZE;
+                        let slice = &mem[start..start + SMALL_CHUNK_SIZE];
+                        let same = match &p_chunks[idx] {
+                            Some(existing) => existing.as_slice() == slice,
+                            None => is_all_zero(slice),
+                        };
+                        if !same {
+                            first_diff = Some(idx);
+                            break;
+                        }
+                    }
+                    let Some(first_idx) = first_diff else {
+                        let reused_or_zero = match parent {
+                            Some(Self::SmallCowChunks {
+                                reused_or_zero_chunks,
+                                ..
+                            }) => *reused_or_zero_chunks,
+                            _ => num_chunks,
+                        };
+                        return Self::SmallCowChunks {
+                            wasm_page_count,
+                            chunks: Arc::clone(p_chunks),
+                            reused_or_zero_chunks: reused_or_zero,
+                        };
+                    };
+                    let mut out_chunks = Vec::with_capacity(num_chunks);
+                    for existing in &p_chunks[..first_idx] {
+                        out_chunks.push(existing.as_ref().map(Arc::clone));
+                    }
+                    let mut reused_or_zero = first_idx;
+                    for idx in first_idx..num_chunks {
+                        let start = idx * SMALL_CHUNK_SIZE;
+                        let slice = &mem[start..start + SMALL_CHUNK_SIZE];
+                        if idx > first_idx {
+                            match &p_chunks[idx] {
+                                Some(existing) => {
+                                    if existing.as_slice() == slice {
+                                        out_chunks.push(Some(Arc::clone(existing)));
+                                        reused_or_zero += 1;
+                                        continue;
+                                    }
+                                    if is_all_zero(slice) {
+                                        out_chunks.push(None);
+                                        reused_or_zero += 1;
+                                        continue;
+                                    }
+                                }
+                                None => {
+                                    if is_all_zero(slice) {
+                                        out_chunks.push(None);
+                                        reused_or_zero += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else if is_all_zero(slice) {
+                            out_chunks.push(None);
+                            reused_or_zero += 1;
+                            continue;
+                        }
+                        let mut boxed = Box::new([0u8; SMALL_CHUNK_SIZE]);
+                        boxed.copy_from_slice(slice);
+                        out_chunks.push(Some(Arc::from(boxed)));
+                    }
+                    return Self::SmallCowChunks {
+                        wasm_page_count,
+                        chunks: Arc::from(out_chunks),
+                        reused_or_zero_chunks: reused_or_zero,
+                    };
+                }
+            }
             let mut out_chunks = Vec::with_capacity(num_chunks);
             let mut reused_or_zero = 0usize;
             for idx in 0..num_chunks {

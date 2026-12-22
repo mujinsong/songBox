@@ -31,3 +31,22 @@ pub fn format_compact_error_utf8(
   buf.write_byte(b'}')
   buf.to_bytes()
 }
+
+///|
+pub fn write_compact_error_to_mem(
+  out_base : Int32,
+  out_cap : Int32,
+  code : String,
+  action : String,
+  hint : String,
+) -> Int32 {
+  let limit = out_base + out_cap
+  let mut p = mem_write_raw(out_base, limit, b"{\"ok\":false,\"err\":")
+  p = mem_write_json_str(p, limit, code)
+  p = mem_write_raw(p, limit, b",\"action\":")
+  p = mem_write_json_str(p, limit, action)
+  p = mem_write_raw(p, limit, b",\"hint\":")
+  p = mem_write_json_str(p, limit, hint)
+  p = mem_write_byte(p, limit, 125)
+  p - out_base
+}

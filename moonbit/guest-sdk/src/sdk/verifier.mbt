@@ -43,8 +43,8 @@ pub fn assert_eq_int64(
   {
     name,
     passed: expected == actual,
-    expected: expected.to_string(),
-    actual: actual.to_string(),
+    expected: i64_to_decimal_string(expected),
+    actual: i64_to_decimal_string(actual),
   }
 }
 
@@ -57,8 +57,8 @@ pub fn assert_eq_bool(
   {
     name,
     passed: expected == actual,
-    expected: expected.to_string(),
-    actual: actual.to_string(),
+    expected: if expected { "true" } else { "false" },
+    actual: if actual { "true" } else { "false" },
   }
 }
 

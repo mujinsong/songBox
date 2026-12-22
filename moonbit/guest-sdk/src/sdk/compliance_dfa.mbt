@@ -56,9 +56,24 @@ pub fn ComplianceDFA::has_milestone(self : ComplianceDFA, name : String) -> Bool
 
 ///|
 pub fn ComplianceDFA::mark_milestone(self : ComplianceDFA, name : String) -> Unit {
-  if !self.has_milestone(name) {
-    self.milestones.push(name)
+  let n = self.milestones.length()
+  let mut insert_at = n
+  for i = 0; i < n; i = i + 1 {
+    let cur = self.milestones[i]
+    if cur == name {
+      return
+    }
+    if insert_at == n && cur > name {
+      insert_at = i
+    }
   }
+  self.milestones.push(name)
+  let mut j = n
+  while j > insert_at {
+    self.milestones[j] = self.milestones[j - 1]
+    j = j - 1
+  }
+  self.milestones[insert_at] = name
 }
 
 ///|
@@ -137,4 +152,26 @@ pub fn ComplianceDFA::encode_canonical_into(
     write_str_framed(buf, v.action)
     write_str_framed(buf, v.reason)
   }
+}
+
+///|
+pub fn ComplianceDFA::write_canonical_to_mem(
+  self : ComplianceDFA,
+  pos : Int32,
+  limit : Int32,
+) -> Int32 {
+  let mut p = mem_write_i32_le(pos, limit, self.milestones.length())
+  for m in self.milestones {
+    p = mem_write_str_framed(p, limit, m)
+  }
+  p = mem_write_byte(p, limit, if self.poisoned { 1 } else { 0 })
+  p = mem_write_i32_le(p, limit, self.violations.length())
+  for v in self.violations {
+    p = mem_write_str_framed(p, limit, v.rule_id)
+    p = mem_write_str_framed(p, limit, v.severity)
+    p = mem_write_i32_le(p, limit, v.step_idx)
+    p = mem_write_str_framed(p, limit, v.action)
+    p = mem_write_str_framed(p, limit, v.reason)
+  }
+  p
 }

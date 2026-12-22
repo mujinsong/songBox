@@ -104,6 +104,10 @@ pub struct PyEvalOutcome {
     pub latency_us: u64,
     #[pyo3(get)]
     pub state_hash_hex: String,
+    #[pyo3(get)]
+    pub score: f64,
+    #[pyo3(get)]
+    pub hard_gate_passed: bool,
     parsed_report: OnceLock<Py<PyAny>>,
 }
 
@@ -116,6 +120,8 @@ impl From<EvalOutcome> for PyEvalOutcome {
             fuel_consumed: o.fuel_consumed,
             latency_us: o.latency_us,
             state_hash_hex: o.state_hash_hex,
+            score: o.score,
+            hard_gate_passed: o.hard_gate_passed,
             parsed_report: OnceLock::new(),
         }
     }

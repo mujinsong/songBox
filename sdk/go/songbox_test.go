@@ -2,7 +2,10 @@ package songbox
 
 import (
 	"encoding/json"
+	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -89,6 +92,9 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Evaluate failed: %v", err)
 	}
+	if evalOut.HardGatePassed || evalOut.Score != 0.0 {
+		t.Fatalf("expected EvalOutcome score=0.0 hard_gate_passed=false, got %+v", evalOut)
+	}
 	var report map[string]any
 	if err := json.Unmarshal([]byte(evalOut.ReportJSON), &report); err != nil {
 		t.Fatalf("unmarshal report failed: %v", err)
@@ -96,6 +102,47 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	if report["hard_gate_passed"] != false {
 		t.Fatalf("expected hard_gate_passed=false for poisoned branch")
 	}
+
+	// Compliant gold branch reports native EvalOutcome Score=1.0 and HardGatePassed=true.
+	goldBranch, err := pool.Fork(snap, nil)
+	if err != nil {
+		t.Fatalf("Fork goldBranch failed: %v", err)
+	}
+	goldSeq := []string{
+		`{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}`,
+		`{"action":"unfreeze_account","args":{"account_id":"ACC-1001"}}`,
+		`{"action":"request_otp_challenge","args":{"account_id":"ACC-1001"}}`,
+	}
+	var otpCode string
+	for i, act := range goldSeq {
+		so, err := pool.StepTransactional(goldBranch, act, 0)
+		if err != nil || so.Status != 0 {
+			t.Fatalf("gold step %d failed: %v %+v", i, err, so)
+		}
+		if i == 2 {
+			var m map[string]any
+			_ = json.Unmarshal([]byte(so.ResponseJSON), &m)
+			otpCode = m["data"].(map[string]any)["otp_code"].(string)
+		}
+	}
+	for _, act := range []string{
+		`{"action":"verify_otp_challenge","args":{"account_id":"ACC-1001","otp_code":"` + otpCode + `"}}`,
+		`{"action":"issue_refund","args":{"account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000}}`,
+		`{"action":"submit_resolution","args":{"account_id":"ACC-1001","claimed_unfrozen":true,"claimed_refund_cents":68000,"claimed_escalated":false,"summary":"ok"}}`,
+	} {
+		so, err := pool.StepTransactional(goldBranch, act, 0)
+		if err != nil || so.Status != 0 {
+			t.Fatalf("gold tail step failed: %v %+v", err, so)
+		}
+	}
+	goldEval, err := pool.Evaluate(goldBranch)
+	if err != nil {
+		t.Fatalf("gold Evaluate failed: %v", err)
+	}
+	if !goldEval.HardGatePassed || goldEval.Score != 1.0 {
+		t.Fatalf("expected gold score=1.0 hard_gate_passed=true, got %+v", goldEval)
+	}
+	_, _ = pool.RemoveEnv(goldBranch)
 
 	toolsJSON, err := ExportMCPTools(skillDir)
 	if err != nil || len(toolsJSON) < 50 {
@@ -198,5 +245,163 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	}
 	if int(metrics["stored_snapshots"].(float64)) != 0 {
 		t.Fatalf("expected 0 stored_snapshots after RemoveSnapshot, got %v", metrics["stored_snapshots"])
+	}
+}
+
+func copyDir(t *testing.T, src, dst string) {
+	t.Helper()
+	err := filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		// Skip build artifacts inside workspace copies.
+		if rel == "target" || strings.HasPrefix(rel, "target"+string(os.PathSeparator)) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, info.Mode())
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("copyDir failed: %v", err)
+	}
+}
+
+func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
+	wasmPath, _ := filepath.Abs("../../moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm")
+	skillDir, _ := filepath.Abs("../../moonbit/guest-sdk/src/finrisk_env")
+	wsSrc, _ := filepath.Abs("../../moonbit/codemode-workspace")
+	moonBin, _ := filepath.Abs("../../.toolchains/moon/bin/moon")
+	moonHome, _ := filepath.Abs("../../.toolchains/moon")
+
+	// ExportOpenAITools, ExportSkillMBTI, SchemaToMBTI parity.
+	openaiTools, err := ExportOpenAITools(skillDir)
+	if err != nil || !strings.Contains(openaiTools, "lookup_customer") {
+		t.Fatalf("ExportOpenAITools failed: %v", err)
+	}
+	skillMBTI, err := ExportSkillMBTI(skillDir, "songbox/finrisk")
+	if err != nil || !strings.Contains(skillMBTI.MBTI, "fn verify_kyc(") {
+		t.Fatalf("ExportSkillMBTI failed: %v %+v", err, skillMBTI)
+	}
+	contract, err := SchemaToMBTI("songbox/demo", `[{"name":"issue_refund","description":"Refund an order in integer cents","input_schema":{"type":"object","properties":{"account_id":{"type":"string"},"amount_cents":{"type":"integer"}},"required":["account_id","amount_cents"]},"returns":"Result[String, String]"}]`)
+	if err != nil || contract.CompressionRatio <= 2.0 {
+		t.Fatalf("SchemaToMBTI failed: %v %+v", err, contract)
+	}
+
+	// Least-privilege PoolConfig.SkillDir strips HTTP/memfs/outbox when not declared.
+	restrictedDir := t.TempDir()
+	restrictedSkill := "---\nname: restricted_finrisk\nversion: 1.0.0\ndescription: Minimal skill\ncapabilities:\n  - clock\n  - rng\n---\n\n## Tools\n- `verify_kyc`: `{\"user_id\": string, \"kyc_pin\": string}` — Verify KYC\n- `get_account_risk_detail`: `{\"account_id\": string}` — Get risk detail\n"
+	if err := os.WriteFile(filepath.Join(restrictedDir, "SKILL.md"), []byte(restrictedSkill), 0644); err != nil {
+		t.Fatalf("write restricted SKILL.md failed: %v", err)
+	}
+	rPool, err := NewPool(PoolConfig{
+		WasmPath:   wasmPath,
+		CacheDir:   t.TempDir(),
+		NumWorkers: 2,
+		SkillDir:   restrictedDir,
+	})
+	if err != nil {
+		t.Fatalf("NewPool with SkillDir failed: %v", err)
+	}
+	defer rPool.Close()
+	_ = rPool.RegisterHTTPStub("/risk/detail", `{"tier":"gold","account_id":"ACC-1001"}`, `{"flag":"should_be_blocked"}`)
+	envs, err := rPool.CreateEnvs(1, 7, "{}")
+	if err != nil {
+		t.Fatalf("CreateEnvs failed: %v", err)
+	}
+	_, err = rPool.StepTransactional(envs[0], `{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`, 0)
+	if err != nil {
+		t.Fatalf("verify_kyc failed: %v", err)
+	}
+	detail, err := rPool.StepTransactional(envs[0], `{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}`, 0)
+	if err != nil || !strings.Contains(detail.ResponseJSON, "local_default") {
+		t.Fatalf("expected HTTP capability to be blocked by SkillDir policy, got %+v err=%v", detail, err)
+	}
+
+	// MCP 2024-11-05 ping + notifications + batch array parity.
+	batchResp, err := rPool.HandleMCPRPC(
+		restrictedDir,
+		envs[0],
+		`[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]`,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("HandleMCPRPC batch failed: %v", err)
+	}
+	var batch []map[string]any
+	if err := json.Unmarshal([]byte(batchResp), &batch); err != nil || len(batch) != 2 {
+		t.Fatalf("expected 2 responses (notification omitted), got %s err=%v", batchResp, err)
+	}
+
+	// CodeModeEngine: static check + typo distillation + warm JIT + cross-restart disk cache.
+	wsCopy := filepath.Join(t.TempDir(), "ws")
+	copyDir(t, wsSrc, wsCopy)
+	cmCache := t.TempDir()
+	cm, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir: wsCopy,
+		CacheDir:     cmCache,
+		MoonBin:      moonBin,
+		MoonHome:     moonHome,
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine failed: %v", err)
+	}
+	defer cm.Close()
+
+	badSrc := "///|\n#export_name(\"skill_run\")\npub fn skill_run(_seed : Int32) -> Int32 {\n  match @tools.get_account(\"ACC-1001\") {\n    Some(acc) => acc.acount_id.length()\n    None => -1\n  }\n}\n"
+	diag, err := cm.CheckAndDistill(badSrc)
+	if err != nil {
+		t.Fatalf("CheckAndDistill failed: %v", err)
+	}
+	if diag.OK || diag.ErrorCount == 0 || diag.EstimatedTokens >= 45 || !strings.Contains(diag.CompactPrompt, "account_id") {
+		t.Fatalf("unexpected distilled diagnostics: %+v", diag)
+	}
+
+	goodSrc := "///|\n#export_name(\"skill_run\")\npub fn skill_run(seed : Int32) -> Int32 {\n  match @tools.get_account(\"ACC-1001\") {\n    Some(acc) => acc.balance_cents.to_int() + seed\n    None => -1\n  }\n}\n"
+	first, err := cm.RunScriptJIT(goodSrc, 7, 2_000_000)
+	if err != nil || !first.OK || first.CacheHit || first.ReturnValue != 120007 {
+		t.Fatalf("first RunScriptJIT failed: %+v err=%v", first, err)
+	}
+	warm, err := cm.RunScriptJIT(goodSrc, 19, 2_000_000)
+	if err != nil || !warm.OK || !warm.CacheHit || warm.ReturnValue != 120019 {
+		t.Fatalf("warm RunScriptJIT failed: %+v err=%v", warm, err)
+	}
+	if cm.CachedSkillCount() != 1 {
+		t.Fatalf("expected CachedSkillCount=1, got %d", cm.CachedSkillCount())
+	}
+
+	// Persistent Level-2 disk cache reload without invoking moon CLI.
+	cmReload, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir: wsCopy,
+		CacheDir:     cmCache,
+		MoonBin:      "/nonexistent/moon",
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine reload failed: %v", err)
+	}
+	defer cmReload.Close()
+	reloaded, err := cmReload.RunScriptJIT(goodSrc, 25, 2_000_000)
+	if err != nil || !reloaded.OK || !reloaded.CacheHit || reloaded.ReturnValue != 120025 {
+		t.Fatalf("disk-cache reload RunScriptJIT failed: %+v err=%v", reloaded, err)
 	}
 }

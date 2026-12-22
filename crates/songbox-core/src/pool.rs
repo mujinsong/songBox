@@ -56,6 +56,12 @@ impl PoolConfig {
             eager_state_hash: false,
         }
     }
+
+    pub fn with_skill_dir(mut self, skill_dir: impl AsRef<Path>) -> Result<Self> {
+        let pkg = crate::mcp_bridge::SkillPackage::load_from_dir(skill_dir)?;
+        self.policy = pkg.to_capability_policy();
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +87,10 @@ pub struct EvalOutcome {
     pub fuel_consumed: u64,
     pub latency_us: u64,
     pub state_hash_hex: String,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub hard_gate_passed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,9 +417,18 @@ impl SandboxPool {
         seeds: &[u64],
         config_jsons: &[String],
     ) -> Result<Vec<StepOutcome>> {
+        if env_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         self.telemetry.record_batch();
         let stubs = self.current_stubs();
         let eager = self.config.eager_state_hash;
+        if env_ids.len() == 1 {
+            let env_id = env_ids[0];
+            let seed = seeds.first().copied().unwrap_or(0);
+            let cfg_json = config_jsons.first().map(String::as_str).unwrap_or("{}");
+            return Ok(vec![self.reset_one(env_id, seed, cfg_json, &stubs, eager)?]);
+        }
         let tasks: Vec<(u64, u64, String)> = env_ids
             .iter()
             .enumerate()
@@ -428,53 +447,64 @@ impl SandboxPool {
             tasks
                 .par_iter()
                 .map(|(env_id, seed, cfg_json)| {
-                    let t0 = Instant::now();
-                    let env_arc = self.get_env_arc(*env_id)?;
-                    let host_ctx = HostCtx::new(
-                        *seed,
-                        self.config.base_clock_ms,
-                        self.config.clock_step_delta_ms,
-                        Arc::clone(&stubs),
-                        Arc::clone(&self.policy),
-                    );
-                    let lease = self.workers.acquire(*env_id);
-                    let mut w = lease.worker();
-                    let exec = w.init_fresh(
-                        host_ctx,
-                        cfg_json,
-                        self.config.default_fuel_budget,
-                        self.config.default_epoch_deadline_ms,
-                        eager,
-                    )?;
-                    let next_snap = Arc::new(w.capture_clean_triplet_from_last(
-                        None,
-                        exec.canonical_guest_json.as_deref(),
-                        eager,
-                    ));
-                    let mut env = env_arc.lock();
-                    env.state = Arc::clone(&next_snap);
-                    env.generation = env.generation.wrapping_add(1);
-                    env.step_idx = 0;
-                    w.pinned_env_id = Some(*env_id);
-                    w.pinned_generation = env.generation;
-                    Ok(StepOutcome {
-                        env_id: *env_id,
-                        status: exec.status,
-                        response_json: exec.response_json,
-                        prune_branch: exec.prune_branch,
-                        fuel_consumed: exec.fuel_consumed,
-                        memory_bytes: exec.memory_bytes,
-                        latency_us: t0.elapsed().as_micros() as u64,
-                        trap_kind: exec.trap_kind,
-                        rolled_back: false,
-                        state_hash_hex: opt_hex_hash(next_snap.canonical_state_hash.get()),
-                        memory_hash_hex: opt_hex_hash(next_snap.raw_memory_hash.get()),
-                    })
+                    self.reset_one(*env_id, *seed, cfg_json, &stubs, eager)
                 })
                 .collect()
         });
 
         results.into_iter().collect()
+    }
+
+    fn reset_one(
+        &self,
+        env_id: u64,
+        seed: u64,
+        cfg_json: &str,
+        stubs: &Arc<SemanticStubRegistry>,
+        eager: bool,
+    ) -> Result<StepOutcome> {
+        let t0 = Instant::now();
+        let env_arc = self.get_env_arc(env_id)?;
+        let host_ctx = HostCtx::new(
+            seed,
+            self.config.base_clock_ms,
+            self.config.clock_step_delta_ms,
+            Arc::clone(stubs),
+            Arc::clone(&self.policy),
+        );
+        let lease = self.workers.acquire(env_id);
+        let mut w = lease.worker();
+        let exec = w.init_fresh(
+            host_ctx,
+            cfg_json,
+            self.config.default_fuel_budget,
+            self.config.default_epoch_deadline_ms,
+            eager,
+        )?;
+        let next_snap = Arc::new(w.capture_clean_triplet_from_last(
+            None,
+            exec.canonical_guest_json.as_deref(),
+            eager,
+        ));
+        let mut env = env_arc.lock();
+        env.state = Arc::clone(&next_snap);
+        env.generation = env.generation.wrapping_add(1);
+        env.step_idx = 0;
+        w.pinned_env_id = Some(env_id);
+        w.pinned_generation = env.generation;
+        Ok(StepOutcome {
+            env_id,
+            status: exec.status,
+            response_json: exec.response_json,
+            prune_branch: exec.prune_branch,
+            fuel_consumed: exec.fuel_consumed,
+            memory_bytes: exec.memory_bytes,
+            latency_us: t0.elapsed().as_micros() as u64,
+            trap_kind: exec.trap_kind,
+            rolled_back: false,
+            state_hash_hex: opt_hex_hash(next_snap.canonical_state_hash.get()),
+            memory_hash_hex: opt_hex_hash(next_snap.raw_memory_hash.get()),
+        })
     }
 
     pub fn step(
@@ -509,6 +539,9 @@ impl SandboxPool {
             return Err(SongBoxError::InvalidArgument(
                 "env_ids and actions lengths must match".into(),
             ));
+        }
+        if env_ids.is_empty() {
+            return Ok(Vec::new());
         }
         self.telemetry.record_batch();
         let outcomes: Vec<StepOutcome> = if env_ids.len() == 1 {
@@ -872,6 +905,8 @@ impl SandboxPool {
             self.state_hash_hex(env_id)?
         };
         self.telemetry.record_verify();
+        let (score, hard_gate_passed) =
+            extract_eval_score_and_gate(&exec.response_json, exec.status);
         Ok(EvalOutcome {
             env_id,
             status: exec.status,
@@ -879,10 +914,18 @@ impl SandboxPool {
             fuel_consumed: exec.fuel_consumed,
             latency_us: t0.elapsed().as_micros() as u64,
             state_hash_hex,
+            score,
+            hard_gate_passed,
         })
     }
 
     pub fn evaluate_batch(&self, env_ids: &[u64]) -> Result<Vec<EvalOutcome>> {
+        if env_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if env_ids.len() == 1 {
+            return Ok(vec![self.evaluate(env_ids[0])?]);
+        }
         let results: Vec<Result<EvalOutcome>> = self
             .rayon_pool
             .install(|| env_ids.par_iter().map(|&id| self.evaluate(id)).collect());
@@ -1122,6 +1165,35 @@ fn opt_hex_hash(opt: Option<&[u8; 32]>) -> String {
         Some(h) => hex_hash(h),
         None => String::new(),
     }
+}
+
+fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
+    let fallback_gate = status == 0;
+    let fallback_score = if fallback_gate { 1.0 } else { 0.0 };
+    let hard_gate_passed = if let Some(pos) = report_json.find("\"hard_gate_passed\":") {
+        let rest = report_json[pos + 19..].trim_start();
+        if rest.starts_with("true") {
+            true
+        } else if rest.starts_with("false") {
+            false
+        } else {
+            fallback_gate
+        }
+    } else {
+        fallback_gate
+    };
+    let score = if let Some(pos) = report_json.find("\"score\":") {
+        let rest = report_json[pos + 8..].trim_start();
+        let end = rest
+            .find(|c: char| {
+                !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+')
+            })
+            .unwrap_or(rest.len());
+        rest[..end].parse::<f64>().unwrap_or(fallback_score)
+    } else {
+        fallback_score
+    };
+    (score, hard_gate_passed)
 }
 
 fn extract_action_name(action_json: &str) -> String {

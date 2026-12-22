@@ -61,11 +61,15 @@ pub fn random_range(max : Int32) -> Int32 {
 
 ///|
 pub fn fs_read_string(path : String) -> String? {
-  let pbytes = @utf8.encode(path)
-  if pbytes.length() > @sdk.BUS_REQ_CAP {
+  let p_end = @sdk.mem_write_ascii_or_utf8(
+    @sdk.BUS_REQ_BASE,
+    @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP,
+    path,
+  )
+  if p_end < 0 {
     return None
   }
-  let plen = @sdk.write_bytes_to_mem(@sdk.BUS_REQ_BASE, pbytes)
+  let plen = p_end - @sdk.BUS_REQ_BASE
   let n = host_fs_read(@sdk.BUS_REQ_BASE, plen, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
   if n < 0 {
     None
@@ -76,15 +80,16 @@ pub fn fs_read_string(path : String) -> String? {
 
 ///|
 pub fn fs_write_string(path : String, content : String) -> Bool {
-  let pbytes = @utf8.encode(path)
-  let dbytes = @utf8.encode(content)
-  if pbytes.length() + dbytes.length() > @sdk.BUS_REQ_CAP {
+  let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
+  let p_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, path)
+  if p_end < 0 {
     return false
   }
-  let plen = @sdk.write_bytes_to_mem(@sdk.BUS_REQ_BASE, pbytes)
-  let dptr = @sdk.BUS_REQ_BASE + plen
-  let dlen = @sdk.write_bytes_to_mem(dptr, dbytes)
-  host_fs_write(@sdk.BUS_REQ_BASE, plen, dptr, dlen) == 0
+  let d_end = @sdk.mem_write_ascii_or_utf8(p_end, limit, content)
+  if d_end < 0 {
+    return false
+  }
+  host_fs_write(@sdk.BUS_REQ_BASE, p_end - @sdk.BUS_REQ_BASE, p_end, d_end - p_end) == 0
 }
 
 ///|
@@ -112,13 +117,14 @@ pub fn http_call_semantic(
 
 ///|
 pub fn emit_outbox(topic : String, payload_json : String) -> Bool {
-  let tbytes = @utf8.encode(topic)
-  let dbytes = @utf8.encode(payload_json)
-  if tbytes.length() + dbytes.length() > @sdk.BUS_REQ_CAP {
+  let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
+  let t_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, topic)
+  if t_end < 0 {
     return false
   }
-  let tlen = @sdk.write_bytes_to_mem(@sdk.BUS_REQ_BASE, tbytes)
-  let dptr = @sdk.BUS_REQ_BASE + tlen
-  let dlen = @sdk.write_bytes_to_mem(dptr, dbytes)
-  host_emit_effect(@sdk.BUS_REQ_BASE, tlen, dptr, dlen) == 0
+  let d_end = @sdk.mem_write_ascii_or_utf8(t_end, limit, payload_json)
+  if d_end < 0 {
+    return false
+  }
+  host_emit_effect(@sdk.BUS_REQ_BASE, t_end - @sdk.BUS_REQ_BASE, t_end, d_end - t_end) == 0
 }

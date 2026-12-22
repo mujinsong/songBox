@@ -87,6 +87,36 @@ pub extern "wasm" fn mem_store32(addr : Int32, val : Int32) -> Unit =
   #|(func (param i32 i32) local.get 0 local.get 1 i32.store)
 
 ///|
+pub extern "wasm" fn mem_store64(addr : Int32, val : Int64) -> Unit =
+  #|(func (param i32 i64) local.get 0 local.get 1 i64.store)
+
+///|
+#borrow(src)
+pub extern "wasm" fn mem_copy_from_bytes(
+  dst : Int32,
+  src : Bytes,
+  len : Int32,
+) -> Unit =
+  #|(func (param i32 i32 i32) local.get 0 local.get 1 local.get 2 memory.copy)
+
+///|
+#borrow(src)
+pub extern "wasm" fn mem_copy_from_string_utf16le(
+  dst : Int32,
+  src : String,
+  byte_len : Int32,
+) -> Unit =
+  #|(func (param i32 i32 i32) local.get 0 local.get 1 local.get 2 memory.copy)
+
+///|
+#borrow(buf)
+pub extern "wasm" fn fixed_bytes_ptr(buf : FixedArray[Byte]) -> Int32 =
+  #|(func (param i32) (result i32) local.get 0)
+
+///|
+fn unsafe_u16_to_string(buf : FixedArray[UInt16]) -> String = "%string.unsafe_from_uint16_fixedarray"
+
+///|
 pub extern "wasm" fn wasm_memory_pages() -> Int32 =
   #|(func (result i32) memory.size)
 
@@ -98,21 +128,279 @@ pub fn write_bytes_prefix_to_mem(
 ) -> Int32 {
   let raw_len = data.length()
   let n = if raw_len <= max_len { raw_len } else { max_len }
-  let mut i = 0
-  let limit = n - 3
-  while i < limit {
-    let w = data[i].to_int() |
-      (data[i + 1].to_int() << 8) |
-      (data[i + 2].to_int() << 16) |
-      (data[i + 3].to_int() << 24)
-    mem_store32(addr + i, w)
-    i = i + 4
+  if n <= 0 {
+    return 0
   }
-  while i < n {
-    mem_store8(addr + i, data[i].to_int())
-    i = i + 1
-  }
+  mem_copy_from_bytes(addr, data, n)
   n
+}
+
+///|
+pub fn mem_write_raw(pos : Int32, limit : Int32, lit : Bytes) -> Int32 {
+  let rem = limit - pos
+  if rem <= 0 {
+    return pos
+  }
+  let raw_len = lit.length()
+  let n = if raw_len <= rem { raw_len } else { rem }
+  if n > 0 {
+    mem_copy_from_bytes(pos, lit, n)
+  }
+  pos + n
+}
+
+///|
+pub fn mem_write_byte(pos : Int32, limit : Int32, b : Int32) -> Int32 {
+  if pos < limit {
+    mem_store8(pos, b)
+    pos + 1
+  } else {
+    pos
+  }
+}
+
+///|
+pub fn mem_write_i32_le(pos : Int32, limit : Int32, v : Int32) -> Int32 {
+  if pos + 4 <= limit {
+    mem_store32(pos, v)
+    pos + 4
+  } else {
+    let mut p = pos
+    let mut x = v
+    while p < limit {
+      mem_store8(p, x & 0xFF)
+      x = x >> 8
+      p = p + 1
+    }
+    p
+  }
+}
+
+///|
+pub fn mem_write_i64_le(pos : Int32, limit : Int32, v : Int64) -> Int32 {
+  if pos + 8 <= limit {
+    mem_store64(pos, v)
+    pos + 8
+  } else {
+    let mut p = pos
+    let mut x = v
+    while p < limit {
+      mem_store8(p, (x & 0xFFL).to_int())
+      x = x >> 8
+      p = p + 1
+    }
+    p
+  }
+}
+
+///|
+pub fn mem_write_str_framed(pos : Int32, limit : Int32, s : String) -> Int32 {
+  let p1 = mem_write_i32_le(pos, limit, s.length())
+  let byte_len = s.length() * 2
+  let rem = limit - p1
+  if rem <= 0 || byte_len <= 0 {
+    return p1
+  }
+  let n = if byte_len <= rem { byte_len } else { rem }
+  mem_copy_from_string_utf16le(p1, s, n)
+  p1 + n
+}
+
+///|
+pub fn mem_write_json_bool(pos : Int32, limit : Int32, b : Bool) -> Int32 {
+  if b {
+    mem_write_raw(pos, limit, b"true")
+  } else {
+    mem_write_raw(pos, limit, b"false")
+  }
+}
+
+///|
+pub fn mem_write_json_i64(pos : Int32, limit : Int32, val : Int64) -> Int32 {
+  if pos >= limit {
+    return pos
+  }
+  if val == 0L {
+    return mem_write_byte(pos, limit, 48)
+  }
+  if val == -9223372036854775808L {
+    return mem_write_raw(pos, limit, b"-9223372036854775808")
+  }
+  let mut p = pos
+  let v = if val < 0L {
+    p = mem_write_byte(p, limit, 45)
+    -val
+  } else {
+    val
+  }
+  if p >= limit {
+    return p
+  }
+  if p + 20 <= limit {
+    let start = p
+    let mut x = v
+    while x > 0L {
+      mem_store8(p, (x % 10L).to_int() + 48)
+      x = x / 10L
+      p = p + 1
+    }
+    let mut lo = start
+    let mut hi = p - 1
+    while lo < hi {
+      let a = mem_load8_u(lo)
+      let b = mem_load8_u(hi)
+      mem_store8(lo, b)
+      mem_store8(hi, a)
+      lo = lo + 1
+      hi = hi - 1
+    }
+    p
+  } else {
+    let tmp = FixedArray::make(20, b'0')
+    let mut x = v
+    let mut idx = 20
+    while x > 0L {
+      idx = idx - 1
+      tmp[idx] = ((x % 10L).to_int() + 48).to_byte()
+      x = x / 10L
+    }
+    while idx < 20 && p < limit {
+      mem_store8(p, tmp[idx].to_int())
+      idx = idx + 1
+      p = p + 1
+    }
+    p
+  }
+}
+
+///|
+pub fn mem_write_json_i32(pos : Int32, limit : Int32, val : Int32) -> Int32 {
+  mem_write_json_i64(pos, limit, val.to_int64())
+}
+
+///|
+pub fn mem_write_json_str(pos : Int32, limit : Int32, s : String) -> Int32 {
+  let len = s.length()
+  let mut simple = true
+  for i = 0; i < len; i = i + 1 {
+    let c = s.at(i).to_int()
+    if c < 0x20 || c > 0x7E || c == 0x22 || c == 0x5C {
+      simple = false
+      break
+    }
+  }
+  if simple {
+    if pos + len + 2 <= limit {
+      let mut p = pos
+      mem_store8(p, 34)
+      p = p + 1
+      for i = 0; i < len; i = i + 1 {
+        mem_store8(p, s.at(i).to_int())
+        p = p + 1
+      }
+      mem_store8(p, 34)
+      p + 1
+    } else {
+      let mut p = mem_write_byte(pos, limit, 34)
+      for i = 0; i < len && p < limit; i = i + 1 {
+        mem_store8(p, s.at(i).to_int())
+        p = p + 1
+      }
+      mem_write_byte(p, limit, 34)
+    }
+  } else {
+    mem_write_raw(pos, limit, @utf8.encode(Json::string(s).stringify()))
+  }
+}
+
+///|
+pub fn mem_write_ascii_or_utf8(pos : Int32, limit : Int32, s : String) -> Int32 {
+  let len = s.length()
+  let mut is_ascii = true
+  for i = 0; i < len; i = i + 1 {
+    if s.at(i).to_int() >= 0x80 {
+      is_ascii = false
+      break
+    }
+  }
+  if is_ascii {
+    let rem = limit - pos
+    if rem <= 0 {
+      return -1
+    }
+    if len > rem {
+      return -1
+    }
+    let mut p = pos
+    for i = 0; i < len; i = i + 1 {
+      mem_store8(p, s.at(i).to_int())
+      p = p + 1
+    }
+    p
+  } else {
+    let bytes = @utf8.encode(s)
+    if bytes.length() > limit - pos {
+      return -1
+    }
+    mem_copy_from_bytes(pos, bytes, bytes.length())
+    pos + bytes.length()
+  }
+}
+
+///|
+pub fn mem_eq_bytes(addr : Int32, len : Int32, lit : Bytes) -> Bool {
+  if len != lit.length() {
+    return false
+  }
+  for i = 0; i < len; i = i + 1 {
+    if mem_load8_u(addr + i) != lit.unsafe_get(i).to_int() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+pub fn ascii_mem_to_string(addr : Int32, len : Int32) -> String {
+  if len <= 0 {
+    return ""
+  }
+  let arr : FixedArray[UInt16] = FixedArray::make(len, (0 : UInt16))
+  for i = 0; i < len; i = i + 1 {
+    arr.unsafe_set(i, mem_load8_u(addr + i).to_uint16())
+  }
+  unsafe_u16_to_string(arr)
+}
+
+///|
+pub fn i64_to_decimal_string(val : Int64) -> String {
+  if val == 0L {
+    return "0"
+  }
+  if val == -9223372036854775808L {
+    return "-9223372036854775808"
+  }
+  let neg = val < 0L
+  let v = if neg { -val } else { val }
+  let mut digits = 0
+  let mut tmp = v
+  while tmp > 0L {
+    digits = digits + 1
+    tmp = tmp / 10L
+  }
+  let total = if neg { digits + 1 } else { digits }
+  let arr : FixedArray[UInt16] = FixedArray::make(total, (0 : UInt16))
+  if neg {
+    arr.unsafe_set(0, (45 : UInt16))
+  }
+  let mut x = v
+  let mut pos = total
+  while x > 0L {
+    pos = pos - 1
+    arr.unsafe_set(pos, ((x % 10L).to_int() + 48).to_uint16())
+    x = x / 10L
+  }
+  unsafe_u16_to_string(arr)
 }
 
 ///|

@@ -55,6 +55,8 @@ pub fn abi_free(Int32, Int32) -> Unit
 
 pub fn abi_reset_header() -> Unit
 
+pub fn ascii_mem_to_string(Int32, Int32) -> String
+
 pub fn assert_eq_bool(String, Bool, Bool) -> AssertionResult
 
 pub fn assert_eq_int64(String, Int64, Int64) -> AssertionResult
@@ -63,9 +65,21 @@ pub fn assert_eq_str(String, String, String) -> AssertionResult
 
 pub fn build_verification_report(ComplianceDFA, Array[AssertionResult], Array[AssertionResult], Array[AssertionResult], @json.Json) -> VerificationReport
 
+pub fn commit_mmio_output(Int32, Int32, prune_branch? : Bool) -> Int32
+
+pub fn fixed_bytes_ptr(FixedArray[Byte]) -> Int32
+
 pub fn format_compact_error(String, String, String) -> @json.Json
 
 pub fn format_compact_error_utf8(String, String, String) -> Bytes
+
+pub fn i64_to_decimal_string(Int64) -> String
+
+pub fn mem_copy_from_bytes(Int32, Bytes, Int32) -> Unit
+
+pub fn mem_copy_from_string_utf16le(Int32, String, Int32) -> Unit
+
+pub fn mem_eq_bytes(Int32, Int32, Bytes) -> Bool
 
 pub fn mem_load32(Int32) -> Int32
 
@@ -73,7 +87,29 @@ pub fn mem_load8_u(Int32) -> Int32
 
 pub fn mem_store32(Int32, Int32) -> Unit
 
+pub fn mem_store64(Int32, Int64) -> Unit
+
 pub fn mem_store8(Int32, Int32) -> Unit
+
+pub fn mem_write_ascii_or_utf8(Int32, Int32, String) -> Int32
+
+pub fn mem_write_byte(Int32, Int32, Int32) -> Int32
+
+pub fn mem_write_i32_le(Int32, Int32, Int32) -> Int32
+
+pub fn mem_write_i64_le(Int32, Int32, Int64) -> Int32
+
+pub fn mem_write_json_bool(Int32, Int32, Bool) -> Int32
+
+pub fn mem_write_json_i32(Int32, Int32, Int32) -> Int32
+
+pub fn mem_write_json_i64(Int32, Int32, Int64) -> Int32
+
+pub fn mem_write_json_str(Int32, Int32, String) -> Int32
+
+pub fn mem_write_raw(Int32, Int32, Bytes) -> Int32
+
+pub fn mem_write_str_framed(Int32, Int32, String) -> Int32
 
 pub fn read_bytes_from_mem(Int32, Int32) -> Bytes
 
@@ -84,6 +120,8 @@ pub fn wasm_memory_pages() -> Int32
 pub fn write_bytes_prefix_to_mem(Int32, Bytes, Int32) -> Int32
 
 pub fn write_bytes_to_mem(Int32, Bytes) -> Int32
+
+pub fn write_compact_error_to_mem(Int32, Int32, String, String, String) -> Int32
 
 pub fn write_json_bool_utf8(@buffer.Buffer, Bool) -> Unit
 
@@ -130,6 +168,7 @@ pub fn ComplianceDFA::new(short_circuit_on_violation? : Bool) -> Self
 pub fn ComplianceDFA::record_transition(Self, String) -> Unit
 pub fn ComplianceDFA::record_violation(Self, String, String, String, severity? : String) -> Violation
 pub fn ComplianceDFA::should_prune(Self) -> Bool
+pub fn ComplianceDFA::write_canonical_to_mem(Self, Int32, Int32) -> Int32
 
 pub(all) enum GuardDecision {
   Pass

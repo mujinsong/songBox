@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct SongBoxPool SongBoxPool;
+typedef struct SongBoxCodeMode SongBoxCodeMode;
 
 /* Returns heap-allocated UTF-8 error string (free with songbox_string_free) or NULL. */
 char* songbox_last_error(void);
@@ -82,8 +83,35 @@ void songbox_bytes_free(uint8_t* ptr, size_t len);
 /* Imports and verifies an SBSN v1 snapshot blob; returns new snapshot ID (0 on error). */
 uint64_t songbox_import_snapshot(SongBoxPool* pool, const uint8_t* data, size_t len);
 
+/* Exports OpenAI function-calling tool list JSON from a SKILL.md directory. */
+char* songbox_export_openai_tools(const char* skill_dir);
+
 /* Exports MCP tool list JSON from a SKILL.md directory. */
 char* songbox_export_mcp_tools(const char* skill_dir);
+
+/* Exports compact MoonBit .mbti contract JSON from a SKILL.md directory. */
+char* songbox_skill_to_mbti(const char* skill_dir, const char* pkg_name);
+
+/* Converts JSON Schema tool contracts into compact MoonBit .mbti JSON. */
+char* songbox_schema_to_mbti(const char* pkg_name, const char* tools_json);
+
+/* Creates a warm CodeModeEngine from JSON config {"workspace_dir","cache_dir","moon_bin","moon_home"}. */
+SongBoxCodeMode* songbox_codemode_create(const char* config_json);
+
+/* Destroys a CodeModeEngine handle. */
+void songbox_codemode_destroy(SongBoxCodeMode* engine);
+
+/* Registers extra known symbols JSON array for diagnostic fuzzy matching. Returns 0 on success, -1 on error. */
+int32_t songbox_codemode_register_symbols(SongBoxCodeMode* engine, const char* symbols_json);
+
+/* Runs warm `moon check --output-json` and returns distilled diagnostics JSON. */
+char* songbox_codemode_check_and_distill(SongBoxCodeMode* engine, const char* script_src);
+
+/* Compiles/promotes script_src to .cwasm and executes skill_run(param); returns CodeModeExecResult JSON. */
+char* songbox_codemode_run_jit(SongBoxCodeMode* engine, const char* script_src, int32_t param, uint64_t fuel_budget);
+
+/* Returns number of cached JIT skills held in memory. */
+uint64_t songbox_codemode_cached_count(SongBoxCodeMode* engine);
 
 /* Handles an MCP JSON-RPC 2.0 request against a sandboxed env. */
 char* songbox_handle_mcp_rpc(SongBoxPool* pool, const char* skill_dir, uint64_t env_id, const char* request_json, uint64_t fuel_budget);

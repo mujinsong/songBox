@@ -26,6 +26,8 @@ class EvalOutcome:
     fuel_consumed: int
     latency_us: int
     state_hash_hex: str
+    score: float
+    hard_gate_passed: bool
 
     @property
     def report(self) -> Any: ...

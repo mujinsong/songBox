@@ -61,6 +61,8 @@ def test_pass_k_bitwise_determinism_and_semantic_http_stub(pool):
     assert otp_a != otp_b
     assert eval_a.report["hard_gate_passed"] is True
     assert eval_a.report["score"] == 1.0
+    assert eval_a.hard_gate_passed is True
+    assert eval_a.score == 1.0
     assert eval_a.report["soft_judge_slice"] is not None
     # Explicitly reset both to the exact same seed -> bitwise identical pass^k!
     pool.reset_batch([a, b], seeds=[999, 999], configs=[{}, {}])
@@ -83,6 +85,8 @@ def test_compliance_dfa_short_circuit_and_fork_sync(pool):
 
     bad_eval = pool.evaluate(bad_branch)
     assert bad_eval.report["hard_gate_passed"] is False
+    assert bad_eval.hard_gate_passed is False
+    assert bad_eval.score == 0.0
     assert bad_eval.report["compliance_passed"] is False
     assert bad_eval.report.get("soft_judge_slice") is None
 

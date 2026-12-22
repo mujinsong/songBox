@@ -12,10 +12,7 @@ RewardFn = Callable[[EvalOutcome], float]
 
 
 def _default_reward_fn(ev: EvalOutcome) -> float:
-    report = ev.report
-    if isinstance(report, dict) and "score" in report:
-        return float(report["score"])
-    return 1.0 if ev.status == 0 else 0.0
+    return float(ev.score)
 
 
 @dataclass
@@ -326,9 +323,13 @@ class GRPOGroupRunner:
         return results
 
 
-def _extract_action_name(action: str | Dict[str, Any]) -> str:
+def _extract_action_name(
+    action: str | Dict[str, Any], terminal_actions: Optional[set[str]] = None
+) -> str:
     if isinstance(action, dict):
         return str(action.get("action", ""))
+    if terminal_actions is not None and not any(ta in action for ta in terminal_actions):
+        return ""
     import json
 
     try:
@@ -420,7 +421,7 @@ class VectorSandboxEnv:
         for i, (act, out) in enumerate(zip(actions, outcomes)):
             self._turns[i] += 1
             obs.append(out.response)
-            act_name = _extract_action_name(act)
+            act_name = _extract_action_name(act, self.terminal_actions)
             if out.prune_branch:
                 terminated[i] = True
                 rewards[i] = self.pruned_reward
