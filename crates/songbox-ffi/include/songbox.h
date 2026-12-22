@@ -46,6 +46,9 @@ int32_t songbox_rollback(SongBoxPool* pool, uint64_t env_id, uint64_t snapshot_i
 /* Returns O(1) BLAKE3 canonical state hash hex string for env_id. */
 char* songbox_state_hash(SongBoxPool* pool, uint64_t env_id);
 
+/* Computes BLAKE3 canonical state hashes for a batch of env IDs in parallel; returns JSON array. */
+char* songbox_state_hash_batch(SongBoxPool* pool, const char* env_ids_json);
+
 /* Runs co-located guest_verify; returns EvalOutcome JSON. */
 char* songbox_evaluate(SongBoxPool* pool, uint64_t env_id);
 

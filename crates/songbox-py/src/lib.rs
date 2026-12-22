@@ -1,13 +1,139 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use songbox_core::{
-    schema_to_mbti, AbiCodec, CapabilityPolicy, CodeModeEngine, PoolConfig, SandboxPool,
-    SkillPackage, ToolContract,
+    schema_to_mbti, AbiCodec, CapabilityPolicy, CodeModeEngine, EvalOutcome, PoolConfig,
+    SandboxPool, SkillPackage, StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 fn py_err(e: impl ToString) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
+}
+
+fn lazy_parse_json(py: Python<'_>, slot: &OnceLock<Py<PyAny>>, raw: &str) -> PyResult<Py<PyAny>> {
+    if let Some(obj) = slot.get() {
+        return Ok(obj.clone_ref(py));
+    }
+    let json_mod = py.import("json")?;
+    let val = match json_mod.call_method1("loads", (raw,)) {
+        Ok(v) => v.unbind(),
+        Err(_) => {
+            let d = PyDict::new(py);
+            d.set_item("raw", raw)?;
+            d.into_any().unbind()
+        }
+    };
+    let _ = slot.set(val.clone_ref(py));
+    Ok(val)
+}
+
+#[pyclass(name = "StepOutcome")]
+pub struct PyStepOutcome {
+    #[pyo3(get)]
+    pub env_id: u64,
+    #[pyo3(get)]
+    pub status: i32,
+    #[pyo3(get)]
+    pub response_json: String,
+    #[pyo3(get)]
+    pub prune_branch: bool,
+    #[pyo3(get)]
+    pub fuel_consumed: u64,
+    #[pyo3(get)]
+    pub memory_bytes: usize,
+    #[pyo3(get)]
+    pub latency_us: u64,
+    #[pyo3(get)]
+    pub trap_kind: Option<String>,
+    #[pyo3(get)]
+    pub rolled_back: bool,
+    #[pyo3(get)]
+    pub state_hash_hex: String,
+    #[pyo3(get)]
+    pub memory_hash_hex: String,
+    parsed_response: OnceLock<Py<PyAny>>,
+}
+
+impl From<StepOutcome> for PyStepOutcome {
+    fn from(o: StepOutcome) -> Self {
+        Self {
+            env_id: o.env_id,
+            status: o.status,
+            response_json: o.response_json,
+            prune_branch: o.prune_branch,
+            fuel_consumed: o.fuel_consumed,
+            memory_bytes: o.memory_bytes,
+            latency_us: o.latency_us,
+            trap_kind: o.trap_kind,
+            rolled_back: o.rolled_back,
+            state_hash_hex: o.state_hash_hex,
+            memory_hash_hex: o.memory_hash_hex,
+            parsed_response: OnceLock::new(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyStepOutcome {
+    #[getter]
+    fn response(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        lazy_parse_json(py, &self.parsed_response, &self.response_json)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "StepOutcome(env_id={}, status={}, fuel={}, mem={}B, latency={}us, rolled_back={})",
+            self.env_id, self.status, self.fuel_consumed, self.memory_bytes, self.latency_us, self.rolled_back
+        )
+    }
+}
+
+#[pyclass(name = "EvalOutcome")]
+pub struct PyEvalOutcome {
+    #[pyo3(get)]
+    pub env_id: u64,
+    #[pyo3(get)]
+    pub status: i32,
+    #[pyo3(get)]
+    pub report_json: String,
+    #[pyo3(get)]
+    pub fuel_consumed: u64,
+    #[pyo3(get)]
+    pub latency_us: u64,
+    #[pyo3(get)]
+    pub state_hash_hex: String,
+    parsed_report: OnceLock<Py<PyAny>>,
+}
+
+impl From<EvalOutcome> for PyEvalOutcome {
+    fn from(o: EvalOutcome) -> Self {
+        Self {
+            env_id: o.env_id,
+            status: o.status,
+            report_json: o.report_json,
+            fuel_consumed: o.fuel_consumed,
+            latency_us: o.latency_us,
+            state_hash_hex: o.state_hash_hex,
+            parsed_report: OnceLock::new(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyEvalOutcome {
+    #[getter]
+    fn report(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        lazy_parse_json(py, &self.parsed_report, &self.report_json)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "EvalOutcome(env_id={}, status={}, fuel={}, latency={}us)",
+            self.env_id, self.status, self.fuel_consumed, self.latency_us
+        )
+    }
 }
 
 #[pyclass(name = "NativeSandboxPool")]
@@ -34,6 +160,7 @@ impl PySandboxPool {
         allow_memfs = true,
         allow_outbox = true,
         max_trajectory_records = 8192,
+        eager_state_hash = false,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -52,6 +179,7 @@ impl PySandboxPool {
         allow_memfs: bool,
         allow_outbox: bool,
         max_trajectory_records: usize,
+        eager_state_hash: bool,
     ) -> PyResult<Self> {
         let mut cfg = PoolConfig::new(wasm_path);
         cfg.cache_dir = PathBuf::from(cache_dir);
@@ -78,6 +206,7 @@ impl PySandboxPool {
             max_outbox_entries: 128,
         };
         cfg.max_trajectory_records = max_trajectory_records;
+        cfg.eager_state_hash = eager_state_hash;
         let pool = SandboxPool::new(cfg).map_err(py_err)?;
         Ok(Self { inner: pool })
     }
@@ -101,11 +230,11 @@ impl PySandboxPool {
         env_ids: Vec<u64>,
         seeds: Vec<u64>,
         config_jsons: Vec<String>,
-    ) -> PyResult<String> {
+    ) -> PyResult<Vec<PyStepOutcome>> {
         let res = py
             .allow_threads(|| self.inner.reset_batch(&env_ids, &seeds, &config_jsons))
             .map_err(py_err)?;
-        serde_json::to_string(&res).map_err(py_err)
+        Ok(res.into_iter().map(PyStepOutcome::from).collect())
     }
 
     #[pyo3(signature = (env_id, action_json, fuel_budget = None, epoch_deadline_ms = None))]
@@ -116,12 +245,12 @@ impl PySandboxPool {
         action_json: &str,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyStepOutcome> {
         let act = action_json.to_string();
         let res = py
             .allow_threads(|| self.inner.step(env_id, &act, fuel_budget, epoch_deadline_ms))
             .map_err(py_err)?;
-        serde_json::to_string(&res).map_err(py_err)
+        Ok(PyStepOutcome::from(res))
     }
 
     #[pyo3(signature = (env_id, action_json, fuel_budget = None, epoch_deadline_ms = None))]
@@ -132,7 +261,7 @@ impl PySandboxPool {
         action_json: &str,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
-    ) -> PyResult<String> {
+    ) -> PyResult<PyStepOutcome> {
         let act = action_json.to_string();
         let res = py
             .allow_threads(|| {
@@ -140,7 +269,7 @@ impl PySandboxPool {
                     .step_transactional(env_id, &act, fuel_budget, epoch_deadline_ms)
             })
             .map_err(py_err)?;
-        serde_json::to_string(&res).map_err(py_err)
+        Ok(PyStepOutcome::from(res))
     }
 
     #[pyo3(signature = (env_ids, actions, transactional = true, fuel_budget = None, epoch_deadline_ms = None))]
@@ -152,7 +281,7 @@ impl PySandboxPool {
         transactional: bool,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
-    ) -> PyResult<String> {
+    ) -> PyResult<Vec<PyStepOutcome>> {
         let res = py
             .allow_threads(|| {
                 self.inner.step_batch(
@@ -164,7 +293,7 @@ impl PySandboxPool {
                 )
             })
             .map_err(py_err)?;
-        serde_json::to_string(&res).map_err(py_err)
+        Ok(res.into_iter().map(PyStepOutcome::from).collect())
     }
 
     fn snapshot(&self, env_id: u64) -> PyResult<u64> {
@@ -194,26 +323,32 @@ impl PySandboxPool {
         self.inner.rollback(env_id, snapshot_id).map_err(py_err)
     }
 
-    fn state_hash(&self, env_id: u64) -> PyResult<String> {
-        self.inner.state_hash_hex(env_id).map_err(py_err)
+    fn state_hash(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
+        py.allow_threads(|| self.inner.state_hash_hex(env_id))
+            .map_err(py_err)
+    }
+
+    fn state_hash_batch(&self, py: Python<'_>, env_ids: Vec<u64>) -> PyResult<Vec<String>> {
+        py.allow_threads(|| self.inner.state_hash_batch(&env_ids))
+            .map_err(py_err)
     }
 
     fn memory_hash(&self, env_id: u64) -> PyResult<String> {
         self.inner.memory_hash_hex(env_id).map_err(py_err)
     }
 
-    fn evaluate(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
+    fn evaluate(&self, py: Python<'_>, env_id: u64) -> PyResult<PyEvalOutcome> {
         let out = py
             .allow_threads(|| self.inner.evaluate(env_id))
             .map_err(py_err)?;
-        serde_json::to_string(&out).map_err(py_err)
+        Ok(PyEvalOutcome::from(out))
     }
 
-    fn evaluate_batch(&self, py: Python<'_>, env_ids: Vec<u64>) -> PyResult<String> {
+    fn evaluate_batch(&self, py: Python<'_>, env_ids: Vec<u64>) -> PyResult<Vec<PyEvalOutcome>> {
         let out = py
             .allow_threads(|| self.inner.evaluate_batch(&env_ids))
             .map_err(py_err)?;
-        serde_json::to_string(&out).map_err(py_err)
+        Ok(out.into_iter().map(PyEvalOutcome::from).collect())
     }
 
     fn register_http_stub(&self, endpoint: &str, query_json: &str, response_json: &str) {
@@ -365,6 +500,8 @@ impl PySkillPackage {
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyStepOutcome>()?;
+    m.add_class::<PyEvalOutcome>()?;
     m.add_class::<PySandboxPool>()?;
     m.add_class::<PyCodeModeEngine>()?;
     m.add_class::<PySkillPackage>()?;

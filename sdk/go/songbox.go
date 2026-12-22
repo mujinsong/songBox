@@ -25,6 +25,7 @@ type PoolConfig struct {
 	DefaultEpochDeadlineMs uint64 `json:"default_epoch_deadline_ms,omitempty"`
 	BaseClockMs            uint64 `json:"base_clock_ms,omitempty"`
 	ClockStepDeltaMs       uint64 `json:"clock_step_delta_ms,omitempty"`
+	EagerStateHash         bool   `json:"eager_state_hash,omitempty"`
 }
 
 // StepOutcome captures the result, telemetry, and state hashes of one Wasm transition.
@@ -216,6 +217,22 @@ func (p *Pool) StateHash(envID uint64) (string, error) {
 		return "", lastError()
 	}
 	return takeCString(raw), nil
+}
+
+// StateHashBatch computes BLAKE3 canonical state hashes for a batch of environments in parallel.
+func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
+	idsB, _ := json.Marshal(envIDs)
+	cIDs := C.CString(string(idsB))
+	defer C.free(unsafe.Pointer(cIDs))
+	raw := C.songbox_state_hash_batch(p.ptr, cIDs)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Evaluate invokes the co-located guest_verify evaluator in linear memory.

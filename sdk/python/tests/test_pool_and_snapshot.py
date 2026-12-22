@@ -80,3 +80,28 @@ def test_large_state_cow_64kb_page_tier(pool):
     assert child_is_cow is True
     assert child_reused >= 1
     assert child_stored < logical
+
+
+def test_small_cow_4kb_zero_dedup_and_state_hash_batch(pool):
+    [e0, e1] = pool.create_envs(2, base_seed=21)
+    # Initial env keeps [0..0x10000] zeroed -> 4 KiB SmallCowChunks dedups zero chunks cleanly.
+    s0 = pool.snapshot(e0)
+    logical, stored, reused_blocks, is_large_cow = pool.snapshot_stats(s0)
+    assert is_large_cow is False
+    assert reused_blocks >= 16
+    assert stored < logical // 2
+
+    # Parallel batch hash computes lazy OnceLock state hashes cleanly and matches single calls.
+    pool.step_batch(
+        [e0, e1],
+        [
+            {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+            {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+        ],
+    )
+    batch_hashes = pool.state_hash_batch([e0, e1])
+    assert len(batch_hashes) == 2
+    assert batch_hashes[0] == batch_hashes[1]
+    assert batch_hashes[0] == pool.state_hash(e0)
+    assert len(batch_hashes[0]) == 64
+

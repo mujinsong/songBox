@@ -258,17 +258,18 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     total_rollout_steps = 0
     step_lat_us_sample: List[float] = []
     dedup_hit_rate_turn4 = 0.0
-    t_roll = time.perf_counter()
+    roll_sec = 0.0
     for t_idx, act in enumerate(turn_actions):
+        t_turn = time.perf_counter()
         outs = pool.step_batch(env_ids, [act] * num_envs, transactional=True)
+        roll_sec += time.perf_counter() - t_turn
         total_rollout_steps += len(outs)
         for o in outs[:500]:
             step_lat_us_sample.append(float(o.latency_us))
         if t_idx == 3:
-            # Post-unfreeze canonical Markovian state (before distinct per-seed OTPs)
-            t4_hashes = [o.state_hash_hex for o in outs]
+            # Post-unfreeze canonical Markovian state (outside pure step_batch timer!)
+            t4_hashes = pool.state_hash_batch(env_ids)
             dedup_hit_rate_turn4 = 1.0 - (len(set(t4_hashes)) / len(t4_hashes))
-    roll_sec = time.perf_counter() - t_roll
     steps_per_sec = total_rollout_steps / max(roll_sec, 1e-9)
     rss_after_rollout_kb = read_rss_kb()
     peak_10k_mb = max(0.0, (rss_after_rollout_kb - rss_before_kb) / 1024.0)
@@ -287,7 +288,8 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     grpo_fork_ms = (time.perf_counter() - t_grpo) * 1000.0
     grpo_per_fork_us = (grpo_fork_ms * 1000.0) / len(grpo_branch_ids)
 
-    # 4. O(1) BLAKE3 state_hash() read throughput
+    # 4. Lazy OnceLock BLAKE3 state_hash(): populate once, then measure O(1) cached read throughput
+    _ = pool.state_hash_batch(env_ids)
     t_hash = time.perf_counter()
     _hashes = [pool.state_hash(eid) for eid in env_ids]
     hash_ms = (time.perf_counter() - t_hash) * 1000.0

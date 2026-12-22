@@ -27,20 +27,20 @@
   - `memory_guard_size(64 * 1024)`
   - `memory_reservation_for_growth(0)`
   从而在 `vm.overcommit_memory = 0` 的默认 Linux 内核限制下安全运行池化分配器，避免 `ENOMEM`。
-- **热页常驻与零 `madvise` 用户态重置**：`PoolingAllocationConfig` 仅面向热执行工作槽位（`num_workers * 2 + 4`）预分配槽位并设置 `linear_memory_keep_resident(256 * 1024)`；万级逻辑环境以 `TripletSnapshot` 形式复用这些热槽位，通过脏区高水位（`dirty_high_water`）用户态清零规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与缺页抖动。
-- **释放 Python GIL 的多核向量化**：`crates/songbox-py/src/lib.rs` 在 `reset_batch`、`step_batch`、`fork_n`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)`，将批量调度交由 Rust Rayon 线程池多核并行执行。
+- **热页常驻与手术式 MMIO 脏区清零**：`PoolingAllocationConfig` 仅面向热执行工作槽位（`num_workers * 2 + 4`）预分配槽位并设置 `linear_memory_keep_resident(256 * 1024)`；万级逻辑环境以 `TripletSnapshot` 形式复用这些热槽位，配合 `loaded_small_ptrs` / `loaded_page_ptrs` 跳过未变块拷贝，并以 `zero_dirty_mmio()` 仅清零控制头与本步触碰的输入/输出区（仅在触发宿主总线回调时才擦除 `0x4000..0x8000`），规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与整页 `memset` 开销。
+- **零双层 JSON 的原生 PyO3 对象与 GIL 释放**：`crates/songbox-py/src/lib.rs` 直接暴露 `#[pyclass]` 的 `StepOutcome` / `EvalOutcome`（`.response` / `.report` 通过 `OnceLock<Py<PyAny>>` 按需惰性解析），并在 `reset_batch`、`step_batch`、`fork_n`、`state_hash_batch`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)` 交由 Rust Rayon 线程池多核并行执行。
 
 ### 2.2 微秒级三元组快照与分层 CoW 分叉（破局状态不可逆）
 
 - **锁定 `--target wasm` 连续线性内存后端**：MoonBit 在该后端采用编译期 **Perceus 精确引用计数**，无后台追踪式 GC 线程，堆状态紧凑驻留在连续线性内存中，轮次边界调用栈自然归零。
 - **自动导出全部未导出可变 Globals**：编译器通常将影子栈指针与分配器游标存放在未导出的可变 Wasm `Global` 中；`instrument_mutable_globals()` 在编译前利用 `wasmparser` + `wasm-encoder` 扫描 `ImportSection`、`GlobalSection` 与 `ExportSection`，将缺失导出的可变全局变量自动补充为 `__songbox_mut_global_{idx}`，确保快照与恢复 **100% 一致**（`finrisk_env.wasm` 共自动捕获 8 个可变 Globals）。
 - **原子“三元组快照”契约 (`TripletSnapshot`)**：
-  1. `MemorySnapshot`（自适应双层存储）：
-     - `SmallTrimmed`（`<= 256 KiB`）：以 8 字节字对齐裁剪尾部零区域，保存紧凑 `Arc<[u8]>` 与精确 `wasm_page_count`。
-     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，与父快照比对后复用未修改页的 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
+  1. `MemorySnapshot`（自适应 4 KiB / 64 KiB 分层写时复制）：
+     - `SmallCowChunks`（`<= 256 KiB`）：按 **4 KiB 子页**切片，全零块统一去重至全局单例 `ZERO_CHUNK_4K`（消除 `[0..0x10000]` 64 KiB MMIO 前导零冗余），未变更的静态/堆块与父快照共享 `Arc<[u8; 4096]>` 指针。
+     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，与 `ZERO_PAGE_64K` 和父快照比对后复用 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
   2. `globals`：全部可变 Wasm Globals 镜像值（`I32` / `I64` / `F32` / `F64`）。
   3. `HostCtx`：宿主侧逻辑时钟、`ChaCha8Rng` 随机流内部状态、`Arc<BTreeMap>` CoW 虚拟文件系统、语义 HTTP 桩及事务 Outbox 游标。
-- **$O(1)$ 状态去重与事务回滚**：每轮执行后提取规范化业务状态 JSON 并与 `HostCtx` 一起计算 **BLAKE3** 摘要（`state_hash()`），剥离读操作顺序与分配器空闲链表历史噪声，供图结构 RL（MCTS / GiGPO）精确去重；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
+- **按需惰性 $O(1)$ 状态去重与事务回滚**：`TripletSnapshot` 使用 `OnceLock<[u8; 32]>` 惰性缓存 `canonical_state_hash` 与 `raw_memory_hash`（默认 `eager_state_hash = false`，避免每步二次调用 `guest_canonical_state()`）。显式调用 `state_hash()` 或并行 `state_hash_batch()` 时计算一次 **BLAKE3** 摘要并缓存，剥离读操作顺序与分配器空闲链表历史噪声，供图结构 RL（MCTS / GiGPO）精确去重；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
 
 ### 2.3 确定性虚拟宿主总线与同内存双层判题
 
@@ -113,6 +113,6 @@
 - **Phase 2（已完成）**：对标 `tau-bench` 的 `finrisk_env` 金融风控环境、10,000 并发环境实测脚本、干净 `spawn` Python 多进程基线对比、SVG 图表与 Markdown 基准报告。
 - **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server 以及 OpenTelemetry SDK + JSONL 轨迹导出。
 - **后续性能优化方向**：
-  - 将 `guest_canonical_state()` 改为按需惰性计算（仅在显式调用 `state_hash()` 或树搜索节点去重时触发），减少热路径二次 Wasm 调用与 JSON 序列化开销。
-  - 引入基于写时保护或 Guest 脏页位图的增量快照，将万级轮转吞吐从 128 KiB 整块拷贝提升至 KB 级增量拷贝。
   - 按需扩展标准 Wasm Component Model / WIT 适配器以对接更多生态组件。
+  - 引入基于 `guest_canonical_state` 二进制编码（如 MessagePack / 定长字段）的哈希快路径，进一步降低冷态首次计算 `state_hash_batch()` 的开销。
+  - 探索将 `finrisk_env` 热点批处理与 RL 框架（如 veRL / OpenRLHF）直接集成的端到端示例。

@@ -1,12 +1,12 @@
 use crate::abi::{
-    AbiCodec, HDR_LAST_STATUS, HDR_OUT_LEN, HDR_OUT_PTR, HDR_PRUNE_FLAG, MMIO_SCRATCH_END,
+    AbiCodec, HDR_LAST_STATUS, HDR_OUT_LEN, HDR_OUT_PTR, HDR_PRUNE_FLAG,
 };
 use crate::error::{Result, SongBoxError};
 use crate::host_bus::HostCtx;
 use crate::snapshot::{GlobalValue, MemorySnapshot, TripletSnapshot};
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use wasmtime::{
@@ -14,9 +14,14 @@ use wasmtime::{
     PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
 };
 
+const HDR_END: usize = 0x0040;
+const BUS_SCRATCH_START: usize = 0x4000;
+const BUS_SCRATCH_END: usize = 0x8000;
+
 pub struct StoreData {
     pub host_ctx: HostCtx,
     pub limits: StoreLimits,
+    pub bus_touched: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -27,7 +32,7 @@ pub struct WorkerExecResult {
     pub fuel_consumed: u64,
     pub memory_bytes: usize,
     pub trap_kind: Option<String>,
-    pub canonical_guest_json: Vec<u8>,
+    pub canonical_guest_json: Option<Vec<u8>>,
 }
 
 pub struct EpochTicker {
@@ -131,6 +136,7 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          out_ptr: i32,
          out_cap: i32|
          -> i32 {
+            caller.data_mut().bus_touched = true;
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -175,6 +181,7 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          data_ptr: i32,
          data_len: i32|
          -> i32 {
+            caller.data_mut().bus_touched = true;
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -216,6 +223,7 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          out_ptr: i32,
          out_cap: i32|
          -> i32 {
+            caller.data_mut().bus_touched = true;
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -260,6 +268,7 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          data_ptr: i32,
          data_len: i32|
          -> i32 {
+            caller.data_mut().bus_touched = true;
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -300,7 +309,8 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
 }
 
 /// Pre-warmed resident Wasm execution slot multiplexed across thousands of logical envs.
-/// Uses userspace dirty-watermark zeroing instead of per-reset `madvise(MADV_DONTNEED)`.
+/// Uses userspace dirty-watermark zeroing + 4 KiB/64 KiB pointer-skipping restore instead
+/// of per-reset `madvise(MADV_DONTNEED)`.
 pub struct HotWorker {
     engine: Engine,
     module: Module,
@@ -321,6 +331,7 @@ pub struct HotWorker {
     pub pinned_env_id: Option<u64>,
     pub pinned_generation: u64,
     dirty_high_water: usize,
+    loaded_small_ptrs: Vec<usize>,
     loaded_page_ptrs: Vec<usize>,
 }
 
@@ -364,15 +375,18 @@ impl HotWorker {
             pinned_env_id: None,
             pinned_generation: 0,
             dirty_high_water: initial_len,
+            loaded_small_ptrs: Vec::new(),
             loaded_page_ptrs: Vec::new(),
         })
     }
 
+    #[inline]
+    fn clear_loaded_ptrs(&mut self) {
+        self.loaded_small_ptrs.clear();
+        self.loaded_page_ptrs.clear();
+    }
+
     fn reinstantiate(&mut self, host_ctx: HostCtx) -> Result<()> {
-        // Drop the old Store implicitly by replacing it after creating a fresh one?
-        // With a tightly-sized pooling allocator, replace with a lightweight dummy is tricky,
-        // so we drop old resources first only when a guest grew linear memory past snapshot size.
-        // We ensure pool has `worker_slots + 1` headroom or temporarily replace via fresh store.
         let (store, instance, memory, mut_globals, fn_alloc, fn_free, fn_init, fn_step, fn_verify, fn_canonical) =
             instantiate_slot(
                 &self.engine,
@@ -393,13 +407,18 @@ impl HotWorker {
         self.fn_verify = fn_verify;
         self.fn_canonical = fn_canonical;
         self.dirty_high_water = self.memory.data_size(&self.store);
-        self.loaded_page_ptrs.clear();
+        self.clear_loaded_ptrs();
         self.pinned_env_id = None;
         self.pinned_generation = 0;
         Ok(())
     }
 
-    pub fn restore_triplet(&mut self, env_id: u64, generation: u64, snap: &TripletSnapshot) -> Result<()> {
+    pub fn restore_triplet(
+        &mut self,
+        env_id: u64,
+        generation: u64,
+        snap: &TripletSnapshot,
+    ) -> Result<()> {
         let target_bytes = snap.memory.total_logical_bytes();
         let cur_bytes = self.memory.data_size(&self.store);
         if cur_bytes > target_bytes {
@@ -416,6 +435,7 @@ impl HotWorker {
         let written_high = snap.memory.restore_into(
             dst,
             self.dirty_high_water,
+            &mut self.loaded_small_ptrs,
             &mut self.loaded_page_ptrs,
         );
         self.dirty_high_water = written_high;
@@ -423,46 +443,27 @@ impl HotWorker {
         for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
             let _ = g_handle.set(&mut self.store, g_val.to_val());
         }
-        self.store.data_mut().host_ctx = snap.host_ctx.clone();
+        let data = self.store.data_mut();
+        data.host_ctx = snap.host_ctx.clone();
+        data.bus_touched = false;
         self.pinned_env_id = Some(env_id);
         self.pinned_generation = generation;
         Ok(())
     }
 
-    pub fn capture_triplet(&mut self, parent: Option<&TripletSnapshot>) -> TripletSnapshot {
-        let parent_mem = parent.map(|p| &p.memory);
-        let mem_bytes = self.memory.data(&self.store);
-        let memory = MemorySnapshot::capture(mem_bytes, parent_mem);
-        let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::new();
-        for g in &self.mut_globals {
-            let val = g.get(&mut self.store);
-            if let Some(gv) = GlobalValue::from_val(&val) {
-                globals.push(gv);
-            }
-        }
-        let host_ctx = self.store.data().host_ctx.clone();
-        let canonical_guest_json = self.read_canonical_guest_state();
-        let canonical_state_hash =
-            TripletSnapshot::compute_canonical_state_hash(&canonical_guest_json, &host_ctx);
-        let raw_memory_hash =
-            TripletSnapshot::compute_raw_memory_hash(&memory, &globals, &host_ctx);
-        TripletSnapshot {
-            memory,
-            globals,
-            host_ctx,
-            canonical_state_hash,
-            raw_memory_hash,
-        }
-    }
-
     pub fn capture_clean_triplet_from_last(
         &mut self,
         parent: Option<&TripletSnapshot>,
-        canonical_guest_json: &[u8],
+        canonical_guest_json: Option<&[u8]>,
+        compute_raw_hash: bool,
     ) -> TripletSnapshot {
         let parent_mem = parent.map(|p| &p.memory);
         let mem_bytes = self.memory.data(&self.store);
         let memory = MemorySnapshot::capture(mem_bytes, parent_mem);
+        // Linear memory now matches `memory` bit-for-bit; record chunk/page pointers so the next
+        // swap onto this worker skips identical zero/static/unchanged chunks!
+        memory.populate_loaded_ptrs(&mut self.loaded_small_ptrs, &mut self.loaded_page_ptrs);
+
         let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::new();
         for g in &self.mut_globals {
             let val = g.get(&mut self.store);
@@ -471,10 +472,18 @@ impl HotWorker {
             }
         }
         let host_ctx = self.store.data().host_ctx.clone();
-        let canonical_state_hash =
-            TripletSnapshot::compute_canonical_state_hash(canonical_guest_json, &host_ctx);
-        let raw_memory_hash =
-            TripletSnapshot::compute_raw_memory_hash(&memory, &globals, &host_ctx);
+        let canonical_state_hash = OnceLock::new();
+        if let Some(bytes) = canonical_guest_json {
+            let _ = canonical_state_hash.set(TripletSnapshot::compute_canonical_state_hash(
+                bytes, &host_ctx,
+            ));
+        }
+        let raw_memory_hash = OnceLock::new();
+        if compute_raw_hash {
+            let _ = raw_memory_hash.set(TripletSnapshot::compute_raw_memory_hash(
+                &memory, &globals, &host_ctx,
+            ));
+        }
         TripletSnapshot {
             memory,
             globals,
@@ -484,23 +493,59 @@ impl HotWorker {
         }
     }
 
-    pub fn zero_mmio_scratch(&mut self) {
+    /// Surgically zeroes only the MMIO bytes touched during the call (header + input + output
+    /// + bus scratch only if a host bus callback fired).
+    fn zero_dirty_mmio(&mut self, in_ptr: i32, in_len: usize, out_ptr: usize, out_len: usize) {
+        let bus_touched = self.store.data().bus_touched;
         let data = self.memory.data_mut(&mut self.store);
-        let end = MMIO_SCRATCH_END.min(data.len());
-        data[..end].fill(0);
+        let mem_len = data.len();
+
+        let hdr_end = HDR_END.min(mem_len);
+        data[..hdr_end].fill(0);
+
+        if in_len > 0 && in_ptr >= 0 {
+            let start = (in_ptr as usize).min(mem_len);
+            let end = start.saturating_add(in_len).min(mem_len);
+            if end > start {
+                data[start..end].fill(0);
+            }
+        }
+
+        if out_len > 0 {
+            let start = out_ptr.min(mem_len);
+            let end = start.saturating_add(out_len).min(mem_len);
+            if end > start {
+                data[start..end].fill(0);
+            }
+        }
+
+        if bus_touched {
+            let bstart = BUS_SCRATCH_START.min(mem_len);
+            let bend = BUS_SCRATCH_END.min(mem_len);
+            if bend > bstart {
+                data[bstart..bend].fill(0);
+            }
+            self.store.data_mut().bus_touched = false;
+        }
     }
 
     pub fn invalidate_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
-        self.loaded_page_ptrs.clear();
+        self.clear_loaded_ptrs();
         self.dirty_high_water = self.memory.data_size(&self.store);
     }
 
-    fn read_mmio_output(&self) -> (i32, String, bool) {
+    fn read_mmio_output(&self) -> (i32, String, bool, usize, usize) {
         let data = self.memory.data(&self.store);
-        if data.len() < 0x40 {
-            return (3, r#"{"ok":false,"err":"MMIO_TRUNCATED"}"#.to_string(), false);
+        if data.len() < HDR_END {
+            return (
+                3,
+                r#"{"ok":false,"err":"MMIO_TRUNCATED"}"#.to_string(),
+                false,
+                0,
+                0,
+            );
         }
         let read_u32 = |off: usize| -> u32 {
             u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
@@ -512,35 +557,56 @@ impl HotWorker {
         if let Some(end) = out_ptr.checked_add(out_len) {
             if end <= data.len() {
                 let s = self.codec.decode_to_json_str(&data[out_ptr..end]);
-                return (last_status, s, prune);
+                return (last_status, s, prune, out_ptr, out_len);
             }
         }
-        (3, r#"{"ok":false,"err":"MMIO_BOUNDS"}"#.to_string(), false)
+        (
+            3,
+            r#"{"ok":false,"err":"MMIO_BOUNDS"}"#.to_string(),
+            false,
+            0,
+            0,
+        )
     }
 
     fn read_canonical_guest_state(&mut self) -> Vec<u8> {
+        if self.fn_canonical.is_none() {
+            return Vec::new();
+        }
+        self.clear_loaded_ptrs();
+        let _ = self.store.set_fuel(1_000_000);
+        self.store.set_epoch_deadline(50);
         let Some(ref fn_canon) = self.fn_canonical else {
             return Vec::new();
         };
-        let _ = self.store.set_fuel(1_000_000);
-        self.store.set_epoch_deadline(50);
         if fn_canon.call(&mut self.store, ()).is_err() {
             return Vec::new();
         }
-        let data = self.memory.data(&self.store);
-        if data.len() < 0x40 {
-            return Vec::new();
-        }
-        let read_u32 = |off: usize| -> u32 {
-            u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
+        let (bytes, out_ptr, out_len) = {
+            let data = self.memory.data(&self.store);
+            if data.len() < HDR_END {
+                return Vec::new();
+            }
+            let read_u32 = |off: usize| -> u32 {
+                u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
+            };
+            let out_ptr = read_u32(HDR_OUT_PTR) as usize;
+            let out_len = read_u32(HDR_OUT_LEN) as usize;
+            let bytes = match out_ptr.checked_add(out_len) {
+                Some(end) if end <= data.len() => data[out_ptr..end].to_vec(),
+                _ => Vec::new(),
+            };
+            (bytes, out_ptr, out_len)
         };
-        let out_ptr = read_u32(HDR_OUT_PTR) as usize;
-        let out_len = read_u32(HDR_OUT_LEN) as usize;
-        let bytes = match out_ptr.checked_add(out_len) {
-            Some(end) if end <= data.len() => data[out_ptr..end].to_vec(),
-            _ => Vec::new(),
-        };
-        self.zero_mmio_scratch();
+        self.zero_dirty_mmio(0, 0, out_ptr, out_len);
+        bytes
+    }
+
+    /// Computes canonical guest JSON on demand when `state_hash()` is called on an uncached snapshot.
+    /// Invalidates the worker pin afterward because `guest_canonical_state` may allocate scratch objects.
+    pub fn compute_canonical_guest_state(&mut self) -> Vec<u8> {
+        let bytes = self.read_canonical_guest_state();
+        self.invalidate_pin();
         bytes
     }
 
@@ -550,6 +616,7 @@ impl HotWorker {
         config_json: &str,
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
+        eager_state_hash: bool,
     ) -> Result<WorkerExecResult> {
         self.reinstantiate(host_ctx)?;
         self.exec_with_payload(
@@ -558,6 +625,7 @@ impl HotWorker {
             fuel_budget,
             epoch_deadline_ticks,
             false,
+            eager_state_hash,
         )
     }
 
@@ -566,6 +634,7 @@ impl HotWorker {
         action_json: &str,
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
+        eager_state_hash: bool,
     ) -> Result<WorkerExecResult> {
         self.store.data_mut().host_ctx.advance_clock();
         self.exec_with_payload(
@@ -574,6 +643,7 @@ impl HotWorker {
             fuel_budget,
             epoch_deadline_ticks,
             true,
+            eager_state_hash,
         )
     }
 
@@ -582,7 +652,17 @@ impl HotWorker {
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
     ) -> Result<WorkerExecResult> {
-        self.exec_with_payload(CallKind::Verify, "", fuel_budget, epoch_deadline_ticks, false)
+        let res = self.exec_with_payload(
+            CallKind::Verify,
+            "",
+            fuel_budget,
+            epoch_deadline_ticks,
+            false,
+            false,
+        );
+        // Temporary Perceus allocations during `guest_verify` must not leave stale pinned state.
+        self.invalidate_pin();
+        res
     }
 
     fn exec_with_payload(
@@ -592,12 +672,17 @@ impl HotWorker {
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
         commit_outbox_on_ok: bool,
+        eager_state_hash: bool,
     ) -> Result<WorkerExecResult> {
         let encoded = self.codec.encode_json_str(payload_json);
         let len = encoded.len() as i32;
 
         self.store.set_fuel(fuel_budget.max(10_000))?;
         self.store.set_epoch_deadline(epoch_deadline_ticks.max(1));
+
+        // Clear chunk/page resident pointers BEFORE guest mutates linear memory so any
+        // subsequent restore/rollback is guaranteed bit-exact.
+        self.clear_loaded_ptrs();
 
         let ptr = if len > 0 {
             match self.fn_alloc.call(&mut self.store, len) {
@@ -610,7 +695,7 @@ impl HotWorker {
                         fuel_consumed: 0,
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: None,
-                        canonical_guest_json: Vec::new(),
+                        canonical_guest_json: None,
                     });
                 }
                 Err(e) => {
@@ -623,7 +708,7 @@ impl HotWorker {
                         fuel_consumed: fuel_budget,
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: Some(trap_kind),
-                        canonical_guest_json: Vec::new(),
+                        canonical_guest_json: None,
                     });
                 }
             }
@@ -664,19 +749,24 @@ impl HotWorker {
                 fuel_consumed,
                 memory_bytes: mem_bytes,
                 trap_kind: Some(trap_kind),
-                canonical_guest_json: Vec::new(),
+                canonical_guest_json: None,
             });
         }
 
         if len > 0 {
             let _ = self.fn_free.call(&mut self.store, (ptr, len));
         }
-        let (status, response_json, prune_branch) = self.read_mmio_output();
+        let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
         if commit_outbox_on_ok && status == 0 {
             self.store.data_mut().host_ctx.commit_outbox();
         }
-        let canonical_guest_json = self.read_canonical_guest_state();
-        self.zero_mmio_scratch();
+        self.zero_dirty_mmio(ptr, encoded.len(), out_ptr, out_len);
+
+        let canonical_guest_json = if eager_state_hash {
+            Some(self.read_canonical_guest_state())
+        } else {
+            None
+        };
 
         Ok(WorkerExecResult {
             status,
@@ -744,7 +834,14 @@ fn instantiate_slot(
         .instances(1)
         .tables(4)
         .build();
-    let mut store = Store::new(engine, StoreData { host_ctx, limits });
+    let mut store = Store::new(
+        engine,
+        StoreData {
+            host_ctx,
+            limits,
+            bus_touched: false,
+        },
+    );
     store.limiter(|data| &mut data.limits);
     store.set_fuel(10_000_000)?;
     store.set_epoch_deadline(1_000);

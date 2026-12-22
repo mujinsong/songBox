@@ -104,32 +104,72 @@ impl TelemetryHub {
         }
     }
 
-    pub fn record_step(&self, rec: TrajectoryRecord) {
+    #[inline]
+    pub fn record_trajectories_enabled(&self) -> bool {
+        self.max_trajectory_records > 0
+    }
+
+    /// Lock-free atomic fast-path counters used when per-step trajectory recording is disabled.
+    #[inline]
+    pub fn record_step_counters(
+        &self,
+        fuel_consumed: u64,
+        memory_bytes: usize,
+        is_trap: bool,
+        prune_branch: bool,
+        rolled_back: bool,
+    ) {
         self.total_steps.fetch_add(1, Ordering::Relaxed);
         self.total_fuel_consumed
-            .fetch_add(rec.fuel_consumed, Ordering::Relaxed);
+            .fetch_add(fuel_consumed, Ordering::Relaxed);
         self.max_memory_watermark_bytes
-            .fetch_max(rec.memory_bytes as u64, Ordering::Relaxed);
-        if rec.trap_kind.is_some() {
+            .fetch_max(memory_bytes as u64, Ordering::Relaxed);
+        if is_trap {
             self.total_traps.fetch_add(1, Ordering::Relaxed);
+        }
+        if prune_branch {
+            self.total_compliance_pruned.fetch_add(1, Ordering::Relaxed);
+        }
+        if rolled_back {
+            self.total_rollbacks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_batch_summary(&self, steps: u64, fuel: u64, traps: u64, pruned: u64) {
+        self.step_counter.add(steps, &[]);
+        self.fuel_counter.add(fuel, &[]);
+        if traps > 0 {
+            self.trap_counter.add(traps, &[]);
+        }
+        if pruned > 0 {
+            self.prune_counter.add(pruned, &[]);
+        }
+    }
+
+    pub fn record_step(&self, rec: TrajectoryRecord) {
+        self.record_step_counters(
+            rec.fuel_consumed,
+            rec.memory_bytes,
+            rec.trap_kind.is_some(),
+            rec.prune_branch,
+            rec.rolled_back,
+        );
+        if rec.trap_kind.is_some() {
             self.trap_counter.add(1, &[]);
         }
         if rec.prune_branch {
-            self.total_compliance_pruned.fetch_add(1, Ordering::Relaxed);
             self.prune_counter.add(1, &[]);
         }
-        if rec.rolled_back {
-            self.total_rollbacks.fetch_add(1, Ordering::Relaxed);
-        }
 
-        // OpenTelemetry instruments & lightweight span hook (no blocking exporter).
-        self.step_counter.add(
-            1,
-            &[KeyValue::new("status", rec.status as i64)],
-        );
+        // OpenTelemetry instruments & span hook when full trajectory tracing is enabled.
+        self.step_counter
+            .add(1, &[KeyValue::new("status", rec.status as i64)]);
         self.fuel_counter.add(rec.fuel_consumed, &[]);
         self.step_latency_us.record(rec.latency_us as f64, &[]);
-        let _span = self._tracer_provider.tracer("songbox").in_span("songbox.step", |_| {});
+        let _span = self
+            ._tracer_provider
+            .tracer("songbox")
+            .in_span("songbox.step", |_| {});
 
         if self.max_trajectory_records > 0 {
             let mut guard = self.trajectories.lock();

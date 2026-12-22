@@ -82,6 +82,9 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
         if let Some(d) = val.get("clock_step_delta_ms").and_then(|v| v.as_u64()) {
             cfg.clock_step_delta_ms = d;
         }
+        if let Some(e) = val.get("eager_state_hash").and_then(|v| v.as_bool()) {
+            cfg.eager_state_hash = e;
+        }
         let pool = SandboxPool::new(cfg).map_err(|e| e.to_string())?;
         Ok::<_, String>(Box::into_raw(Box::new(SongBoxPool(pool))))
     }));
@@ -366,6 +369,34 @@ pub unsafe extern "C" fn songbox_state_hash(pool: *mut SongBoxPool, env_id: u64)
         }
         Err(_) => {
             set_last_error("panic in songbox_state_hash");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_state_hash_batch(
+    pool: *mut SongBoxPool,
+    env_ids_json: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let ids: Vec<u64> = serde_json::from_str(read_c_str(env_ids_json, "env_ids_json")?)
+            .map_err(|e| e.to_string())?;
+        let hashes = (*pool).0.state_hash_batch(&ids).map_err(|e| e.to_string())?;
+        serde_json::to_string(&hashes).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_state_hash_batch");
             std::ptr::null_mut()
         }
     }

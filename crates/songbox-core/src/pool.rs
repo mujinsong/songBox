@@ -30,6 +30,7 @@ pub struct PoolConfig {
     pub codec: AbiCodec,
     pub policy: CapabilityPolicy,
     pub max_trajectory_records: usize,
+    pub eager_state_hash: bool,
 }
 
 impl PoolConfig {
@@ -49,6 +50,7 @@ impl PoolConfig {
             codec: AbiCodec::Json,
             policy: CapabilityPolicy::default(),
             max_trajectory_records: 8_192,
+            eager_state_hash: false,
         }
     }
 }
@@ -260,10 +262,7 @@ impl SandboxPool {
         Arc::clone(&self.http_stubs.read())
     }
 
-    /// Creates `count` live environments sharing the precompiled `.cwasm` mmap.
-    /// Initializes one canonical base template per distinct `config_json` and forks via
-    /// `Arc` copy-on-write state sharing so spawning 10,000 environments takes milliseconds
-    /// and uses minimal physical RAM!
+    /// Creates `count` live environments sharing the precompiled `.cwasm` mmap and CoW chunks.
     pub fn create_envs(
         &self,
         count: usize,
@@ -289,8 +288,13 @@ impl SandboxPool {
                 init_config_json,
                 self.config.default_fuel_budget,
                 self.config.default_epoch_deadline_ms,
+                self.config.eager_state_hash,
             )?;
-            let snap = w.capture_clean_triplet_from_last(None, &res.canonical_guest_json);
+            let snap = w.capture_clean_triplet_from_last(
+                None,
+                res.canonical_guest_json.as_deref(),
+                self.config.eager_state_hash,
+            );
             w.invalidate_pin();
             Arc::new(snap)
         };
@@ -300,17 +304,13 @@ impl SandboxPool {
         map.reserve(count);
         for i in 0..count {
             let id = self.next_env_id.fetch_add(1, Ordering::Relaxed);
-            // Share immutable `MemorySnapshot` Arc bytes across all newly spawned envs;
-            // only assign per-env deterministic RNG seed when `base_seed` varies.
             let state = if i == 0 {
                 Arc::clone(&template)
             } else {
-                let mut cloned = (*template).clone();
-                cloned.host_ctx.rng_seed = base_seed.wrapping_add(i as u64);
-                cloned
-                    .host_ctx
-                    .rng = rand::SeedableRng::seed_from_u64(cloned.host_ctx.rng_seed);
-                Arc::new(cloned)
+                let mut host_ctx = template.host_ctx.clone();
+                host_ctx.rng_seed = base_seed.wrapping_add(i as u64);
+                host_ctx.rng = rand::SeedableRng::seed_from_u64(host_ctx.rng_seed);
+                Arc::new(template.clone_with_host_ctx(host_ctx))
             };
             map.insert(
                 id,
@@ -333,6 +333,7 @@ impl SandboxPool {
     ) -> Result<Vec<StepOutcome>> {
         self.telemetry.record_batch();
         let stubs = self.current_stubs();
+        let eager = self.config.eager_state_hash;
         let tasks: Vec<(u64, u64, String)> = env_ids
             .iter()
             .enumerate()
@@ -367,9 +368,13 @@ impl SandboxPool {
                         cfg_json,
                         self.config.default_fuel_budget,
                         self.config.default_epoch_deadline_ms,
+                        eager,
                     )?;
-                    let next_snap =
-                        Arc::new(w.capture_clean_triplet_from_last(None, &exec.canonical_guest_json));
+                    let next_snap = Arc::new(w.capture_clean_triplet_from_last(
+                        None,
+                        exec.canonical_guest_json.as_deref(),
+                        eager,
+                    ));
                     let mut env = env_arc.lock();
                     env.state = Arc::clone(&next_snap);
                     env.generation = env.generation.wrapping_add(1);
@@ -386,8 +391,8 @@ impl SandboxPool {
                         latency_us: t0.elapsed().as_micros() as u64,
                         trap_kind: exec.trap_kind,
                         rolled_back: false,
-                        state_hash_hex: hex_hash(&next_snap.canonical_state_hash),
-                        memory_hash_hex: hex_hash(&next_snap.raw_memory_hash),
+                        state_hash_hex: opt_hex_hash(next_snap.canonical_state_hash.get()),
+                        memory_hash_hex: opt_hex_hash(next_snap.raw_memory_hash.get()),
                     })
                 })
                 .collect()
@@ -430,22 +435,40 @@ impl SandboxPool {
             ));
         }
         self.telemetry.record_batch();
-        let results: Vec<Result<StepOutcome>> = self.rayon_pool.install(|| {
-            env_ids
-                .par_iter()
-                .zip(actions.par_iter())
-                .map(|(&env_id, action_json)| {
-                    self.exec_step(
-                        env_id,
-                        action_json,
-                        transactional,
-                        fuel_budget,
-                        epoch_deadline_ms,
-                    )
-                })
-                .collect()
-        });
-        results.into_iter().collect()
+        let outcomes: Vec<StepOutcome> = self
+            .rayon_pool
+            .install(|| {
+                env_ids
+                    .par_iter()
+                    .zip(actions.par_iter())
+                    .map(|(&env_id, action_json)| {
+                        self.exec_step(
+                            env_id,
+                            action_json,
+                            transactional,
+                            fuel_budget,
+                            epoch_deadline_ms,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+        if !self.telemetry.record_trajectories_enabled() {
+            let mut fuel = 0u64;
+            let mut traps = 0u64;
+            let mut pruned = 0u64;
+            for o in &outcomes {
+                fuel += o.fuel_consumed;
+                if o.trap_kind.is_some() {
+                    traps += 1;
+                }
+                if o.prune_branch {
+                    pruned += 1;
+                }
+            }
+            self.telemetry
+                .record_batch_summary(outcomes.len() as u64, fuel, traps, pruned);
+        }
+        Ok(outcomes)
     }
 
     fn exec_step(
@@ -462,9 +485,15 @@ impl SandboxPool {
             let env = env_arc.lock();
             (Arc::clone(&env.state), env.generation, env.step_idx)
         };
-        let prev_hash_hex = hex_hash(&prev_snap.canonical_state_hash);
+        let record_traj = self.telemetry.record_trajectories_enabled();
+        let prev_hash_hex = if record_traj {
+            opt_hex_hash(prev_snap.canonical_state_hash.get())
+        } else {
+            String::new()
+        };
         let fuel = fuel_budget.unwrap_or(self.config.default_fuel_budget);
         let epoch_ms = epoch_deadline_ms.unwrap_or(self.config.default_epoch_deadline_ms);
+        let eager = self.config.eager_state_hash;
 
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
@@ -475,7 +504,7 @@ impl SandboxPool {
             w.restore_triplet(env_id, prev_gen, &prev_snap)?;
         }
 
-        let exec = w.call_step(action_json, fuel, epoch_ms)?;
+        let exec = w.call_step(action_json, fuel, epoch_ms, eager)?;
         let should_rollback = transactional && (exec.trap_kind.is_some() || exec.status == 3);
 
         let (final_snap, rolled_back) = if should_rollback {
@@ -488,7 +517,8 @@ impl SandboxPool {
         } else {
             let next_snap = Arc::new(w.capture_clean_triplet_from_last(
                 Some(&prev_snap),
-                &exec.canonical_guest_json,
+                exec.canonical_guest_json.as_deref(),
+                eager,
             ));
             (next_snap, false)
         };
@@ -509,25 +539,35 @@ impl SandboxPool {
             w.invalidate_pin();
         }
 
-        let next_hash_hex = hex_hash(&final_snap.canonical_state_hash);
-        let mem_hash_hex = hex_hash(&final_snap.raw_memory_hash);
+        let next_hash_hex = opt_hex_hash(final_snap.canonical_state_hash.get());
+        let mem_hash_hex = opt_hex_hash(final_snap.raw_memory_hash.get());
         let latency_us = t0.elapsed().as_micros() as u64;
-        let action_name = extract_action_name(action_json);
 
-        self.telemetry.record_step(TrajectoryRecord {
-            env_id,
-            step_idx: prev_step_idx + 1,
-            action_name,
-            status: exec.status,
-            fuel_consumed: exec.fuel_consumed,
-            memory_bytes: exec.memory_bytes,
-            latency_us,
-            trap_kind: exec.trap_kind.clone(),
-            rolled_back,
-            prune_branch: exec.prune_branch,
-            prev_state_hash: prev_hash_hex,
-            next_state_hash: next_hash_hex.clone(),
-        });
+        if record_traj {
+            let action_name = extract_action_name(action_json);
+            self.telemetry.record_step(TrajectoryRecord {
+                env_id,
+                step_idx: prev_step_idx + 1,
+                action_name,
+                status: exec.status,
+                fuel_consumed: exec.fuel_consumed,
+                memory_bytes: exec.memory_bytes,
+                latency_us,
+                trap_kind: exec.trap_kind.clone(),
+                rolled_back,
+                prune_branch: exec.prune_branch,
+                prev_state_hash: prev_hash_hex,
+                next_state_hash: next_hash_hex.clone(),
+            });
+        } else {
+            self.telemetry.record_step_counters(
+                exec.fuel_consumed,
+                exec.memory_bytes,
+                exec.trap_kind.is_some(),
+                exec.prune_branch,
+                rolled_back,
+            );
+        }
 
         Ok(StepOutcome {
             env_id,
@@ -577,9 +617,9 @@ impl SandboxPool {
             let env_id = self.next_env_id.fetch_add(1, Ordering::Relaxed);
             let snap = match branch_seed_offset {
                 Some(offset) => {
-                    let mut cloned = (*base_snap).clone();
-                    cloned.host_ctx.reseed_branch(offset.wrapping_add(i as u64));
-                    Arc::new(cloned)
+                    let mut host_ctx = base_snap.host_ctx.clone();
+                    host_ctx.reseed_branch(offset.wrapping_add(i as u64));
+                    Arc::new(base_snap.clone_with_host_ctx(host_ctx))
                 }
                 None => Arc::clone(&base_snap), // O(1) zero-copy Arc CoW fork!
             };
@@ -614,7 +654,23 @@ impl SandboxPool {
 
     pub fn state_hash(&self, env_id: u64) -> Result<[u8; 32]> {
         let env_arc = self.get_env_arc(env_id)?;
-        let hash = env_arc.lock().state.canonical_state_hash;
+        let (snap, gen) = {
+            let env = env_arc.lock();
+            (Arc::clone(&env.state), env.generation)
+        };
+        if let Some(h) = snap.canonical_state_hash.get() {
+            return Ok(*h);
+        }
+        let canon_bytes = {
+            let lease = self.workers.acquire(env_id);
+            let mut w = lease.worker();
+            if w.pinned_env_id != Some(env_id) || w.pinned_generation != gen {
+                w.restore_triplet(env_id, gen, &snap)?;
+            }
+            w.compute_canonical_guest_state()
+        };
+        let hash = TripletSnapshot::compute_canonical_state_hash(&canon_bytes, &snap.host_ctx);
+        let _ = snap.canonical_state_hash.set(hash);
         Ok(hash)
     }
 
@@ -622,9 +678,17 @@ impl SandboxPool {
         Ok(hex_hash(&self.state_hash(env_id)?))
     }
 
+    pub fn state_hash_batch(&self, env_ids: &[u64]) -> Result<Vec<String>> {
+        self.rayon_pool
+            .install(|| env_ids.par_iter().map(|&id| self.state_hash_hex(id)).collect())
+    }
+
     pub fn memory_hash_hex(&self, env_id: u64) -> Result<String> {
         let env_arc = self.get_env_arc(env_id)?;
-        let hash = env_arc.lock().state.raw_memory_hash;
+        let snap = Arc::clone(&env_arc.lock().state);
+        let hash = *snap.raw_memory_hash.get_or_init(|| {
+            TripletSnapshot::compute_raw_memory_hash(&snap.memory, &snap.globals, &snap.host_ctx)
+        });
         Ok(hex_hash(&hash))
     }
 
@@ -647,6 +711,10 @@ impl SandboxPool {
             self.config.default_fuel_budget,
             self.config.default_epoch_deadline_ms,
         )?;
+        drop(w);
+        drop(lease);
+
+        let state_hash_hex = self.state_hash_hex(env_id)?;
         self.telemetry.record_verify();
         Ok(EvalOutcome {
             env_id,
@@ -654,14 +722,14 @@ impl SandboxPool {
             report_json: exec.response_json,
             fuel_consumed: exec.fuel_consumed,
             latency_us: t0.elapsed().as_micros() as u64,
-            state_hash_hex: hex_hash(&snap.canonical_state_hash),
+            state_hash_hex,
         })
     }
 
     pub fn evaluate_batch(&self, env_ids: &[u64]) -> Result<Vec<EvalOutcome>> {
-        let results: Vec<Result<EvalOutcome>> = self.rayon_pool.install(|| {
-            env_ids.par_iter().map(|&id| self.evaluate(id)).collect()
-        });
+        let results: Vec<Result<EvalOutcome>> = self
+            .rayon_pool
+            .install(|| env_ids.par_iter().map(|&id| self.evaluate(id)).collect());
         results.into_iter().collect()
     }
 
@@ -679,17 +747,11 @@ impl SandboxPool {
     pub fn write_memfs(&self, env_id: u64, path: &str, data: &[u8]) -> Result<bool> {
         let env_arc = self.get_env_arc(env_id)?;
         let mut env = env_arc.lock();
-        let mut cloned = (*env.state).clone();
-        let ok = cloned.host_ctx.fs_write(path.to_string(), data.to_vec());
+        let mut host_ctx = env.state.host_ctx.clone();
+        let ok = host_ctx.fs_write(path.to_string(), data.to_vec());
         if ok {
-            cloned.canonical_state_hash = {
-                // Recompute hash incorporating updated MemFS using existing raw hash fallback.
-                let mut h = blake3::Hasher::new();
-                h.update(&cloned.canonical_state_hash);
-                cloned.host_ctx.update_canonical_hash(&mut h);
-                *h.finalize().as_bytes()
-            };
-            env.state = Arc::new(cloned);
+            let next = env.state.clone_with_host_ctx(host_ctx);
+            env.state = Arc::new(next);
             env.generation = env.generation.wrapping_add(1);
         }
         Ok(ok)
@@ -698,9 +760,10 @@ impl SandboxPool {
     pub fn drain_outbox(&self, env_id: u64) -> Result<Vec<OutboxEvent>> {
         let env_arc = self.get_env_arc(env_id)?;
         let mut env = env_arc.lock();
-        let mut cloned = (*env.state).clone();
-        let events = cloned.host_ctx.drain_outbox();
-        env.state = Arc::new(cloned);
+        let mut host_ctx = env.state.host_ctx.clone();
+        let events = host_ctx.drain_outbox();
+        let next = env.state.clone_with_host_ctx(host_ctx);
+        env.state = Arc::new(next);
         env.generation = env.generation.wrapping_add(1);
         Ok(events)
     }
@@ -780,8 +843,17 @@ impl SandboxPool {
     }
 }
 
+#[inline]
 fn hex_hash(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
+}
+
+#[inline]
+fn opt_hex_hash(opt: Option<&[u8; 32]>) -> String {
+    match opt {
+        Some(h) => hex_hash(h),
+        None => String::new(),
+    }
 }
 
 fn extract_action_name(action_json: &str) -> String {

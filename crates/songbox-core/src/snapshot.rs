@@ -1,11 +1,28 @@
 use crate::host_bus::HostCtx;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, OnceLock};
 use wasmtime::Val;
 
 pub const WASM_PAGE_SIZE: usize = 65_536;
+pub const SMALL_CHUNK_SIZE: usize = 4_096;
 pub const SMALL_SNAPSHOT_THRESHOLD_BYTES: usize = 256 * 1024;
+
+static ZERO_CHUNK_4K: LazyLock<Arc<[u8; SMALL_CHUNK_SIZE]>> =
+    LazyLock::new(|| Arc::new([0u8; SMALL_CHUNK_SIZE]));
+static ZERO_PAGE_64K: LazyLock<Arc<[u8; WASM_PAGE_SIZE]>> =
+    LazyLock::new(|| Arc::from(Box::new([0u8; WASM_PAGE_SIZE])));
+
+#[inline]
+fn is_all_zero(slice: &[u8]) -> bool {
+    let mut chunks = slice.chunks_exact(8);
+    for w in &mut chunks {
+        if u64::from_ne_bytes(w.try_into().unwrap()) != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b == 0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlobalValue {
@@ -57,15 +74,17 @@ impl GlobalValue {
     }
 }
 
-/// Two-tier adaptive linear memory snapshot:
-/// - `SmallTrimmed`: <= 256 KiB active state, trims trailing zero words into compact `Arc<[u8]>`.
-/// - `LargeCowPages`: > 256 KiB linear memory, stores 64 KiB page-level Copy-on-Write blocks
-///   sharing unchanged `Arc<[u8; 65536]>` pointers with the parent snapshot.
+/// Two-tier adaptive Copy-on-Write linear memory snapshot:
+/// - `SmallCowChunks`: <= 256 KiB linear memory, deduplicates 4 KiB sub-pages against a global
+///   zero chunk (`ZERO_CHUNK_4K`) and unchanged parent chunks (`Arc::clone`).
+/// - `LargeCowPages`: > 256 KiB linear memory, deduplicates 64 KiB Wasm pages against
+///   `ZERO_PAGE_64K` and unchanged parent pages (`Arc::clone`).
 #[derive(Debug, Clone)]
 pub enum MemorySnapshot {
-    SmallTrimmed {
+    SmallCowChunks {
         wasm_page_count: u32,
-        trimmed_data: Arc<[u8]>,
+        chunks: Arc<[Arc<[u8; SMALL_CHUNK_SIZE]>]>,
+        reused_or_zero_chunks: usize,
     },
     LargeCowPages {
         wasm_page_count: u32,
@@ -78,11 +97,38 @@ impl MemorySnapshot {
     pub fn capture(mem: &[u8], parent: Option<&MemorySnapshot>) -> Self {
         let wasm_page_count = (mem.len() / WASM_PAGE_SIZE) as u32;
         if mem.len() <= SMALL_SNAPSHOT_THRESHOLD_BYTES {
-            let trimmed_len = trimmed_active_len(mem);
-            let trimmed_data: Arc<[u8]> = Arc::from(&mem[..trimmed_len]);
-            return Self::SmallTrimmed {
+            let num_chunks = mem.len() / SMALL_CHUNK_SIZE;
+            let parent_chunks = match parent {
+                Some(Self::SmallCowChunks { chunks, .. }) => Some(chunks.as_ref()),
+                _ => None,
+            };
+            let mut out_chunks = Vec::with_capacity(num_chunks);
+            let mut reused_or_zero = 0usize;
+            for idx in 0..num_chunks {
+                let start = idx * SMALL_CHUNK_SIZE;
+                let slice = &mem[start..start + SMALL_CHUNK_SIZE];
+                if is_all_zero(slice) {
+                    out_chunks.push(Arc::clone(&ZERO_CHUNK_4K));
+                    reused_or_zero += 1;
+                    continue;
+                }
+                if let Some(pc) = parent_chunks {
+                    if let Some(existing) = pc.get(idx) {
+                        if existing.as_slice() == slice {
+                            out_chunks.push(Arc::clone(existing));
+                            reused_or_zero += 1;
+                            continue;
+                        }
+                    }
+                }
+                let mut boxed = Box::new([0u8; SMALL_CHUNK_SIZE]);
+                boxed.copy_from_slice(slice);
+                out_chunks.push(Arc::from(boxed));
+            }
+            return Self::SmallCowChunks {
                 wasm_page_count,
-                trimmed_data,
+                chunks: Arc::from(out_chunks),
+                reused_or_zero_chunks: reused_or_zero,
             };
         }
 
@@ -104,6 +150,10 @@ impl MemorySnapshot {
                     }
                 }
             }
+            if is_all_zero(slice) {
+                out_pages.push(Arc::clone(&ZERO_PAGE_64K));
+                continue;
+            }
             let mut boxed = Box::new([0u8; WASM_PAGE_SIZE]);
             boxed.copy_from_slice(slice);
             out_pages.push(Arc::from(boxed));
@@ -117,7 +167,7 @@ impl MemorySnapshot {
 
     pub fn wasm_page_count(&self) -> u32 {
         match self {
-            Self::SmallTrimmed {
+            Self::SmallCowChunks {
                 wasm_page_count, ..
             } => *wasm_page_count,
             Self::LargeCowPages {
@@ -132,7 +182,11 @@ impl MemorySnapshot {
 
     pub fn stored_bytes(&self) -> usize {
         match self {
-            Self::SmallTrimmed { trimmed_data, .. } => trimmed_data.len(),
+            Self::SmallCowChunks {
+                chunks,
+                reused_or_zero_chunks,
+                ..
+            } => (chunks.len().saturating_sub(*reused_or_zero_chunks)) * SMALL_CHUNK_SIZE,
             Self::LargeCowPages {
                 pages,
                 reused_pages_from_parent,
@@ -147,7 +201,10 @@ impl MemorySnapshot {
 
     pub fn reused_pages(&self) -> usize {
         match self {
-            Self::SmallTrimmed { .. } => 0,
+            Self::SmallCowChunks {
+                reused_or_zero_chunks,
+                ..
+            } => *reused_or_zero_chunks,
             Self::LargeCowPages {
                 reused_pages_from_parent,
                 ..
@@ -155,23 +212,58 @@ impl MemorySnapshot {
         }
     }
 
+    pub fn populate_loaded_ptrs(
+        &self,
+        loaded_small_ptrs: &mut Vec<usize>,
+        loaded_page_ptrs: &mut Vec<usize>,
+    ) {
+        match self {
+            Self::SmallCowChunks { chunks, .. } => {
+                loaded_page_ptrs.clear();
+                loaded_small_ptrs.clear();
+                loaded_small_ptrs.extend(chunks.iter().map(|c| Arc::as_ptr(c) as usize));
+            }
+            Self::LargeCowPages { pages, .. } => {
+                loaded_small_ptrs.clear();
+                loaded_page_ptrs.clear();
+                loaded_page_ptrs.extend(pages.iter().map(|p| Arc::as_ptr(p) as usize));
+            }
+        }
+    }
+
     /// Zero-`madvise` userspace restore directly into a pre-allocated Wasm linear memory slice.
+    /// Skips any 4 KiB chunk or 64 KiB page whose `Arc` pointer is already resident in this worker.
     pub fn restore_into(
         &self,
         dst: &mut [u8],
         prev_dirty_high_water: usize,
+        prev_small_ptrs: &mut Vec<usize>,
         prev_page_ptrs: &mut Vec<usize>,
     ) -> usize {
         match self {
-            Self::SmallTrimmed { trimmed_data, .. } => {
-                let n = trimmed_data.len().min(dst.len());
-                dst[..n].copy_from_slice(&trimmed_data[..n]);
-                let clear_end = prev_dirty_high_water.max(n).min(dst.len());
-                if clear_end > n {
-                    dst[n..clear_end].fill(0);
+            Self::SmallCowChunks { chunks, .. } => {
+                let total = chunks.len() * SMALL_CHUNK_SIZE;
+                let max_len = total.min(dst.len());
+                let check_ptrs = prev_small_ptrs.len() == chunks.len();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let start = i * SMALL_CHUNK_SIZE;
+                    if start + SMALL_CHUNK_SIZE > dst.len() {
+                        break;
+                    }
+                    let ptr = Arc::as_ptr(chunk) as usize;
+                    if check_ptrs && prev_small_ptrs[i] == ptr {
+                        continue;
+                    }
+                    dst[start..start + SMALL_CHUNK_SIZE].copy_from_slice(chunk.as_slice());
+                }
+                let clear_end = prev_dirty_high_water.max(max_len).min(dst.len());
+                if clear_end > max_len {
+                    dst[max_len..clear_end].fill(0);
                 }
                 prev_page_ptrs.clear();
-                n
+                prev_small_ptrs.clear();
+                prev_small_ptrs.extend(chunks.iter().map(|c| Arc::as_ptr(c) as usize));
+                max_len
             }
             Self::LargeCowPages { pages, .. } => {
                 let total = pages.len() * WASM_PAGE_SIZE;
@@ -184,7 +276,6 @@ impl MemorySnapshot {
                     }
                     let ptr = Arc::as_ptr(page) as usize;
                     if check_ptrs && prev_page_ptrs[i] == ptr {
-                        // Identical shared CoW Arc page already resident in this worker slot.
                         continue;
                     }
                     dst[start..start + WASM_PAGE_SIZE].copy_from_slice(page.as_slice());
@@ -193,6 +284,7 @@ impl MemorySnapshot {
                 if clear_end > max_len {
                     dst[max_len..clear_end].fill(0);
                 }
+                prev_small_ptrs.clear();
                 prev_page_ptrs.clear();
                 prev_page_ptrs.extend(pages.iter().map(|p| Arc::as_ptr(p) as usize));
                 max_len
@@ -203,9 +295,10 @@ impl MemorySnapshot {
     pub fn hash_into(&self, hasher: &mut blake3::Hasher) {
         hasher.update(&self.wasm_page_count().to_le_bytes());
         match self {
-            Self::SmallTrimmed { trimmed_data, .. } => {
-                hasher.update(&(trimmed_data.len() as u64).to_le_bytes());
-                hasher.update(trimmed_data.as_ref());
+            Self::SmallCowChunks { chunks, .. } => {
+                for c in chunks.iter() {
+                    hasher.update(c.as_slice());
+                }
             }
             Self::LargeCowPages { pages, .. } => {
                 for p in pages.iter() {
@@ -216,33 +309,26 @@ impl MemorySnapshot {
     }
 }
 
-/// Fast word-aligned trailing zero scan so compact small snapshots skip untouched heap tails.
-pub fn trimmed_active_len(mem: &[u8]) -> usize {
-    let mut end = mem.len();
-    while end >= 8 {
-        let word = u64::from_ne_bytes(mem[end - 8..end].try_into().unwrap());
-        if word != 0 {
-            break;
-        }
-        end -= 8;
-    }
-    while end > 0 && mem[end - 1] == 0 {
-        end -= 1;
-    }
-    // Round up to 8-byte boundary inside buffer for fast aligned copies.
-    (end + 7) & !7
-}
-
 #[derive(Debug, Clone)]
 pub struct TripletSnapshot {
     pub memory: MemorySnapshot,
     pub globals: SmallVec<[GlobalValue; 8]>,
     pub host_ctx: HostCtx,
-    pub canonical_state_hash: [u8; 32],
-    pub raw_memory_hash: [u8; 32],
+    pub canonical_state_hash: OnceLock<[u8; 32]>,
+    pub raw_memory_hash: OnceLock<[u8; 32]>,
 }
 
 impl TripletSnapshot {
+    pub fn clone_with_host_ctx(&self, host_ctx: HostCtx) -> Self {
+        Self {
+            memory: self.memory.clone(),
+            globals: self.globals.clone(),
+            host_ctx,
+            canonical_state_hash: OnceLock::new(),
+            raw_memory_hash: OnceLock::new(),
+        }
+    }
+
     pub fn compute_raw_memory_hash(
         memory: &MemorySnapshot,
         globals: &[GlobalValue],

@@ -1,77 +1,13 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import _native
 
-
-@dataclass
-class StepOutcome:
-    env_id: int
-    status: int
-    response: Dict[str, Any]
-    response_json: str
-    prune_branch: bool
-    fuel_consumed: int
-    memory_bytes: int
-    latency_us: int
-    trap_kind: Optional[str]
-    rolled_back: bool
-    state_hash_hex: str
-    memory_hash_hex: str
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "StepOutcome":
-        raw = d["response_json"]
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            parsed = {"raw": raw}
-        return cls(
-            env_id=int(d["env_id"]),
-            status=int(d["status"]),
-            response=parsed,
-            response_json=raw,
-            prune_branch=bool(d["prune_branch"]),
-            fuel_consumed=int(d["fuel_consumed"]),
-            memory_bytes=int(d["memory_bytes"]),
-            latency_us=int(d["latency_us"]),
-            trap_kind=d.get("trap_kind"),
-            rolled_back=bool(d["rolled_back"]),
-            state_hash_hex=str(d["state_hash_hex"]),
-            memory_hash_hex=str(d["memory_hash_hex"]),
-        )
-
-
-@dataclass
-class EvalOutcome:
-    env_id: int
-    status: int
-    report: Dict[str, Any]
-    report_json: str
-    fuel_consumed: int
-    latency_us: int
-    state_hash_hex: str
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "EvalOutcome":
-        raw = d["report_json"]
-        try:
-            parsed = json.loads(raw)
-        except Exception:
-            parsed = {"raw": raw}
-        return cls(
-            env_id=int(d["env_id"]),
-            status=int(d["status"]),
-            report=parsed,
-            report_json=raw,
-            fuel_consumed=int(d["fuel_consumed"]),
-            latency_us=int(d["latency_us"]),
-            state_hash_hex=str(d["state_hash_hex"]),
-        )
+StepOutcome = _native.StepOutcome
+EvalOutcome = _native.EvalOutcome
 
 
 class SandboxPool:
@@ -95,6 +31,7 @@ class SandboxPool:
         allow_memfs: bool = True,
         allow_outbox: bool = True,
         max_trajectory_records: int = 8_192,
+        eager_state_hash: bool = False,
     ) -> None:
         self.wasm_path = str(wasm_path)
         self._inner = _native.NativeSandboxPool(
@@ -113,6 +50,7 @@ class SandboxPool:
             allow_memfs=allow_memfs,
             allow_outbox=allow_outbox,
             max_trajectory_records=max_trajectory_records,
+            eager_state_hash=eager_state_hash,
         )
 
     def create_envs(
@@ -138,8 +76,7 @@ class SandboxPool:
             if configs is not None
             else ["{}" for _ in id_list]
         )
-        raw = json.loads(self._inner.reset_batch(id_list, seed_list, cfg_list))
-        return [StepOutcome.from_dict(d) for d in raw]
+        return self._inner.reset_batch(id_list, seed_list, cfg_list)
 
     @staticmethod
     def _encode_action(action: str | Dict[str, Any]) -> str:
@@ -153,15 +90,12 @@ class SandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> StepOutcome:
-        raw = json.loads(
-            self._inner.step(
-                int(env_id),
-                self._encode_action(action),
-                fuel_budget,
-                epoch_deadline_ms,
-            )
+        return self._inner.step(
+            int(env_id),
+            self._encode_action(action),
+            fuel_budget,
+            epoch_deadline_ms,
         )
-        return StepOutcome.from_dict(raw)
 
     def step_transactional(
         self,
@@ -171,15 +105,12 @@ class SandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> StepOutcome:
-        raw = json.loads(
-            self._inner.step_transactional(
-                int(env_id),
-                self._encode_action(action),
-                fuel_budget,
-                epoch_deadline_ms,
-            )
+        return self._inner.step_transactional(
+            int(env_id),
+            self._encode_action(action),
+            fuel_budget,
+            epoch_deadline_ms,
         )
-        return StepOutcome.from_dict(raw)
 
     def step_batch(
         self,
@@ -192,12 +123,9 @@ class SandboxPool:
     ) -> List[StepOutcome]:
         id_list = [int(i) for i in env_ids]
         act_list = [self._encode_action(a) for a in actions]
-        raw = json.loads(
-            self._inner.step_batch(
-                id_list, act_list, transactional, fuel_budget, epoch_deadline_ms
-            )
+        return self._inner.step_batch(
+            id_list, act_list, transactional, fuel_budget, epoch_deadline_ms
         )
-        return [StepOutcome.from_dict(d) for d in raw]
 
     def snapshot(self, env_id: int) -> int:
         return int(self._inner.snapshot(int(env_id)))
@@ -220,16 +148,17 @@ class SandboxPool:
     def state_hash(self, env_id: int) -> str:
         return str(self._inner.state_hash(int(env_id)))
 
+    def state_hash_batch(self, env_ids: Sequence[int]) -> List[str]:
+        return list(self._inner.state_hash_batch([int(i) for i in env_ids]))
+
     def memory_hash(self, env_id: int) -> str:
         return str(self._inner.memory_hash(int(env_id)))
 
     def evaluate(self, env_id: int) -> EvalOutcome:
-        raw = json.loads(self._inner.evaluate(int(env_id)))
-        return EvalOutcome.from_dict(raw)
+        return self._inner.evaluate(int(env_id))
 
     def evaluate_batch(self, env_ids: Sequence[int]) -> List[EvalOutcome]:
-        raw = json.loads(self._inner.evaluate_batch([int(i) for i in env_ids]))
-        return [EvalOutcome.from_dict(d) for d in raw]
+        return self._inner.evaluate_batch([int(i) for i in env_ids])
 
     def register_http_stub(
         self, endpoint: str, query: str | Dict[str, Any], response: str | Dict[str, Any]
@@ -250,7 +179,7 @@ class SandboxPool:
         return json.loads(self._inner.drain_outbox(int(env_id)))
 
     def snapshot_stats(self, snapshot_id: int) -> Tuple[int, int, int, bool]:
-        """Returns `(logical_bytes, stored_bytes, reused_cow_pages, is_cow_tier)`."""
+        """Returns `(logical_bytes, stored_bytes, reused_cow_blocks, is_large_cow_tier)`."""
         return self._inner.snapshot_stats(int(snapshot_id))
 
     def pool_metrics(self) -> Dict[str, Any]:

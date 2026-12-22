@@ -184,22 +184,29 @@ impl SkillPackage {
                 })
                 .to_string();
                 match pool.step_transactional(env_id, &action_json, fuel_budget, None) {
-                    Ok(out) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": out.response_json }],
-                            "isError": out.status != 0 || out.trap_kind.is_some(),
-                            "meta": {
-                                "fuel_consumed": out.fuel_consumed,
-                                "memory_bytes": out.memory_bytes,
-                                "latency_us": out.latency_us,
-                                "rolled_back": out.rolled_back,
-                                "prune_branch": out.prune_branch,
-                                "state_hash": out.state_hash_hex,
+                    Ok(out) => {
+                        let state_hash = if out.state_hash_hex.is_empty() {
+                            pool.state_hash_hex(env_id).unwrap_or_default()
+                        } else {
+                            out.state_hash_hex
+                        };
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": out.response_json }],
+                                "isError": out.status != 0 || out.trap_kind.is_some(),
+                                "meta": {
+                                    "fuel_consumed": out.fuel_consumed,
+                                    "memory_bytes": out.memory_bytes,
+                                    "latency_us": out.latency_us,
+                                    "rolled_back": out.rolled_back,
+                                    "prune_branch": out.prune_branch,
+                                    "state_hash": state_hash,
+                                }
                             }
-                        }
-                    }),
+                        })
+                    }
                     Err(e) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
