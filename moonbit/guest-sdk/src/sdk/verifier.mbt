@@ -111,3 +111,82 @@ pub fn build_verification_report(
     soft_judge_slice: if hard_gate_passed { Some(soft_slice) } else { None },
   }
 }
+
+///|
+pub fn VerificationReport::encode_json_utf8(
+  self : VerificationReport,
+  soft_slice_raw_utf8? : Bytes? = None,
+) -> Bytes {
+  let buf = Buffer(capacity=512)
+  write_raw_ascii(buf, b"{\"hard_gate_passed\":")
+  write_json_bool_utf8(buf, self.hard_gate_passed)
+  write_raw_ascii(buf, b",\"score\":")
+  if self.score == 1.0 {
+    write_raw_ascii(buf, b"1.0")
+  } else if self.score == 0.0 {
+    write_raw_ascii(buf, b"0.0")
+  } else {
+    let s = self.score.to_string()
+    buf.write_string_utf8(s[:])
+    if !s.contains(".") {
+      write_raw_ascii(buf, b".0")
+    }
+  }
+  write_raw_ascii(buf, b",\"compliance_passed\":")
+  write_json_bool_utf8(buf, self.compliance_passed)
+  write_raw_ascii(buf, b",\"goal_passed\":")
+  write_json_bool_utf8(buf, self.goal_passed)
+  write_raw_ascii(buf, b",\"no_collateral_damage\":")
+  write_json_bool_utf8(buf, self.no_collateral_damage)
+  write_raw_ascii(buf, b",\"anti_hallucination_passed\":")
+  write_json_bool_utf8(buf, self.anti_hallucination_passed)
+  write_raw_ascii(buf, b",\"prune_branch\":")
+  write_json_bool_utf8(buf, self.prune_branch)
+  write_raw_ascii(buf, b",\"violations\":[")
+  for i = 0; i < self.violations.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_byte(b',')
+    }
+    let v = self.violations[i]
+    write_raw_ascii(buf, b"{\"rule_id\":")
+    write_json_str_utf8(buf, v.rule_id)
+    write_raw_ascii(buf, b",\"severity\":")
+    write_json_str_utf8(buf, v.severity)
+    write_raw_ascii(buf, b",\"step_idx\":")
+    write_json_i32_utf8(buf, v.step_idx)
+    write_raw_ascii(buf, b",\"action\":")
+    write_json_str_utf8(buf, v.action)
+    write_raw_ascii(buf, b",\"reason\":")
+    write_json_str_utf8(buf, v.reason)
+    buf.write_byte(b'}')
+  }
+  write_raw_ascii(buf, b"],\"assertions\":[")
+  for i = 0; i < self.assertions.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_byte(b',')
+    }
+    let a = self.assertions[i]
+    write_raw_ascii(buf, b"{\"name\":")
+    write_json_str_utf8(buf, a.name)
+    write_raw_ascii(buf, b",\"passed\":")
+    write_json_bool_utf8(buf, a.passed)
+    write_raw_ascii(buf, b",\"expected\":")
+    write_json_str_utf8(buf, a.expected)
+    write_raw_ascii(buf, b",\"actual\":")
+    write_json_str_utf8(buf, a.actual)
+    buf.write_byte(b'}')
+  }
+  buf.write_byte(b']')
+  match self.soft_judge_slice {
+    Some(js) => {
+      write_raw_ascii(buf, b",\"soft_judge_slice\":")
+      match soft_slice_raw_utf8 {
+        Some(raw) => write_raw_ascii(buf, raw)
+        None => buf.write_string_utf8(js.stringify()[:])
+      }
+    }
+    None => ()
+  }
+  buf.write_byte(b'}')
+  buf.to_bytes()
+}

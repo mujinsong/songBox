@@ -313,6 +313,7 @@ pub struct CodeModeEngine {
     moon_bin: PathBuf,
     moon_home: Option<PathBuf>,
     aot_cache: AotCacheManager,
+    skills_dir: PathBuf,
     jit_engine: Engine,
     jit_linker: Arc<Linker<StoreLimits>>,
     _epoch_ticker: EpochTicker,
@@ -347,6 +348,8 @@ impl CodeModeEngine {
         let jit_engine = Engine::new(&cfg)?;
         let jit_linker = Arc::new(Linker::new(&jit_engine));
         let epoch_ticker = EpochTicker::start(jit_engine.clone(), 1);
+        let skills_dir = cache_dir.as_ref().join("skills");
+        fs::create_dir_all(&skills_dir)?;
         let aot_cache = AotCacheManager::new(cache_dir, "songbox:codemode:jit:v2:pool32")?;
 
         let default_symbols = vec![
@@ -364,6 +367,7 @@ impl CodeModeEngine {
             moon_bin: moon_bin.into(),
             moon_home,
             aot_cache,
+            skills_dir,
             jit_engine,
             jit_linker,
             _epoch_ticker: epoch_ticker,
@@ -448,6 +452,35 @@ impl CodeModeEngine {
             });
         }
 
+        // Level-2 persistent disk JIT cache: loads precompiled `.cwasm` via mmap across
+        // process restarts without invoking `moon build` or requiring the `moon` CLI.
+        let disk_wasm_path = self.skills_dir.join(format!("{skill_hash}.wasm"));
+        if disk_wasm_path.exists() {
+            let t_load = Instant::now();
+            if let Ok(wasm_bytes) = fs::read(&disk_wasm_path) {
+                if let Ok((module, _)) =
+                    self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)
+                {
+                    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                    self.skill_cache
+                        .lock()
+                        .insert(skill_hash.clone(), module.clone());
+                    let (ret, fuel_used, exec_us) =
+                        self.exec_cached_module(&module, param, fuel_budget)?;
+                    return Ok(CodeModeExecResult {
+                        ok: true,
+                        cache_hit: true,
+                        compile_ms: load_ms,
+                        exec_us,
+                        return_value: ret,
+                        fuel_consumed: fuel_used,
+                        skill_hash,
+                        diagnostics: None,
+                    });
+                }
+            }
+        }
+
         let _guard = self.workspace_lock.lock();
         fs::write(self.script_path(), script_src)?;
         let t0 = Instant::now();
@@ -486,6 +519,12 @@ impl CodeModeEngine {
             .workspace_dir
             .join("target/wasm/release/build/runner/runner.wasm");
         let wasm_bytes = fs::read(&wasm_path)?;
+        let tmp_wasm = self
+            .skills_dir
+            .join(format!("{skill_hash}.{}.tmp", std::process::id()));
+        if fs::write(&tmp_wasm, &wasm_bytes).is_ok() {
+            let _ = fs::rename(&tmp_wasm, &disk_wasm_path);
+        }
         let (module, _) = self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)?;
         self.skill_cache
             .lock()

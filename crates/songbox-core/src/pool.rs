@@ -141,24 +141,33 @@ impl WorkerPoolQueue {
         if n == 0 {
             return None;
         }
+        let home = (preferred_env_id as usize) % n;
         if preferred_env_id != 0 {
-            for idx in 0..n {
+            // Tier 1: exact pinned slot matching preferred_env_id
+            for off in 0..n {
+                let idx = (home + off) % n;
                 if self.slot_pinned_env[idx].load(Ordering::Relaxed) == preferred_env_id
                     && self.try_claim(idx)
                 {
                     return Some(idx);
                 }
             }
-        }
-        if let Some(tidx) = rayon::current_thread_index() {
+        } else if let Some(tidx) = rayon::current_thread_index() {
             let idx = tidx % n;
             if self.try_claim(idx) {
                 return Some(idx);
             }
         }
-        let start = (preferred_env_id as usize) % n;
+        // Tier 2: unpinned empty slot starting at deterministic home bucket
         for off in 0..n {
-            let idx = (start + off) % n;
+            let idx = (home + off) % n;
+            if self.slot_pinned_env[idx].load(Ordering::Relaxed) == 0 && self.try_claim(idx) {
+                return Some(idx);
+            }
+        }
+        // Tier 3: any free slot starting at home
+        for off in 0..n {
+            let idx = (home + off) % n;
             if self.try_claim(idx) {
                 return Some(idx);
             }
@@ -777,13 +786,44 @@ impl SandboxPool {
         Ok(hash)
     }
 
+    #[inline]
+    pub fn try_cached_state_hash_hex(&self, env_id: u64) -> Result<Option<String>> {
+        let env_arc = self.get_env_arc(env_id)?;
+        let opt = env_arc.lock().state.canonical_state_hash.get().copied();
+        Ok(opt.as_ref().map(hex_hash))
+    }
+
     pub fn state_hash_hex(&self, env_id: u64) -> Result<String> {
         Ok(hex_hash(&self.state_hash(env_id)?))
     }
 
     pub fn state_hash_batch(&self, env_ids: &[u64]) -> Result<Vec<String>> {
-        self.rayon_pool
-            .install(|| env_ids.par_iter().map(|&id| self.state_hash_hex(id)).collect())
+        let mut out = Vec::with_capacity(env_ids.len());
+        let mut first_miss = None;
+        for (i, &id) in env_ids.iter().enumerate() {
+            if let Some(hex) = self.try_cached_state_hash_hex(id)? {
+                out.push(hex);
+            } else {
+                first_miss = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = first_miss {
+            let rest = &env_ids[idx..];
+            if rest.len() == 1 {
+                out.push(self.state_hash_hex(rest[0])?);
+            } else {
+                let computed: Vec<String> = self
+                    .rayon_pool
+                    .install(|| {
+                        rest.par_iter()
+                            .map(|&id| self.state_hash_hex(id))
+                            .collect::<Result<Vec<String>>>()
+                    })?;
+                out.extend(computed);
+            }
+        }
+        Ok(out)
     }
 
     pub fn memory_hash_hex(&self, env_id: u64) -> Result<String> {
@@ -1066,7 +1106,14 @@ impl SandboxPool {
 
 #[inline]
 fn hex_hash(bytes: &[u8; 32]) -> String {
-    blake3::Hash::from_bytes(*bytes).to_hex().to_string()
+    const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX_LUT[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LUT[(b & 0x0F) as usize];
+    }
+    // SAFETY: `HEX_LUT` contains exclusively ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(out.to_vec()) }
 }
 
 #[inline]

@@ -19,6 +19,8 @@ pub fn get_str(Map[String, @json.Json], String) -> String?
 
 pub fn parse_action(String) -> Result[AgentAction, String]
 
+pub fn parse_action_utf8(Bytes) -> Result[AgentAction, String]
+
 // Errors
 
 // Types and methods
@@ -52,6 +54,21 @@ pub(all) enum AgentAction {
   TestInflateState(kilobytes~ : Int32)
 }
 
+#derive(Eq)
+pub(all) struct BystanderAccountSnap {
+  account_id : String
+  balance_cents : Int64
+  frozen : Bool
+  escalated : Bool
+}
+
+#derive(Eq)
+pub(all) struct BystanderOrderSnap {
+  order_id : String
+  refunded_cents : Int64
+  status : String
+}
+
 pub(all) struct EnvState {
   scenario : String
   target_user_id : String
@@ -60,7 +77,8 @@ pub(all) struct EnvState {
   target_refund_cents : Int64
   accounts : Array[AccountRecord]
   orders : Array[OrderRecord]
-  bystander_baseline : Array[String]
+  bystander_accounts : Array[BystanderAccountSnap]
+  bystander_orders : Array[BystanderOrderSnap]
   mut otp : OtpState?
   mut resolution : ResolutionClaim?
   mut last_otp_hint : String
@@ -72,7 +90,9 @@ pub fn EnvState::canonical_state_json(Self) -> @json.Json
 pub fn EnvState::encode_canonical_bytes(Self) -> Bytes
 pub fn EnvState::init_scenario(String, short_circuit? : Bool) -> Self
 pub fn EnvState::step(Self, AgentAction, Int64, UInt64, HostEffects) -> (Int32, @json.Json, Bool)
+pub fn EnvState::step_utf8(Self, AgentAction, Int64, UInt64, HostEffects) -> (Int32, Bytes, Bool)
 pub fn EnvState::verify(Self) -> @sdk.VerificationReport
+pub fn EnvState::verify_utf8(Self) -> (Int32, Bytes, Bool)
 
 pub(all) struct HostEffects {
   http_call : (String, String) -> Result[String, String]

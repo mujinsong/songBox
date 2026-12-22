@@ -29,10 +29,21 @@ class SandboxPool:
         allow_clock: bool = True,
         allow_rng: bool = True,
         allow_memfs: bool = True,
+        allow_http: bool = True,
         allow_outbox: bool = True,
+        skill_dir: Optional[str | Path] = None,
         max_trajectory_records: int = 8_192,
         eager_state_hash: bool = False,
     ) -> None:
+        if skill_dir is not None:
+            pol = json.loads(
+                _native.NativeSkillPackage.from_dir(str(skill_dir)).capability_policy_json()
+            )
+            allow_clock = bool(pol["allow_clock"])
+            allow_rng = bool(pol["allow_rng"])
+            allow_memfs = bool(pol["allow_memfs"])
+            allow_http = bool(pol["allowed_http_prefixes"])
+            allow_outbox = bool(pol["allow_outbox"])
         self.wasm_path = str(wasm_path)
         self._inner = _native.NativeSandboxPool(
             self.wasm_path,
@@ -48,6 +59,7 @@ class SandboxPool:
             allow_clock=allow_clock,
             allow_rng=allow_rng,
             allow_memfs=allow_memfs,
+            allow_http=allow_http,
             allow_outbox=allow_outbox,
             max_trajectory_records=max_trajectory_records,
             eager_state_hash=eager_state_hash,

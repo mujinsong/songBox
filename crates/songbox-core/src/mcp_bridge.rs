@@ -19,6 +19,10 @@ pub struct SkillPackage {
     pub description: String,
     pub capabilities: Vec<String>,
     pub tools: Vec<SkillToolSpec>,
+    #[serde(skip)]
+    cached_openai_json: String,
+    #[serde(skip)]
+    cached_mcp_json: String,
 }
 
 impl SkillPackage {
@@ -94,13 +98,63 @@ impl SkillPackage {
             ));
         }
 
-        Ok(Self {
+        let mut pkg = Self {
             name,
             version,
             description,
             capabilities,
             tools,
-        })
+            cached_openai_json: String::new(),
+            cached_mcp_json: String::new(),
+        };
+        pkg.cached_openai_json = pkg.to_openai_tools().to_string();
+        pkg.cached_mcp_json = pkg.to_mcp_tools().to_string();
+        Ok(pkg)
+    }
+
+    pub fn to_openai_tools_json(&self) -> &str {
+        &self.cached_openai_json
+    }
+
+    pub fn to_mcp_tools_json(&self) -> &str {
+        &self.cached_mcp_json
+    }
+
+    /// Derives a least-privilege `CapabilityPolicy` strictly from `SKILL.md` frontmatter.
+    pub fn to_capability_policy(&self) -> crate::host_bus::CapabilityPolicy {
+        let has = |cap: &str| self.capabilities.iter().any(|c| c == cap);
+        let allow_memfs = has("memfs");
+        let allow_outbox = has("outbox");
+        let allow_http = has("http_stub") || has("http");
+        crate::host_bus::CapabilityPolicy {
+            allow_clock: has("clock"),
+            allow_rng: has("rng"),
+            allow_memfs,
+            allowed_http_prefixes: if allow_http {
+                vec!["/".to_string()]
+            } else {
+                Vec::new()
+            },
+            allow_outbox,
+            max_memfs_bytes: if allow_memfs { 512 * 1024 } else { 0 },
+            max_outbox_entries: if allow_outbox { 128 } else { 0 },
+        }
+    }
+
+    pub fn to_tool_contracts(&self) -> Vec<crate::codemode::ToolContract> {
+        self.tools
+            .iter()
+            .map(|t| crate::codemode::ToolContract {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: t.input_schema.clone(),
+                returns: None,
+            })
+            .collect()
+    }
+
+    pub fn to_mbti(&self, pkg_name: &str) -> crate::codemode::GeneratedContract {
+        crate::codemode::schema_to_mbti(pkg_name, &self.to_tool_contracts())
     }
 
     pub fn to_openai_tools(&self) -> Value {
@@ -136,7 +190,8 @@ impl SkillPackage {
         json!({ "tools": arr })
     }
 
-    /// Handles a standard MCP JSON-RPC 2.0 request (`initialize`, `tools/list`, `tools/call`)
+    /// Handles MCP JSON-RPC 2.0 requests (including `initialize`, `ping`,
+    /// `notifications/*`, `tools/list`, `tools/call`, and JSON-RPC batch arrays)
     /// directly inside `SandboxPool::step_transactional` with tenant Fuel & memory caps.
     pub fn handle_mcp_rpc(
         &self,
@@ -156,6 +211,29 @@ impl SkillPackage {
                 .to_string();
             }
         };
+        if let Value::Array(items) = req {
+            let out: Vec<Value> = items
+                .iter()
+                .filter_map(|item| {
+                    self.handle_single_rpc_value(pool, env_id, item, fuel_budget, true)
+                })
+                .collect();
+            return Value::Array(out).to_string();
+        }
+        self.handle_single_rpc_value(pool, env_id, &req, fuel_budget, false)
+            .unwrap_or_else(|| json!({ "jsonrpc": "2.0", "result": { "ack": true } }))
+            .to_string()
+    }
+
+    fn handle_single_rpc_value(
+        &self,
+        pool: &SandboxPool,
+        env_id: u64,
+        req: &Value,
+        fuel_budget: Option<u64>,
+        is_batch: bool,
+    ) -> Option<Value> {
+        let has_id = req.get("id").is_some();
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or(json!({}));
@@ -170,6 +248,24 @@ impl SkillPackage {
                     "serverInfo": { "name": self.name, "version": self.version }
                 }
             }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {},
+            }),
+            m if m.starts_with("notifications/") => {
+                if !has_id {
+                    if is_batch {
+                        return None;
+                    }
+                    return Some(json!({ "jsonrpc": "2.0", "result": { "ack": true } }));
+                }
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {},
+                })
+            }
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -220,7 +316,7 @@ impl SkillPackage {
                 "error": { "code": -32601, "message": format!("Method not found: {other}") }
             }),
         };
-        resp.to_string()
+        Some(resp)
     }
 }
 

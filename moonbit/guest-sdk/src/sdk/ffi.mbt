@@ -150,6 +150,77 @@ pub fn write_str_framed(buf : Buffer, s : String) -> Unit {
 }
 
 ///|
+pub fn write_raw_ascii(buf : Buffer, lit : Bytes) -> Unit {
+  buf.write_bytesview(lit[:])
+}
+
+///|
+pub fn write_json_bool_utf8(buf : Buffer, b : Bool) -> Unit {
+  if b {
+    write_raw_ascii(buf, b"true")
+  } else {
+    write_raw_ascii(buf, b"false")
+  }
+}
+
+///|
+pub fn write_json_i64_utf8(buf : Buffer, val : Int64) -> Unit {
+  if val == 0L {
+    buf.write_byte(b'0')
+    return
+  }
+  if val == -9223372036854775808L {
+    buf.write_string_utf8("-9223372036854775808"[:])
+    return
+  }
+  let v = if val < 0L {
+    buf.write_byte(b'-')
+    -val
+  } else {
+    val
+  }
+  let tmp = FixedArray::make(20, b'0')
+  let mut x = v
+  let mut pos = 20
+  while x > 0L {
+    pos = pos - 1
+    tmp[pos] = ((x % 10L).to_int() + 48).to_byte()
+    x = x / 10L
+  }
+  while pos < 20 {
+    buf.write_byte(tmp[pos])
+    pos = pos + 1
+  }
+}
+
+///|
+pub fn write_json_i32_utf8(buf : Buffer, val : Int32) -> Unit {
+  write_json_i64_utf8(buf, val.to_int64())
+}
+
+///|
+pub fn write_json_str_utf8(buf : Buffer, s : String) -> Unit {
+  let len = s.length()
+  let mut simple = true
+  for i = 0; i < len; i = i + 1 {
+    let c = s.at(i).to_int()
+    if c < 0x20 || c > 0x7E || c == 0x22 || c == 0x5C {
+      simple = false
+      break
+    }
+  }
+  if simple {
+    buf.write_byte(b'"')
+    for i = 0; i < len; i = i + 1 {
+      buf.write_byte(s.at(i).to_byte())
+    }
+    buf.write_byte(b'"')
+  } else {
+    buf.write_string_utf8(Json::string(s).stringify()[:])
+  }
+}
+
+///|
 pub fn read_utf8(addr : Int32, len : Int32) -> String {
   let bytes = read_bytes_from_mem(addr, len)
   @utf8.decode_lossy(bytes[:])

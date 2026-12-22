@@ -1,5 +1,7 @@
 # SongBox 架构设计白皮书
 
+[English README](../README.md) | [简体中文 README](../README_zh-CN.md)
+
 本文档详述 SongBox 的生态定位、五大技术破局设计、Core Wasm MMIO ABI 内存布局规范与分阶段演进路线。
 
 ---
@@ -29,9 +31,9 @@
   从而在 `vm.overcommit_memory = 0` 的默认 Linux 内核限制下安全运行池化分配器，避免 `ENOMEM`。
 - **热页常驻、64 分片表、无锁亲和调度与 1-Call MMIO 快路径**：
   - `envs` 拆分为 **64 分片** `RwLock<HashMap<...>>`（`(env_id as usize) & 63`），`snapshots` 拆分为 **16 分片**（`(snap_id as usize) & 15`）；`create_envs`、`fork_n` 与 `remove_envs` 均先按分片分桶再按序加锁批量操作，`remove_snapshot` 支持多轮 RL 扁平内存回收。
-  - `WorkerPoolQueue` 使用 `slot_busy: Box<[AtomicBool]>` + `slot_pinned_env: Box<[AtomicU64]>` + `waiters: AtomicUsize` + `SeqCst` fence/Condvar 兜底：优先命中已绑定 `preferred_env_id` 的空闲热槽位，再尝试当前 `rayon::current_thread_index() % n` 无锁借用，最后从 `preferred_env_id % n` 环形扫描；`step_batch` 单元素直接内联执行，并泛型化为 `S: AsRef<str> + Sync` 配合 PyO3 `PyString::to_cow()` 指针去重与 `AbiCodec::encode_json_str` 的 `Cow<'_, [u8]>` 零分配直传。
-  - `HotWorker` 实例化时探测 `guest_alloc(8) == IN_BUF_BASE (0x0040)`：命中 SongBox 静态 MMIO 协议且载荷 `<= 16,320 B` 时，宿主直接写入 `0x0040` 并将 `guest_alloc + guest_step + guest_free` 3 次跨边界调用压缩为 **1 次 Wasm 调用**；Guest 侧 `write_bytes_prefix_to_mem` 与 `read_bytes_from_mem` 采用 **4 字节字对齐 `mem_store32`/`mem_load32` 展开循环**。
-  - `evaluate()` 与 `state_hash()` 在单次 `HotWorker` 借用内执行只读调用后，通过 `repin_after_readonly()` 仅修补脏堆块并恢复 Globals / 最小 `HostCtx` 字段（保留 `(env_id, generation)` 绑定与 `0x0000..0x10000` `ZERO_PTR_SENTINEL` 前缀，避免只读检查驱逐热槽位）。
+  - `WorkerPoolQueue` 使用 `slot_busy: Box<[AtomicBool]>` + `slot_pinned_env: Box<[AtomicU64]>` + `waiters: AtomicUsize` + `SeqCst` fence/Condvar 兜底，采用 **3 层确定性 `home = preferred_env_id % n` 亲和调度**：1) 精确命中 `slot_pinned_env == preferred_env_id`；2) 空闲未绑定槽位（`slot_pinned_env == 0`）；3) 任意空闲槽位（实测 8 槽位 / 2 线程命中率达 **99.80%**，彻底消除 `tidx % n` 造成的槽位饥饿）。`step_batch` 单元素直接内联执行，并泛型化为 `S: AsRef<str> + Sync` 配合 PyO3 `PyString::to_cow()` 指针去重与 `AbiCodec::encode_json_str` 的 `Cow<'_, [u8]>` 零分配直传。
+  - `HotWorker` 实例化时探测 `guest_alloc(8) == IN_BUF_BASE (0x0040)`：命中 SongBox 静态 MMIO 协议且载荷 `<= 16,320 B` 时，宿主直接写入 `0x0040` 并将 `guest_alloc + guest_step + guest_free` 3 次跨边界调用压缩为 **1 次 Wasm 调用**；Guest 侧 `write_bytes_prefix_to_mem` 与 `read_bytes_from_mem` 采用 **4 字节字对齐 `mem_store32`/`mem_load32` 展开循环**，且 `finrisk_core` 使用 **直写 UTF-8 JSON `Buffer`、扁平 ASCII 动作解析器（复杂/Unicode 自动回退 `@json.parse`）与零分配强类型旁观账户快照比对**（`guest_verify` Fuel 降至 `51,271`，`p50 = 11.0 / 14.0 µs`）。
+  - `evaluate()` 与 `state_hash()` 在单次 `HotWorker` 借用内执行只读调用后，通过 `repin_after_readonly()` 仅修补脏堆块并恢复 Globals / 最小 `HostCtx` 字段（保留 `(env_id, generation)` 绑定与 `0x0000..0x10000` `ZERO_PTR_SENTINEL` 前缀，避免只读检查驱逐热槽位）；`PySandboxPool::state_hash` 命中缓存时直接跳过 `py.allow_threads`，`state_hash_batch` 全命中时跳过 Rayon 调度并使用 64 字节 LUT `hex_hash`（缓存批量达 **2.19M hashes/s**）。
   - 配合 `loaded_small_ptrs` / `loaded_page_ptrs` 跳过未变块拷贝，并以 `zero_dirty_mmio()` 仅清零控制头与本步触碰的输入/输出区（仅在触发宿主总线回调时才擦除 `0x4000..0x8000`），规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与整页 `memset` 开销。
 - **零双层 JSON 的原生 PyO3 对象与 GIL 释放**：`crates/songbox-py/src/lib.rs` 直接暴露 `#[pyclass]` 的 `StepOutcome` / `EvalOutcome`（`.response` / `.report` 通过 `OnceLock<Py<PyAny>>` 按需惰性解析），并在 `reset_batch`、`step_batch`、`fork_n`、`state_hash_batch`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)` 交由 Rust Rayon 线程池多核并行执行。
 
@@ -67,16 +69,17 @@
 1. **契约高密度注入**：`schema_to_mbti()` 将冗长 JSON Schema / MCP Tool 列表转换为极简 `.mbti` 签名与强类型桩函数，大幅压缩上下文 Token。
 2. **常驻热检与报错蒸馏**：基于预热的 `moonbit/codemode-workspace/` 调用 `moon check --target wasm --output-json`，解析 NDJSON 结构化诊断并用 Levenshtein 编辑距离在已知符号表中模糊匹配拼写错误（如 `balnce_cents` → `did you mean balance_cents?`），同时为类型不匹配、`match` 漏分支（`Partial match` / `missing case`）、`Option` 与未处理 `raise` 受检错误生成高密度纠错提示，压缩为几十 Token。
 3. **快照兜底的原子执行**：`run_atomic_workflow()` 在静态检查通过后先对环境拍下 `TripletSnapshot`，再执行 JIT 模块与工具调用序列；任一环节失败或触发违规即刻无损回滚。
-4. **动态脚本池化 JIT 晋升**：`CodeModeEngine` 使用 32 槽位 `PoolingAllocationConfig`（`linear_memory_keep_resident = 128 KiB`）、预构建并共享的 `jit_linker` 以及后台 1ms `EpochTicker` 看门狗；验证通过的脚本按源码 BLAKE3 哈希编译为 `.cwasm` 并缓存在进程内 `skill_cache` 中，后续同类请求直接命中缓存（实测 **6.0 µs `p50`**）。
+4. **动态脚本跨进程池化 JIT 晋升**：`CodeModeEngine` 使用 32 槽位 `PoolingAllocationConfig`（`linear_memory_keep_resident = 128 KiB`）、预构建并共享的 `jit_linker` 以及后台 1ms `EpochTicker` 看门狗；验证通过的脚本同时写入进程内 `skill_cache` 与持久化 `<cache_dir>/skills/<hash>.wasm` 磁盘缓存（二级缓存跨进程重启直接 `mmap` `.cwasm`，推理节点无需安装 `moon` CLI，实测 **`7.0 µs` `p50`**）。
 
 ### 2.5 多租户 MCP 插件细粒度隔离与可观测性
 
-- **权限最小化**：`CapabilityPolicy` 显式控制时钟、随机源、MemFS 配额、允许访问的 HTTP 前缀及 Outbox 上限。
+- **最小权限自动绑定**：`CapabilityPolicy` 显式控制时钟、随机源、MemFS 配额、允许访问的 HTTP 前缀及 Outbox 上限；`SkillPackage::to_capability_policy()` 从 `SKILL.md` frontmatter 自动推导最小权限（`SandboxPool(..., skill_dir=...)` 一键绑定），`to_mbti()` 支持从 `SKILL.md` 直转极简 `.mbti` 接口签名。
+- **完整 MCP 2024-11-05 协议兼容**：`SandboxPool::handle_mcp_rpc` 缓存 `Arc<SkillPackage>` 与预序列化 Schema JSON，完整支持 `initialize`、`ping`、`notifications/*`（`serve_stdio` 对无 `id` 通知静默处理）、`tools/list`、`tools/call` 与 JSON-RPC 批数组。
 - **三重算力熔断**：
   1. `consume_fuel(true)`：每步精确指令步数计费，死循环在 `OutOfFuel` 时安全 Trap。
   2. `epoch_interruption(true)`：后台 1 ms 定时器线程驱动墙钟超时 `EpochTimeout`。
   3. `StoreLimitsBuilder::new().memory_size(...)`：线性内存页硬上限拦截内存炸弹。
-- **OpenTelemetry、$O(1)$ 轨迹环与 MCP 技能缓存**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（Trace + Metrics：steps、fuel、traps、compliance pruned、latency histogram），使用 `VecDeque` 环形 `TrajectoryRecord` 缓冲区实现 $O(1)$ `pop_front` / `push_back` 并导出 JSONL；`SandboxPool::handle_mcp_rpc` 缓存已解析的 `Arc<SkillPackage>` 避免每次 RPC 重复读盘；Python SDK 在 `sdk/python/songbox/rl.py` 提供 `GRPOGroupRunner`（支持 `cleanup_branches=True` / `cleanup_group()`）与 `VectorSandboxEnv` 向量化适配器，C-ABI 与 Go SDK 全量对齐 `ForkN` / `EvaluateBatch` / `RegisterHTTPStub` / `SnapshotStats` / `RemoveEnv(s)` / `RemoveSnapshot`。
+- **OpenTelemetry、$O(1)$ 轨迹环与 RL 训练适配器**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（Trace + Metrics），使用 `VecDeque` 环形 `TrajectoryRecord` 缓冲区实现 $O(1)$ `pop_front` / `push_back` 并导出 JSONL；Python SDK 在 `sdk/python/songbox/rl.py` 提供 `GRPOGroupRunner`（支持 `rollout_batch_groups` 大批量多 prompt 采样与 `cleanup_branches=True`）及支持 `autoreset=True` 的 `VectorSandboxEnv`，并提供完整示例 `examples/verl_grpo_pipeline.py`；C-ABI 与 Go SDK 全量对齐 `ForkN` / `EvaluateBatch` / `RegisterHTTPStub` / `SnapshotStats` / `RemoveEnv(s)` / `RemoveSnapshot` / `ExportSnapshot` / `ImportSnapshot`。
 
 ---
 

@@ -65,6 +65,8 @@ pub fn build_verification_report(ComplianceDFA, Array[AssertionResult], Array[As
 
 pub fn format_compact_error(String, String, String) -> @json.Json
 
+pub fn format_compact_error_utf8(String, String, String) -> Bytes
+
 pub fn mem_load32(Int32) -> Int32
 
 pub fn mem_load8_u(Int32) -> Int32
@@ -83,9 +85,19 @@ pub fn write_bytes_prefix_to_mem(Int32, Bytes, Int32) -> Int32
 
 pub fn write_bytes_to_mem(Int32, Bytes) -> Int32
 
+pub fn write_json_bool_utf8(@buffer.Buffer, Bool) -> Unit
+
+pub fn write_json_i32_utf8(@buffer.Buffer, Int32) -> Unit
+
+pub fn write_json_i64_utf8(@buffer.Buffer, Int64) -> Unit
+
+pub fn write_json_str_utf8(@buffer.Buffer, String) -> Unit
+
 pub fn write_output_bytes(Int32, Bytes, prune_branch? : Bool) -> Int32
 
 pub fn write_output_utf8(Int32, String, prune_branch? : Bool) -> Int32
+
+pub fn write_raw_ascii(@buffer.Buffer, Bytes) -> Unit
 
 pub fn write_str_framed(@buffer.Buffer, String) -> Unit
 
@@ -137,6 +149,7 @@ pub(all) struct VerificationReport {
   assertions : Array[AssertionResult]
   soft_judge_slice : @json.Json?
 }
+pub fn VerificationReport::encode_json_utf8(Self, soft_slice_raw_utf8? : Bytes?) -> Bytes
 
 #derive(Eq, @json.FromJson, @json.ToJson)
 pub(all) struct Violation {

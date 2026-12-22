@@ -1,0 +1,270 @@
+# SongBox
+
+**基于 MoonBit（Guest 侧 `--target wasm` 连续线性内存）+ Rust / Wasmtime 29（Host 管控内核，PyO3 & C-ABI）构建的高并发 AI Agent Wasm 沙箱执行与 RLVR 评测底座。**
+
+[English](./README.md) | **简体中文**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![CI](https://github.com/mujinsong/songBox/actions/workflows/ci.yml/badge.svg)](https://github.com/mujinsong/songBox/actions/workflows/ci.yml)
+[![Guest](https://img.shields.io/badge/Guest-MoonBit%20Core%20Wasm-8b5cf6.svg)](./moonbit/guest-sdk)
+[![Host](https://img.shields.io/badge/Host-Rust%20%2B%20Wasmtime%2029-f97316.svg)](./crates/songbox-core)
+[![SDK](https://img.shields.io/badge/SDK-Python%20%7C%20Go-10b981.svg)](./sdk)
+
+![SongBox 10,000 Concurrent Benchmark](./benchmarks/results/comparison_overview.svg)
+
+---
+
+## 项目定位与生态卡位
+
+- **一句话定义**：为多轮工具强化学习（RLVR / GRPO / MCTS / TreeRL）、受控 Code Mode 动态代码执行以及多租户轻量 MCP 插件托管打造的**进程内常驻池化控制面、微秒级状态分叉引擎与同内存判题底座**。
+- **不重复造轮子**：MoonBit 官方已覆盖 `.mbtx` 单文件脚本、`mooncakes.io/skills` 技能包规范和 `moonx` 本地启动器；SongBox 聚焦服务端生产控制面与高并发强化学习集群中间件。
+- **清晰能力边界**：不碰依赖完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld，交由 Docker / Firecracker）；专注“传统容器太重、动态 Python 太脆弱”的高密度业务状态机仿真与评测场景。
+- **无感接入体验**：AI 算法与平台团队无需重构现有 Python（veRL、OpenRLHF、Gymnasium）或 Go 主干架构，直接引入 Python / Go SDK 即可驱动预编译轻量 `.wasm` 环境（仓库内置 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)，经 `wasm-opt -O3` 优化为 **111.84 KB**）。
+
+## 四层架构总览
+
+```mermaid
+flowchart TB
+    subgraph L1["Layer 1: 宿主接入与协议桥接层 (Python / Go SDK)"]
+        PY["Python SDK (PEP 561 Typed)<br/>SandboxPool · GRPOGroupRunner · VectorSandboxEnv · CodeMode · MCP"]
+        GO["Go SDK (CGO, 全量对齐)<br/>Pool · ForkN · EvaluateBatch · RegisterHTTPStub · Export/ImportSnapshot"]
+    end
+
+    subgraph L2["Layer 2: 运行时管控内核 (crates/songbox-core)"]
+        AOT["AotCacheManager<br/>可变 Globals 自动导出 + .cwasm mmap"]
+        POOL["锁自由亲和 HotWorker 池<br/>64分片 · 3层槽位亲和 · 1-Call MMIO · 只读重钉"]
+        SNAP["TripletSnapshot 引擎<br/>Option&lt;Arc&gt; 零原子 CoW · SBSN v1 稀疏快照 · 二进制 BLAKE3"]
+        BUS["确定性虚拟宿主总线<br/>逻辑时钟 · ChaCha8Rng · CoWMemFS(O(1)配额) · 语义 HTTP 桩 · Outbox"]
+        GUARD["资源熔断与可观测性<br/>Fuel · 1ms Epoch · StoreLimits · VecDeque 轨迹环 / OTel"]
+        CM["CodeMode / MCP Bridge<br/>SKILL.md→策略/.mbti · 诊断蒸馏 · 跨进程磁盘 JIT 缓存"]
+    end
+
+    subgraph L3["Layer 3: 跨语言 ABI 桥接层"]
+        FFI["crates/songbox-ffi (C-ABI / songbox.h)<br/>crates/songbox-py (PyO3 abi3-py39, 释放 GIL)"]
+        MMIO["Core Wasm 64 KiB 保留区 MMIO 协议<br/>guest_alloc / init / step / verify / canonical_state"]
+    end
+
+    subgraph L4["Layer 4: MoonBit Guest SDK 与环境 (moonbit/)"]
+        SDK["src/sdk & src/host_bus<br/>直写 UTF-8 JSON · ComplianceDFA · 双层 Verifier"]
+        ENV["src/finrisk_core & src/finrisk_env<br/>tau-bench 风格状态机 · 扁平 ASCII 解析 · SBFK v1 二进制状态"]
+        WS["codemode-workspace<br/>预热增量检查与 JIT 晋升工作区"]
+    end
+
+    PY --> FFI
+    GO --> FFI
+    FFI --> AOT & POOL & SNAP & BUS & GUARD & CM
+    POOL --> MMIO
+    MMIO --> SDK & ENV
+    CM --> WS
+```
+
+深度原理、MMIO 寄存器布局规范与路线图详见 **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**。
+
+## 五大核心技术破局
+
+1. **高密度吞吐底座**：将业务状态机编译为 `.cwasm`（635.25 KB）并通过 `mmap` 共享只读代码页；将 64 位 Wasm 默认 4 GiB 虚拟地址预留收敛至 `2 MiB`；结合 **64 分片** `envs` / **16 分片** `snapshots` 表、**3 层确定性槽位亲和**（8 槽位命中率 **99.80%**）、`Cow<'_, [u8]>` 零分配 JSON ABI 编码、**1-Call 静态 MMIO 快路径**、PyO3 `PyString::to_cow()` 指针去重，以及 MoonBit **4 字节字对齐 `mem_load32`/`mem_store32` MMIO** 与 **直写 UTF-8 JSON + 扁平 ASCII 解析器**（将 `guest_verify` Fuel 压缩 **4.1×** 至 `51,271` 条指令，`guest_step` 降低 **47%** 至 `52,862`）。
+2. **微秒级无锁零块 CoW 与 `SBSN` v1 稀疏分布式快照**：锁定 MoonBit `--target wasm`（编译期 Perceus 引用计数连续线性内存）；`MemorySnapshot` 用 `None` 表示全零 4 KiB / 64 KiB 块（消除跨核全局零 `Arc` 原子引用计数争用）；`guest_canonical_state()` 输出零 `Json` AST 二进制 `SBFK` v1（`OnceLock` 缓存读取 **1.39M hashes/s** 单查 / **2.19M hashes/s** 批量）；支持带 **BLAKE3 校验** 的 `SBSN` v1 稀疏导出/导入（`44.33 KB`，导出 `13.21 µs` / 导入 `14.29 µs`），含 `ChaCha8Rng` 流位置跨节点精确续跑。
+3. **确定性总线与只读重钉（`repin_after_readonly`）**：Core Wasm 默认零隐式权限，全部时间、随机流、`MemFS`（$O(1)$ 配额跟踪）、语义 HTTP 桩与仅哈希已提交游标的 Outbox 均由宿主显式注入（非零状态自动回滚未提交 Outbox）；`ComplianceDFA` 同内存分叉并立即短路剪枝违规分支；`evaluate()` 与 `state_hash()` 结束后仅修补脏堆块并保留热槽位绑定（**热 `11.0 µs` / 冷 `14.0 µs` `p50`**）。
+4. **Code Mode 静态自愈与跨进程持久化 JIT 缓存**：`Schema / SKILL.md → .mbti` 极简契约直转、常驻预热 `moon check --target wasm --output-json` 报错蒸馏（模糊符号纠错、类型不匹配、`match` 漏分支与未处理 `raise` 受检错误）、快照兜底原子执行；已验证脚本持久化为 `<cache_dir>/skills/<hash>.wasm`，新进程重启可直接 `mmap` `.cwasm` 微秒级执行，**推理节点无需安装 `moon` 编译器**。
+5. **最小权限 `SKILL.md`、完整 MCP 2024-11-05 与 RL 适配器**：Fuel + 1 ms Epoch + `StoreLimits` 三重硬熔断；`VecDeque` $O(1)$ 轨迹环 + OTel；`SandboxPool(..., skill_dir=...)` 按 `SKILL.md` 自动绑定最小权限策略；缓存 `Arc<SkillPackage>` 完整支持 `initialize`、`ping`、`notifications/*`、`tools/list`、`tools/call` 及 JSON-RPC 批数组；Python 内置 `GRPOGroupRunner`（`rollout_batch_groups` + `cleanup_branches=True`）与支持 `autoreset=True` 的 `VectorSandboxEnv`。
+
+## 实测基准（10,000 并发环境，2 vCPU）
+
+完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **111.84 KB** / `.cwasm` **635.25 KB**，`12` 个自动导出的可变 Globals）。
+
+| 指标 | SongBox (实测, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` 进程) | Docker 容器 (参考值) |
+| --- | ---: | ---: | ---: |
+| **10,000 并发环境总内存** | **155.0 MB (0.151 GB)** | 204.9 GB (外推) | 390.6 GB |
+| **单环境物理内存** | **15.87 KB (活跃) / 0.14 KB (空闲)** | 20.99 MB / 进程 | 40.0 MB / 容器 |
+| **16 GB 节点预估并发上限** | **1,057,218** | 780 | 409 |
+| **10,000 环境创建耗时** | **5.49 ms** | N/A | N/A |
+| **5 轮 50,000 步全量 Rollout** | **0.847 s（59,009.3 steps/s，p50 27 µs）** | OOM | OOM |
+| **热常驻吞吐** | **47,708.3 steps/s（99.80% 命中率）** | 12,502.4 steps/s | 350 steps/s |
+| **单次快照分叉 (p50 / p99)** | **0.67 µs / 1.18 µs** | 116.39 µs / 151.07 µs | 150,000 / 350,000 µs |
+| **GRPO 批量分叉 (8,000 分支)** | **8.88 ms (1.11 µs/分支)** | N/A | N/A |
+| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.33 KB（`13.21 µs` / `14.29 µs` p50）** | N/A | N/A |
+| **BLAKE3 `state_hash()` 吞吐** | **1.39M/s 单查 · 2.19M/s 批量 · 126.7k/s 冷批量** | N/A | N/A |
+| **ComplianceDFA 早剪枝节省** | **31.25% 步数（300/800 Turn 1 剪枝）** | N/A | N/A |
+| **同内存判题耗时 (热 / 冷 p50)** | **11.0 µs / 14.0 µs**（p99 `26 / 31 µs`） | 41.59 µs (IPC p50) | 1,200 µs |
+| **Code Mode JIT 缓存执行 (p50 / p99)** | **7.0 µs / 15.0 µs**（冷编译 `152.7 ms`） | N/A | N/A |
+
+### 优化演进对比（同机 2 vCPU）
+
+| 指标 | 初版基线 | Round 1–4 | **当前（Round 5–6）** | 累计提升 |
+| --- | ---: | ---: | ---: | ---: |
+| 10,000 环境活跃 RSS | 1,316.2 MB | 151.4–157.8 MB | **155.0 MB (15.9 KB/env)** | **内存 ↓88.2%（8.5×）** |
+| 10k 轮转 Rollout 吞吐 | 5,723.6 steps/s | 51.7k–58.0k steps/s | **59,009.3 steps/s** | **10.3× 提速** |
+| 热槽位命中率（8 slots） | — | 0.6% (`25/4,000`) | **99.80%** | **命中率提升 166×** |
+| 判题指令消耗（Fuel） | ~208,573 | ~208,573 | **51,271** | **指令数 ↓75.4%（4.1×）** |
+| 同内存判题 `p50`（热 / 冷） | 144.0 / 167.0 µs | 38.0–44.0 / 39.0–62.0 µs | **11.0 / 14.0 µs** | **11.9×–13.1× 提速** |
+
+## 仓库目录结构
+
+```text
+.
+├── .github/workflows/ci.yml          # GitHub Actions CI（MoonBit / Rust / Python / Go）
+├── artifacts/finrisk_env.wasm        # 预编译并经 wasm-opt -O3 优化的 FinRisk 示范环境
+├── benchmarks/                       # 10,000 并发压测脚本、纯 Python SVG 图表与实测报告
+├── crates/
+│   ├── songbox-core/                 # Rust + Wasmtime 运行时内核与集成测试
+│   ├── songbox-ffi/                  # C-ABI 动态库与 include/songbox.h
+│   └── songbox-py/                   # PyO3 (abi3-py39) 原生 Python 扩展
+├── docs/ARCHITECTURE.md              # 详细架构设计、ABI 规范与不变量说明
+├── examples/
+│   ├── grpo_mcts_demo.py             # GRPO 早剪枝 + SBSN 快照 + VectorEnv + CodeMode 演示
+│   └── verl_grpo_pipeline.py         # 多轮 veRL / OpenRLHF 风格大批量 GRPO 训练采样管线
+├── moonbit/
+│   ├── guest-sdk/                    # 可复用 Guest SDK、host_bus、finrisk_core 与 finrisk_env
+│   └── codemode-workspace/           # Code Mode 增量检查与 JIT 晋升预热工作区
+├── sdk/
+│   ├── python/                       # Python SDK（PEP 561: py.typed / _native.pyi）与 pytest
+│   └── go/                           # Go CGO SDK 全量对齐与集成测试
+├── activate_env.sh                   # 本地隔离工具链一键激活脚本
+├── Makefile                          # 构建、wasm-opt 优化、wheel 打包、测试与压测入口
+├── README.md                         # 英文文档（默认）
+├── README_zh-CN.md                   # 简体中文文档
+└── LICENSE                           # MIT License
+```
+
+## 快速开始
+
+### 环境要求
+
+- **MoonBit CLI**（支持 `--target wasm` 与 `pkgtype(kind: "foreign_library")`）
+- **Rust / Cargo**（stable）
+- **Go 1.23+**（启用 CGO）
+- **Python 3.9+**（`pytest`、`build`、`wheel`）
+- **Binaryen `wasm-opt`**（可选，用于 `-O3` 体积与速度优化）
+
+### 构建、测试与运行
+
+```bash
+# 若使用项目内 .toolchains/ 与 .venv/ 隔离工具链，先执行：
+source ./activate_env.sh
+
+# 构建 MoonBit Wasm、Rust 内核与带类型存根的 wheel（dist/songbox-0.1.0-py3-none-any.whl）
+make wheel
+
+# 运行全部四套测试（MoonBit 7/7 + Rust 3/3 + Python 21/21 + Go PASS）
+make test
+
+# 运行端到端 Demo（768 条批量 GRPO 轨迹总耗时约 102 ms）
+python examples/grpo_mcts_demo.py
+python examples/verl_grpo_pipeline.py
+
+# 重跑 10,000 并发压测并更新 metrics.json / benchmark_report.md / comparison_overview.svg
+make bench
+```
+
+## 代码示例
+
+### 1. Python `SandboxPool`、大批量 `GRPOGroupRunner`、`VectorSandboxEnv` 与跨节点快照
+
+```python
+from songbox import GRPOGroupRunner, SandboxPool, VectorSandboxEnv
+
+pool = SandboxPool("./artifacts/finrisk_env.wasm", cache_dir=".songbox_cache", num_workers=8)
+runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+
+# 单步打包 32 prompt × 8 分支 = 256 个并发环境进一次 step_batch，结束后自动回收保持扁平内存
+groups = runner.rollout_batch_groups(
+    [{"scenario": "high_risk_aml" if i % 2 else "false_positive_refund"} for i in range(32)],
+    group_size=8,
+    policy_fn=lambda p_idx, b_idx, turn, last_out: ...,
+    prefix_actions_fn=lambda p_idx, cfg: [{"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}],
+    max_turns=6,
+    cleanup_branches=True,
+)
+
+# Gymnasium 风格向量化环境（支持 autoreset=True）
+vec = VectorSandboxEnv(pool, num_envs=16, max_turns=6, autoreset=True)
+obs, info = vec.reset()
+obs, rewards, terminated, truncated, info = vec.step([...])
+vec.close()
+
+# 分布式 SBSN v1 稀疏快照导出/导入
+[env_id] = pool.create_envs(1, base_seed=42)
+snap = pool.snapshot(env_id)
+blob = pool.export_snapshot(snap)  # 约 44 KB，附 32 字节 BLAKE3 校验
+snap2 = pool.import_snapshot(blob)
+```
+
+### 2. Python `CodeModeEngine`：跨进程持久化 JIT 缓存
+
+```python
+from songbox import CodeModeEngine
+
+# 校验编译后的 <cache_dir>/skills/<hash>.wasm + .cwasm 跨进程持久化，推理节点无需安装 moon CLI
+cm = CodeModeEngine("./moonbit/codemode-workspace", cache_dir=".songbox_cache/cm", moon_bin="moon")
+exec1 = cm.run_script_jit('''
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  match @tools.get_account("ACC-1001") {
+    Some(acc) => acc.balance_cents.to_int() + seed
+    None => -1
+  }
+}
+''', param=7)
+print(exec1.cache_hit, exec1.exec_us, exec1.return_value)
+```
+
+### 3. 最小权限 `SKILL.md` 沙箱与 MCP 2024-11-05 Server
+
+```python
+from songbox import McpSandboxServer, SandboxPool, SkillPackage
+
+skill_dir = "./moonbit/guest-sdk/src/finrisk_env"
+pkg = SkillPackage.from_dir(skill_dir)
+print("mbti compression:", round(pkg.to_mbti("songbox/finrisk")["compression_ratio"], 2))
+
+# 自动依据 SKILL.md 声明推导最小权限 CapabilityPolicy
+pool = SandboxPool("./artifacts/finrisk_env.wasm", skill_dir=skill_dir, num_workers=4)
+[env_id] = pool.create_envs(1, base_seed=77)
+server = McpSandboxServer(pool, skill_dir, env_id, fuel_budget=500_000)
+
+print(server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+print(server.handle_request([
+    {"jsonrpc": "2.0", "id": 2, "method": "initialize"},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+]))
+```
+
+### 4. Go SDK（CGO，全量对齐）
+
+```go
+package main
+
+import (
+	"fmt"
+	songbox "github.com/songbox/songbox-go"
+)
+
+func main() {
+	pool, err := songbox.NewPool(songbox.PoolConfig{
+		WasmPath:          "./artifacts/finrisk_env.wasm",
+		CacheDir:          ".songbox_cache",
+		NumWorkers:        4,
+		DefaultFuelBudget: 2_000_000,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer pool.Close()
+
+	_ = pool.RegisterHTTPStub("/risk/detail", `{"tier":"gold","account_id":"ACC-1001"}`, `{"flag":"low"}`)
+	envs, _ := pool.CreateEnvs(2, 42, "{}")
+	snap, _ := pool.Snapshot(envs[0])
+	blob, _ := pool.ExportSnapshot(snap)
+	imported, _ := pool.ImportSnapshot(blob)
+	siblings, _ := pool.ForkN(imported, 4, nil)
+	evals, _ := pool.EvaluateBatch(siblings)
+	fmt.Println("evaluated:", len(evals), "sparse_bytes:", len(blob))
+	_, _ = pool.RemoveEnvs(siblings)
+	_, _ = pool.RemoveSnapshot(imported)
+}
+```
+
+## 开源许可
+
+本项目采用 [MIT License](./LICENSE) 许可协议。

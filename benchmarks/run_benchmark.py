@@ -227,25 +227,34 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     envs_only_mb = max(0.0, (rss_after_10k_kb - rss_after_pool_kb) / 1024.0)
     kb_per_env = (envs_only_mb * 1024.0) / num_envs
 
-    # 2a. Hot-pinned throughput (8 resident slots matching num_workers -> 100% pinned hits)
+    # 2a. Hot-pinned throughput (8 resident slots matching num_workers -> ~100% pinned hits)
     hot_envs = env_ids[:num_workers]
     hot_actions = [
         json.dumps({"action": "lookup_customer", "args": {"user_id": "USR-1001"}}),
         json.dumps({"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}),
     ]
+    tel_hot_before = pool.telemetry_snapshot()
     hot_steps = 0
     t_hot = time.perf_counter()
     for r in range(500):
         act = hot_actions[r % 2]
-        pool.step_batch(hot_envs, [act] * len(hot_envs), transactional=True)
+        outs_h = pool.step_batch(hot_envs, [act] * len(hot_envs), transactional=True)
         hot_steps += len(hot_envs)
     hot_steps_per_sec = hot_steps / max(time.perf_counter() - t_hot, 1e-9)
+    tel_hot_after = pool.telemetry_snapshot()
+    d_hits = tel_hot_after["worker_hot_hits"] - tel_hot_before["worker_hot_hits"]
+    d_misses = tel_hot_after["worker_hot_misses"] - tel_hot_before["worker_hot_misses"]
+    hot_worker_hit_rate = d_hits / max(d_hits + d_misses, 1)
+    step_fuel_avg = statistics.mean(o.fuel_consumed for o in outs_h) if outs_h else 0.0
 
     # Hot co-located guest_verify latency (immediately on pinned worker)
     hot_verify_us: List[float] = []
+    verify_fuels: List[int] = []
     for _ in range(500):
         ev = pool.evaluate(hot_envs[0])
         hot_verify_us.append(float(ev.latency_us))
+        verify_fuels.append(int(ev.fuel_consumed))
+    verify_fuel_avg = statistics.mean(verify_fuels) if verify_fuels else 0.0
 
     # 2b. Full 10,000-env 5-turn vectorized rollout (50,000 stateful tool transitions)
     turn_actions = [
@@ -312,6 +321,11 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     _hashes = [pool.state_hash(eid) for eid in env_ids]
     hash_ms = (time.perf_counter() - t_hash) * 1000.0
     hashes_per_sec = len(_hashes) / max(hash_ms / 1000.0, 1e-9)
+
+    t_hash_batch = time.perf_counter()
+    _hashes_b = pool.state_hash_batch(env_ids)
+    hash_batch_ms = (time.perf_counter() - t_hash_batch) * 1000.0
+    hashes_batch_cached_per_sec = len(_hashes_b) / max(hash_batch_ms / 1000.0, 1e-9)
 
     # 5. ComplianceDFA early branch pruning simulation (6-turn horizon, 800 candidate branches)
     [clean_root] = pool.create_envs(1, base_seed=777)
@@ -385,6 +399,9 @@ pub fn skill_run(seed : Int32) -> Int32 {
         "rollout_wall_sec": round(roll_sec, 3),
         "steps_per_sec": round(steps_per_sec, 1),
         "hot_steps_per_sec": round(hot_steps_per_sec, 1),
+        "hot_worker_hit_rate": round(hot_worker_hit_rate, 4),
+        "step_fuel_avg": round(step_fuel_avg, 1),
+        "verify_fuel_avg": round(verify_fuel_avg, 1),
         "step_p50_us": round(percentile(step_lat_us_sample, 50), 2),
         "step_p99_us": round(percentile(step_lat_us_sample, 99), 2),
         "fork_single_p50_us": round(percentile(single_fork_us, 50), 2),
@@ -396,6 +413,7 @@ pub fn skill_run(seed : Int32) -> Int32 {
         "snapshot_export_p50_us": round(percentile(export_us, 50), 2),
         "snapshot_import_p50_us": round(percentile(import_us, 50), 2),
         "state_hash_per_sec": round(hashes_per_sec, 1),
+        "state_hash_batch_cached_per_sec": round(hashes_batch_cached_per_sec, 1),
         "state_hash_cold_batch_per_sec": round(cold_hashes_per_sec, 1),
         "state_hash_dedup_hit_rate": round(dedup_hit_rate_turn4, 4),
         "compliance_pruned_branches": pruned_branches,

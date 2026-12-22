@@ -170,6 +170,161 @@ class GRPOGroupRunner:
             self.cleanup_group(result)
         return result
 
+    def rollout_batch_groups(
+        self,
+        init_configs: Sequence[Dict[str, Any]],
+        group_size: int,
+        policy_fn: Callable[[int, int, int, Optional[StepOutcome]], PolicyAction],
+        *,
+        prefix_actions_fn: Optional[Callable[[int, Dict[str, Any]], Sequence[str | Dict[str, Any]]]] = None,
+        max_turns: int = 8,
+        base_seed: int = 42,
+        branch_seed_offset: Optional[int] = 1_000,
+        transactional: bool = True,
+        fuel_budget: Optional[int] = None,
+        cleanup_branches: bool = True,
+    ) -> List[GRPOGroupResult]:
+        """Step B prompts x G branches in one mega-batch `step_batch` per turn and evaluate
+        all surviving branches in one `evaluate_batch` call."""
+        num_prompts = len(init_configs)
+        if num_prompts == 0 or group_size <= 0:
+            raise ValueError("init_configs must be non-empty and group_size must be positive")
+
+        root_ids = self.pool.create_envs(num_prompts, base_seed=base_seed)
+        if any(init_configs):
+            self.pool.reset_batch(
+                root_ids,
+                seeds=[base_seed + i for i in range(num_prompts)],
+                configs=list(init_configs),
+            )
+
+        if prefix_actions_fn is not None:
+            per_prompt_prefixes = [
+                list(prefix_actions_fn(p_idx, cfg)) for p_idx, cfg in enumerate(init_configs)
+            ]
+            max_prefix = max((len(px) for px in per_prompt_prefixes), default=0)
+            for t in range(max_prefix):
+                p_env_ids: List[int] = []
+                p_acts: List[str | Dict[str, Any]] = []
+                for p_idx, px in enumerate(per_prompt_prefixes):
+                    if t < len(px):
+                        p_env_ids.append(root_ids[p_idx])
+                        p_acts.append(px[t])
+                if p_env_ids:
+                    self.pool.step_batch(
+                        p_env_ids,
+                        p_acts,
+                        transactional=transactional,
+                        fuel_budget=fuel_budget,
+                    )
+
+        parent_snaps: List[int] = []
+        branch_matrix: List[List[int]] = []
+        all_branch_ids: List[int] = []
+        for p_idx, root_id in enumerate(root_ids):
+            snap_id = self.pool.snapshot(root_id)
+            parent_snaps.append(snap_id)
+            offset = (
+                None
+                if branch_seed_offset is None
+                else branch_seed_offset + p_idx * group_size
+            )
+            bids = self.pool.fork_n(snap_id, group_size, branch_seed_offset=offset)
+            branch_matrix.append(bids)
+            all_branch_ids.extend(bids)
+
+        total_branches = num_prompts * group_size
+        active: List[int] = list(range(total_branches))
+        last_outcomes: List[Optional[StepOutcome]] = [None] * total_branches
+        pruned_mask: List[bool] = [False] * total_branches
+        trap_kinds: List[Optional[str]] = [None] * total_branches
+        steps_executed_per_group: List[int] = [0] * num_prompts
+        steps_saved_per_group: List[int] = [0] * num_prompts
+
+        for turn in range(max_turns):
+            if not active:
+                break
+            step_flat_idx: List[int] = []
+            step_env_ids: List[int] = []
+            step_actions: List[str | Dict[str, Any]] = []
+            next_active: List[int] = []
+
+            for flat in active:
+                p_idx = flat // group_size
+                b_idx = flat % group_size
+                action = policy_fn(p_idx, b_idx, turn, last_outcomes[flat])
+                if action is None:
+                    continue
+                step_flat_idx.append(flat)
+                step_env_ids.append(all_branch_ids[flat])
+                step_actions.append(action)
+
+            if not step_env_ids:
+                break
+
+            outcomes = self.pool.step_batch(
+                step_env_ids,
+                step_actions,
+                transactional=transactional,
+                fuel_budget=fuel_budget,
+            )
+            for flat, out in zip(step_flat_idx, outcomes):
+                p_idx = flat // group_size
+                steps_executed_per_group[p_idx] += 1
+                last_outcomes[flat] = out
+                if out.prune_branch or out.trap_kind is not None:
+                    pruned_mask[flat] = True
+                    trap_kinds[flat] = out.trap_kind
+                    steps_saved_per_group[p_idx] += max(0, max_turns - turn - 1)
+                else:
+                    next_active.append(flat)
+            active = next_active
+
+        survivor_flats = [i for i in range(total_branches) if not pruned_mask[i]]
+        eval_outcomes: List[Optional[EvalOutcome]] = [None] * total_branches
+        rewards: List[float] = [self.pruned_reward] * total_branches
+        if survivor_flats:
+            survivor_evals = self.pool.evaluate_batch([all_branch_ids[i] for i in survivor_flats])
+            for flat, ev in zip(survivor_flats, survivor_evals):
+                eval_outcomes[flat] = ev
+                rewards[flat] = float(self.reward_fn(ev))
+
+        all_hashes = self.pool.state_hash_batch(all_branch_ids)
+
+        results: List[GRPOGroupResult] = []
+        for p_idx in range(num_prompts):
+            lo = p_idx * group_size
+            hi = lo + group_size
+            g_rewards = rewards[lo:hi]
+            mean_r = sum(g_rewards) / group_size
+            var_r = sum((r - mean_r) ** 2 for r in g_rewards) / group_size
+            std_r = math.sqrt(var_r)
+            g_adv = [(r - mean_r) / (std_r + 1e-8) for r in g_rewards]
+            g_hashes = all_hashes[lo:hi]
+            results.append(
+                GRPOGroupResult(
+                    parent_snapshot_id=parent_snaps[p_idx],
+                    branch_ids=branch_matrix[p_idx],
+                    rewards=g_rewards,
+                    advantages=g_adv,
+                    pruned_mask=pruned_mask[lo:hi],
+                    trap_kinds=trap_kinds[lo:hi],
+                    eval_outcomes=eval_outcomes[lo:hi],
+                    terminal_hashes=g_hashes,
+                    unique_terminal_states=len(set(g_hashes)),
+                    steps_executed=steps_executed_per_group[p_idx],
+                    steps_saved_by_pruning=steps_saved_per_group[p_idx],
+                )
+            )
+
+        if cleanup_branches:
+            self.pool.remove_envs(root_ids)
+            self.pool.remove_envs(all_branch_ids)
+            for snap_id in parent_snaps:
+                self.pool.remove_snapshot(snap_id)
+
+        return results
+
 
 def _extract_action_name(action: str | Dict[str, Any]) -> str:
     if isinstance(action, dict):
@@ -199,6 +354,7 @@ class VectorSandboxEnv:
         pruned_reward: float = -1.0,
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
+        autoreset: bool = False,
     ) -> None:
         if num_envs <= 0:
             raise ValueError("num_envs must be positive")
@@ -212,6 +368,8 @@ class VectorSandboxEnv:
         self.pruned_reward = float(pruned_reward)
         self.transactional = transactional
         self.fuel_budget = fuel_budget
+        self.autoreset = bool(autoreset)
+        self._next_seed = self.base_seed + self.num_envs
         self.env_ids: List[int] = self.pool.create_envs(
             self.num_envs, base_seed=self.base_seed, init_config=self.init_config
         )
@@ -285,11 +443,31 @@ class VectorSandboxEnv:
                 rewards[idx] = float(self.reward_fn(ev))
                 eval_map[idx] = ev
 
-        return obs, rewards, terminated, truncated, {
+        info: Dict[str, Any] = {
             "outcomes": outcomes,
             "eval_outcomes": eval_map,
             "turns": list(self._turns),
         }
+        if self.autoreset:
+            done_indices = [
+                i for i in range(self.num_envs) if terminated[i] or truncated[i]
+            ]
+            if done_indices:
+                info["final_observation"] = {i: obs[i] for i in done_indices}
+                info["final_eval"] = {i: eval_map[i] for i in done_indices if i in eval_map}
+                reset_seeds = [self._next_seed + k for k in range(len(done_indices))]
+                self._next_seed += len(done_indices)
+                reset_outs = self.pool.reset_batch(
+                    [self.env_ids[i] for i in done_indices],
+                    seeds=reset_seeds,
+                    configs=[self.init_config] * len(done_indices),
+                )
+                for idx, ro in zip(done_indices, reset_outs):
+                    obs[idx] = ro.response
+                    self._turns[idx] = 0
+                info["turns"] = list(self._turns)
+
+        return obs, rewards, terminated, truncated, info
 
     def close(self) -> int:
         if not self.env_ids:

@@ -30,6 +30,12 @@ class SkillPackage:
     def to_mcp_tools(self) -> Dict[str, Any]:
         return json.loads(self._inner.to_mcp_tools_json())
 
+    def to_mbti(self, pkg_name: str = "songbox/skill") -> Dict[str, Any]:
+        return json.loads(self._inner.to_mbti_json(pkg_name))
+
+    def capability_policy(self) -> Dict[str, Any]:
+        return json.loads(self._inner.capability_policy_json())
+
 
 class McpSandboxServer:
     """Serves a MoonBit Wasm skill package over MCP JSON-RPC 2.0 with transactional Fuel caps."""
@@ -58,6 +64,16 @@ class McpSandboxServer:
             line = line.strip()
             if not line:
                 continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                parsed = None
+            is_notification = (
+                isinstance(parsed, dict)
+                and "id" not in parsed
+                and str(parsed.get("method", "")).startswith("notifications/")
+            )
             resp = self.handle_request(line)
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            if not is_notification:
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()

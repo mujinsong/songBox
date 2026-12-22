@@ -169,3 +169,101 @@ pub fn skill_run(seed : Int32) -> Int32 {
     assert pool.state_hash(env_id) == pre_hash
     assert pool.drain_outbox(env_id) == []
 
+
+def test_codemode_cross_process_disk_cache_without_moon_binary(tmp_path):
+    cache_dir = tmp_path / "persistent_cm"
+    cm1 = CodeModeEngine(
+        CODEMODE_WS,
+        cache_dir=cache_dir,
+        moon_bin=str(MOON_BIN),
+        moon_home=str(ROOT / ".toolchains/moon"),
+    )
+    script = """///|
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  match @tools.get_account("ACC-1001") {
+    Some(acc) => acc.balance_cents.to_int() + seed
+    None => -1
+  }
+}
+"""
+    first = cm1.run_script_jit(script, param=5)
+    assert first.ok is True
+    assert first.cache_hit is False
+    assert first.return_value == 120005
+
+    # Simulate a brand-new inference process without any `moon` compiler binary installed.
+    cm2 = CodeModeEngine(
+        CODEMODE_WS,
+        cache_dir=cache_dir,
+        moon_bin="/nonexistent/moon_binary",
+    )
+    reloaded = cm2.run_script_jit(script, param=17)
+    assert reloaded.ok is True
+    assert reloaded.cache_hit is True
+    assert reloaded.return_value == 120017
+
+
+def test_skill_least_privilege_policy_mbti_and_mcp_lifecycle(tmp_path):
+    pkg = SkillPackage.from_dir(SKILL_DIR)
+    mbti_info = pkg.to_mbti("songbox/finrisk")
+    assert mbti_info["compression_ratio"] > 1.5
+    assert "fn verify_kyc(" in mbti_info["mbti"]
+
+    # Create a restricted SKILL.md declaring only `clock` (no memfs, http_stub, or outbox).
+    restricted_dir = tmp_path / "restricted_skill"
+    restricted_dir.mkdir()
+    (restricted_dir / "SKILL.md").write_text(
+        """---
+name: restricted-env
+version: 0.1.0
+description: Clock-only restricted sandbox skill.
+capabilities:
+  - clock
+---
+
+## Tools
+
+- `verify_kyc`: `{"user_id": string, "kyc_pin": string}` — Verify KYC PIN.
+- `get_account_risk_detail`: `{"account_id": string}` — Fetch risk detail.
+""",
+        encoding="utf-8",
+    )
+    pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "restricted_cache",
+        num_workers=2,
+        skill_dir=restricted_dir,
+    )
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        {"flag": "should_be_blocked"},
+    )
+    [env_id] = pool.create_envs(1, base_seed=12)
+    assert pool.write_memfs(env_id, "/audit/test.log", b"denied") is False
+    pool.step_transactional(
+        env_id, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    detail = pool.step_transactional(
+        env_id, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    assert detail.status == 0
+    assert detail.response["data"]["risk_stub"]["source"] == "local_default"
+
+    # Full MCP 2024-11-05 lifecycle: ping, notifications/initialized, and batch arrays.
+    server = McpSandboxServer(pool, restricted_dir, env_id, fuel_budget=500_000)
+    ping = server.handle_request({"jsonrpc": "2.0", "id": 10, "method": "ping"})
+    assert ping["result"] == {}
+    notif = server.handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert notif["result"]["ack"] is True
+    batch = server.handle_request(
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ]
+    )
+    assert len(batch) == 2
+    assert batch[0]["id"] == 1 and batch[1]["id"] == 2 and batch[1]["result"] == {}
+

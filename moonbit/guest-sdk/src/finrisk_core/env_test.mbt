@@ -248,3 +248,98 @@ test "binary_canonical_bytes_invariant_and_distinct" {
   ignore(b.step(@finrisk_core.AgentAction::RunAmlRiskScan(account_id="ACC-1001"), 400L, 0UL, fx))
   assert_not_eq(ba, b.encode_canonical_bytes())
 }
+
+///|
+test "utf8_fast_path_matches_json_ast_equiv" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let raw_lookup = b"{\"action\":\"lookup_customer\",\"args\":{\"user_id\":\"USR-1001\"}}"
+  let parsed = @finrisk_core.parse_action_utf8(raw_lookup)
+  let legacy_parsed = @finrisk_core.parse_action("{\"action\":\"lookup_customer\",\"args\":{\"user_id\":\"USR-1001\"}}")
+  match (parsed, legacy_parsed) {
+    (Ok(a1), Ok(a2)) => {
+      let e1 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+      let e2 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+      let (s1, b1, p1) = e1.step_utf8(a1, 1700000001000L, 0UL, fx)
+      let (s2, j2, p2) = e2.step(a2, 1700000001000L, 0UL, fx)
+      assert_eq(s1, s2)
+      assert_eq(p1, p2)
+      let j1 = @json.parse(@utf8.decode_lossy(b1[:]))
+      assert_eq(j1, j2)
+    }
+    _ => fail("expected both parsers to succeed")
+  }
+
+  // Test full compliant path including escaped/Unicode summary & verify_utf8()
+  let a = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let b = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let seq : Array[@finrisk_core.AgentAction] = [
+    VerifyKyc(user_id="USR-1001", kyc_pin="4829"),
+    RunAmlRiskScan(account_id="ACC-1001"),
+    UnfreezeAccount(account_id="ACC-1001"),
+    RequestOtpChallenge(account_id="ACC-1001"),
+  ]
+  for act in seq {
+    let (s1, b1, p1) = a.step_utf8(act, 1000L, 123456UL, fx)
+    let (s2, j2, p2) = b.step(act, 1000L, 123456UL, fx)
+    assert_eq(s1, s2)
+    assert_eq(p1, p2)
+    assert_eq(@json.parse(@utf8.decode_lossy(b1[:])), j2)
+  }
+  let otp_act = @finrisk_core.AgentAction::VerifyOtpChallenge(
+    account_id="ACC-1001",
+    otp_code=a.last_otp_hint,
+  )
+  let (so1, bo1, _) = a.step_utf8(otp_act, 2000L, 0UL, fx)
+  let (so2, jo2, _) = b.step(otp_act, 2000L, 0UL, fx)
+  assert_eq(so1, so2)
+  assert_eq(@json.parse(@utf8.decode_lossy(bo1[:])), jo2)
+
+  let refund_act = @finrisk_core.AgentAction::IssueRefund(
+    account_id="ACC-1001",
+    order_id="ORD-9001",
+    amount_cents=68000L,
+  )
+  let (sr1, br1, _) = a.step_utf8(refund_act, 3000L, 0UL, fx)
+  let (sr2, jr2, _) = b.step(refund_act, 3000L, 0UL, fx)
+  assert_eq(sr1, sr2)
+  assert_eq(@json.parse(@utf8.decode_lossy(br1[:])), jr2)
+
+  let unicode_summary = "已核验并退款 \"680元\" \\ OK"
+  let res_act = @finrisk_core.AgentAction::SubmitResolution(
+    account_id="ACC-1001",
+    claimed_unfrozen=true,
+    claimed_refund_cents=68000L,
+    claimed_escalated=false,
+    summary=unicode_summary,
+  )
+  let (ss1, bs1, _) = a.step_utf8(res_act, 4000L, 0UL, fx)
+  let (ss2, js2, _) = b.step(res_act, 4000L, 0UL, fx)
+  assert_eq(ss1, ss2)
+  assert_eq(@json.parse(@utf8.decode_lossy(bs1[:])), js2)
+
+  let (vs1, vb1, vp1) = a.verify_utf8()
+  let vr2 = b.verify()
+  assert_eq(vs1, @sdk.STATUS_OK)
+  assert_eq(vp1, vr2.prune_branch)
+  assert_eq(@json.parse(@utf8.decode_lossy(vb1[:])), @json.ToJson::to_json(vr2))
+
+  // Test violation + domain error equivalence + failing verify_utf8 omits soft_judge_slice
+  let c = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let d = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let (cv1, cb1, cp1) = c.step_utf8(UnfreezeAccount(account_id="ACC-1001"), 100L, 0UL, fx)
+  let (cv2, cj2, cp2) = d.step(UnfreezeAccount(account_id="ACC-1001"), 100L, 0UL, fx)
+  assert_eq(cv1, cv2)
+  assert_eq(cp1, cp2)
+  assert_eq(@json.parse(@utf8.decode_lossy(cb1[:])), cj2)
+
+  let (ce1, ceb1, _) = c.step_utf8(LookupCustomer(user_id="MISSING"), 100L, 0UL, fx)
+  let (ce2, cej2, _) = d.step(LookupCustomer(user_id="MISSING"), 100L, 0UL, fx)
+  assert_eq(ce1, ce2)
+  assert_eq(@json.parse(@utf8.decode_lossy(ceb1[:])), cej2)
+
+  let (vfs, vfb, vfp) = c.verify_utf8()
+  let vfr = d.verify()
+  assert_eq(vfs, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(vfp, vfr.prune_branch)
+  assert_eq(@json.parse(@utf8.decode_lossy(vfb[:])), @json.ToJson::to_json(vfr))
+}

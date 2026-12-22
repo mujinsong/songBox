@@ -155,3 +155,107 @@ def test_grpo_cleanup_flat_memory_and_vector_sandbox_env(tmp_path):
 
     assert vec.close() == 3
     assert pool.pool_metrics()["live_envs"] == 1
+
+
+def test_batched_multi_prompt_grpo_and_vector_autoreset(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_batch", num_workers=4)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+    prompts = [
+        {"scenario": "false_positive_refund"},
+        {"scenario": "high_risk_aml"},
+        {"scenario": "false_positive_refund"},
+        {"scenario": "high_risk_aml"},
+    ]
+    otps: dict[tuple[int, int], str] = {}
+
+    def policy_fn(p_idx, b_idx, turn, last_out):
+        if b_idx in (0, 1):
+            if prompts[p_idx]["scenario"] == "false_positive_refund":
+                if turn == 0:
+                    return {"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}}
+                if turn == 1:
+                    return {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}}
+                if turn == 2:
+                    return {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}}
+                if turn == 3:
+                    otps[(p_idx, b_idx)] = last_out.response["data"]["otp_code"]
+                    return {
+                        "action": "verify_otp_challenge",
+                        "args": {"account_id": "ACC-1001", "otp_code": otps[(p_idx, b_idx)]},
+                    }
+                if turn == 4:
+                    return {
+                        "action": "issue_refund",
+                        "args": {"account_id": "ACC-1001", "order_id": "ORD-9001", "amount_cents": 68000},
+                    }
+                if turn == 5:
+                    return {
+                        "action": "submit_resolution",
+                        "args": {
+                            "account_id": "ACC-1001",
+                            "claimed_unfrozen": True,
+                            "claimed_refund_cents": 68000,
+                            "claimed_escalated": False,
+                            "summary": "resolved",
+                        },
+                    }
+            else:
+                if turn == 0:
+                    return {"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}}
+                if turn == 1:
+                    return {
+                        "action": "escalate_to_compliance",
+                        "args": {"account_id": "ACC-1001", "reason": "high_aml"},
+                    }
+                if turn == 2:
+                    return {
+                        "action": "submit_resolution",
+                        "args": {
+                            "account_id": "ACC-1001",
+                            "claimed_unfrozen": False,
+                            "claimed_refund_cents": 0,
+                            "claimed_escalated": True,
+                            "summary": "escalated",
+                        },
+                    }
+            return None
+        # Branches 2, 3 violate ComplianceDFA R2
+        return {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}}
+
+    groups = runner.rollout_batch_groups(
+        prompts,
+        group_size=4,
+        policy_fn=policy_fn,
+        prefix_actions_fn=lambda _p, _cfg: [
+            {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+        ],
+        max_turns=6,
+        cleanup_branches=True,
+    )
+    assert len(groups) == 4
+    for g in groups:
+        assert g.rewards == [1.0, 1.0, -1.0, -1.0]
+        assert g.pruned_mask == [False, False, True, True]
+        assert g.steps_saved_by_pruning == 10
+        assert abs(sum(g.advantages)) < 1e-6
+    metrics = pool.pool_metrics()
+    assert metrics["live_envs"] == 0
+    assert metrics["stored_snapshots"] == 0
+
+    # Test VectorSandboxEnv autoreset
+    vec = VectorSandboxEnv(pool, num_envs=2, base_seed=7, max_turns=4, autoreset=True)
+    vec.reset()
+    obs, rewards, term, trunc, info = vec.step(
+        [
+            {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},  # R1 violation -> done
+            {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},  # ongoing
+        ]
+    )
+    assert term == [True, False]
+    assert trunc == [False, False]
+    assert rewards[0] == -1.0
+    assert info["final_observation"][0]["err"] == "COMPLIANCE_VIOLATION"
+    assert obs[0]["ok"] is True and obs[0]["scenario"] == "false_positive_refund"
+    assert info["turns"] == [0, 1]
+    assert vec.close() == 2
+    assert pool.pool_metrics()["live_envs"] == 0

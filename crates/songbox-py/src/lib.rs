@@ -158,6 +158,7 @@ impl PySandboxPool {
         allow_clock = true,
         allow_rng = true,
         allow_memfs = true,
+        allow_http = true,
         allow_outbox = true,
         max_trajectory_records = 8192,
         eager_state_hash = false,
@@ -177,6 +178,7 @@ impl PySandboxPool {
         allow_clock: bool,
         allow_rng: bool,
         allow_memfs: bool,
+        allow_http: bool,
         allow_outbox: bool,
         max_trajectory_records: usize,
         eager_state_hash: bool,
@@ -200,10 +202,14 @@ impl PySandboxPool {
             allow_clock,
             allow_rng,
             allow_memfs,
-            allowed_http_prefixes: vec!["/".to_string()],
+            allowed_http_prefixes: if allow_http {
+                vec!["/".to_string()]
+            } else {
+                Vec::new()
+            },
             allow_outbox,
-            max_memfs_bytes: 512 * 1024,
-            max_outbox_entries: 128,
+            max_memfs_bytes: if allow_memfs { 512 * 1024 } else { 0 },
+            max_outbox_entries: if allow_outbox { 128 } else { 0 },
         };
         cfg.max_trajectory_records = max_trajectory_records;
         cfg.eager_state_hash = eager_state_hash;
@@ -363,6 +369,9 @@ impl PySandboxPool {
     }
 
     fn state_hash(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
+        if let Some(hex) = self.inner.try_cached_state_hash_hex(env_id).map_err(py_err)? {
+            return Ok(hex);
+        }
         py.allow_threads(|| self.inner.state_hash_hex(env_id))
             .map_err(py_err)
     }
@@ -546,11 +555,19 @@ impl PySkillPackage {
     }
 
     fn to_openai_tools_json(&self) -> String {
-        self.inner.to_openai_tools().to_string()
+        self.inner.to_openai_tools_json().to_string()
     }
 
     fn to_mcp_tools_json(&self) -> String {
-        self.inner.to_mcp_tools().to_string()
+        self.inner.to_mcp_tools_json().to_string()
+    }
+
+    fn to_mbti_json(&self, pkg_name: &str) -> PyResult<String> {
+        serde_json::to_string(&self.inner.to_mbti(pkg_name)).map_err(py_err)
+    }
+
+    fn capability_policy_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.to_capability_policy()).map_err(py_err)
     }
 
     fn metadata_json(&self) -> PyResult<String> {

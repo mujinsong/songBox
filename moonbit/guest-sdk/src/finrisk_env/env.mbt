@@ -79,18 +79,27 @@ pub fn guest_step(ptr : Int32, len : Int32) -> Int32 {
       s
     }
   }
-  let raw = @sdk.read_utf8(ptr, len)
-  let action = match @finrisk_core.parse_action(raw) {
+  let raw_bytes = @sdk.read_bytes_from_mem(ptr, len)
+  let action = match @finrisk_core.parse_action_utf8(raw_bytes) {
     Ok(a) => a
     Err(msg) => {
-      let err = @sdk.format_compact_error("PROTOCOL_ERROR", "guest_step", msg)
-      return @sdk.write_output_utf8(@sdk.STATUS_PROTOCOL_ERR, err.stringify())
+      let err = @sdk.format_compact_error_utf8(
+        "PROTOCOL_ERROR",
+        "guest_step",
+        msg,
+      )
+      return @sdk.write_output_bytes(@sdk.STATUS_PROTOCOL_ERR, err)
     }
   }
   let now = @host_bus.now_ms()
   let rnd = @host_bus.random_u64()
-  let (status, resp, prune) = state.step(action, now, rnd, live_effects())
-  @sdk.write_output_utf8(status, resp.stringify(), prune_branch=prune)
+  let (status, resp_bytes, prune) = state.step_utf8(
+    action,
+    now,
+    rnd,
+    live_effects(),
+  )
+  @sdk.write_output_bytes(status, resp_bytes, prune_branch=prune)
 }
 
 ///|
@@ -99,23 +108,17 @@ pub fn guest_verify(_ptr : Int32, _len : Int32) -> Int32 {
   let state = match env_ref.val {
     Some(s) => s
     None =>
-      return @sdk.write_output_utf8(
+      return @sdk.write_output_bytes(
         @sdk.STATUS_PROTOCOL_ERR,
-        @sdk.format_compact_error("UNINITIALIZED", "guest_verify", "call guest_init")
-        .stringify(),
+        @sdk.format_compact_error_utf8(
+          "UNINITIALIZED",
+          "guest_verify",
+          "call guest_init",
+        ),
       )
   }
-  let report = state.verify()
-  let status = if report.hard_gate_passed {
-    @sdk.STATUS_OK
-  } else {
-    @sdk.STATUS_DOMAIN_ERR
-  }
-  @sdk.write_output_utf8(
-    status,
-    @json.ToJson::to_json(report).stringify(),
-    prune_branch=report.prune_branch,
-  )
+  let (status, report_bytes, prune) = state.verify_utf8()
+  @sdk.write_output_bytes(status, report_bytes, prune_branch=prune)
 }
 
 ///|
