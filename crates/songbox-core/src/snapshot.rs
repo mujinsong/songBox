@@ -1,27 +1,28 @@
-use crate::host_bus::HostCtx;
+use crate::error::{Result, SongBoxError};
+use crate::host_bus::{CapabilityPolicy, HostCtx, OutboxEvent, SemanticStubRegistry};
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use wasmtime::Val;
 
 pub const WASM_PAGE_SIZE: usize = 65_536;
 pub const SMALL_CHUNK_SIZE: usize = 4_096;
 pub const SMALL_SNAPSHOT_THRESHOLD_BYTES: usize = 256 * 1024;
+pub const SNAPSHOT_WIRE_MAGIC: &[u8; 4] = b"SBSN";
+pub const SNAPSHOT_WIRE_VERSION: u8 = 1;
+const MAX_SNAPSHOT_PAGES: u32 = 1024; // 64 MiB hard wire sanity cap
 
-static ZERO_CHUNK_4K: LazyLock<Arc<[u8; SMALL_CHUNK_SIZE]>> =
-    LazyLock::new(|| Arc::new([0u8; SMALL_CHUNK_SIZE]));
-static ZERO_PAGE_64K: LazyLock<Arc<[u8; WASM_PAGE_SIZE]>> =
-    LazyLock::new(|| Arc::from(Box::new([0u8; WASM_PAGE_SIZE])));
+/// Resident pointer sentinel stored in `HotWorker::loaded_*_ptrs`:
+/// - `0` = unknown/dirty (must overwrite)
+/// - `1` (`ZERO_PTR_SENTINEL`) = resident all-zero chunk/page
+/// - `>= 8` = exact `Arc::as_ptr` address of the resident non-zero chunk/page
+pub const ZERO_PTR_SENTINEL: usize = 1;
 
-#[inline]
-pub fn zero_chunk_4k_ptr() -> usize {
-    Arc::as_ptr(&ZERO_CHUNK_4K) as usize
-}
-
-#[inline]
-pub fn zero_page_64k_ptr() -> usize {
-    Arc::as_ptr(&ZERO_PAGE_64K) as usize
-}
+static ZERO_BYTES_4K: [u8; SMALL_CHUNK_SIZE] = [0u8; SMALL_CHUNK_SIZE];
+static ZERO_BYTES_64K: [u8; WASM_PAGE_SIZE] = [0u8; WASM_PAGE_SIZE];
 
 #[inline]
 fn is_all_zero(slice: &[u8]) -> bool {
@@ -84,21 +85,18 @@ impl GlobalValue {
     }
 }
 
-/// Two-tier adaptive Copy-on-Write linear memory snapshot:
-/// - `SmallCowChunks`: <= 256 KiB linear memory, deduplicates 4 KiB sub-pages against a global
-///   zero chunk (`ZERO_CHUNK_4K`) and unchanged parent chunks (`Arc::clone`).
-/// - `LargeCowPages`: > 256 KiB linear memory, deduplicates 64 KiB Wasm pages against
-///   `ZERO_PAGE_64K` and unchanged parent pages (`Arc::clone`).
+/// Two-tier adaptive Copy-on-Write linear memory snapshot using `None` for all-zero blocks
+/// to eliminate cross-core atomic refcount traffic on a global zero `Arc`.
 #[derive(Debug, Clone)]
 pub enum MemorySnapshot {
     SmallCowChunks {
         wasm_page_count: u32,
-        chunks: Arc<[Arc<[u8; SMALL_CHUNK_SIZE]>]>,
+        chunks: Arc<[Option<Arc<[u8; SMALL_CHUNK_SIZE]>>]>,
         reused_or_zero_chunks: usize,
     },
     LargeCowPages {
         wasm_page_count: u32,
-        pages: Arc<[Arc<[u8; WASM_PAGE_SIZE]>]>,
+        pages: Arc<[Option<Arc<[u8; WASM_PAGE_SIZE]>>]>,
         reused_pages_from_parent: usize,
     },
 }
@@ -128,19 +126,26 @@ impl MemorySnapshot {
                 let slice = &mem[start..start + SMALL_CHUNK_SIZE];
                 if idx < zero_prefix_chunks {
                     debug_assert!(is_all_zero(slice));
-                    out_chunks.push(Arc::clone(&ZERO_CHUNK_4K));
+                    out_chunks.push(None);
                     reused_or_zero += 1;
                     continue;
                 }
-                if is_all_zero(slice) {
-                    out_chunks.push(Arc::clone(&ZERO_CHUNK_4K));
-                    reused_or_zero += 1;
-                    continue;
-                }
-                if let Some(pc) = parent_chunks {
-                    if let Some(existing) = pc.get(idx) {
+                match parent_chunks.and_then(|pc| pc.get(idx)) {
+                    Some(Some(existing)) => {
                         if existing.as_slice() == slice {
-                            out_chunks.push(Arc::clone(existing));
+                            out_chunks.push(Some(Arc::clone(existing)));
+                            reused_or_zero += 1;
+                            continue;
+                        }
+                        if is_all_zero(slice) {
+                            out_chunks.push(None);
+                            reused_or_zero += 1;
+                            continue;
+                        }
+                    }
+                    Some(None) | None => {
+                        if is_all_zero(slice) {
+                            out_chunks.push(None);
                             reused_or_zero += 1;
                             continue;
                         }
@@ -148,7 +153,7 @@ impl MemorySnapshot {
                 }
                 let mut boxed = Box::new([0u8; SMALL_CHUNK_SIZE]);
                 boxed.copy_from_slice(slice);
-                out_chunks.push(Arc::from(boxed));
+                out_chunks.push(Some(Arc::from(boxed)));
             }
             return Self::SmallCowChunks {
                 wasm_page_count,
@@ -170,32 +175,38 @@ impl MemorySnapshot {
             let slice = &mem[start..start + WASM_PAGE_SIZE];
             if page_idx < zero_prefix_pages {
                 debug_assert!(is_all_zero(slice));
-                if let Some(pp) = parent_pages {
-                    if let Some(existing) = pp.get(page_idx) {
-                        if Arc::ptr_eq(existing, &ZERO_PAGE_64K) {
-                            reused += 1;
-                        }
-                    }
+                if matches!(parent_pages.and_then(|pp| pp.get(page_idx)), Some(None)) {
+                    reused += 1;
                 }
-                out_pages.push(Arc::clone(&ZERO_PAGE_64K));
+                out_pages.push(None);
                 continue;
             }
             if let Some(pp) = parent_pages {
-                if let Some(existing) = pp.get(page_idx) {
-                    if existing.as_slice() == slice {
-                        out_pages.push(Arc::clone(existing));
-                        reused += 1;
-                        continue;
+                match pp.get(page_idx) {
+                    Some(Some(existing)) => {
+                        if existing.as_slice() == slice {
+                            out_pages.push(Some(Arc::clone(existing)));
+                            reused += 1;
+                            continue;
+                        }
                     }
+                    Some(None) => {
+                        if is_all_zero(slice) {
+                            out_pages.push(None);
+                            reused += 1;
+                            continue;
+                        }
+                    }
+                    None => {}
                 }
             }
             if is_all_zero(slice) {
-                out_pages.push(Arc::clone(&ZERO_PAGE_64K));
+                out_pages.push(None);
                 continue;
             }
             let mut boxed = Box::new([0u8; WASM_PAGE_SIZE]);
             boxed.copy_from_slice(slice);
-            out_pages.push(Arc::from(boxed));
+            out_pages.push(Some(Arc::from(boxed)));
         }
         Self::LargeCowPages {
             wasm_page_count,
@@ -260,18 +271,24 @@ impl MemorySnapshot {
             Self::SmallCowChunks { chunks, .. } => {
                 loaded_page_ptrs.clear();
                 loaded_small_ptrs.clear();
-                loaded_small_ptrs.extend(chunks.iter().map(|c| Arc::as_ptr(c) as usize));
+                loaded_small_ptrs.extend(chunks.iter().map(|c| match c {
+                    Some(arc) => Arc::as_ptr(arc) as usize,
+                    None => ZERO_PTR_SENTINEL,
+                }));
             }
             Self::LargeCowPages { pages, .. } => {
                 loaded_small_ptrs.clear();
                 loaded_page_ptrs.clear();
-                loaded_page_ptrs.extend(pages.iter().map(|p| Arc::as_ptr(p) as usize));
+                loaded_page_ptrs.extend(pages.iter().map(|p| match p {
+                    Some(arc) => Arc::as_ptr(arc) as usize,
+                    None => ZERO_PTR_SENTINEL,
+                }));
             }
         }
     }
 
     /// Zero-`madvise` userspace restore directly into a pre-allocated Wasm linear memory slice.
-    /// Skips any 4 KiB chunk or 64 KiB page whose `Arc` pointer is already resident in this worker.
+    /// Skips any 4 KiB chunk or 64 KiB page whose pointer or `ZERO_PTR_SENTINEL` is already resident.
     pub fn restore_into(
         &self,
         dst: &mut [u8],
@@ -289,11 +306,20 @@ impl MemorySnapshot {
                     if start + SMALL_CHUNK_SIZE > dst.len() {
                         break;
                     }
-                    let ptr = Arc::as_ptr(chunk) as usize;
-                    if check_ptrs && prev_small_ptrs[i] == ptr {
-                        continue;
+                    match chunk {
+                        None => {
+                            if !(check_ptrs && prev_small_ptrs[i] == ZERO_PTR_SENTINEL) {
+                                dst[start..start + SMALL_CHUNK_SIZE].fill(0);
+                            }
+                        }
+                        Some(arc) => {
+                            let ptr = Arc::as_ptr(arc) as usize;
+                            if !(check_ptrs && prev_small_ptrs[i] == ptr) {
+                                dst[start..start + SMALL_CHUNK_SIZE]
+                                    .copy_from_slice(arc.as_slice());
+                            }
+                        }
                     }
-                    dst[start..start + SMALL_CHUNK_SIZE].copy_from_slice(chunk.as_slice());
                 }
                 let clear_end = prev_dirty_high_water.max(max_len).min(dst.len());
                 if clear_end > max_len {
@@ -301,7 +327,10 @@ impl MemorySnapshot {
                 }
                 prev_page_ptrs.clear();
                 prev_small_ptrs.clear();
-                prev_small_ptrs.extend(chunks.iter().map(|c| Arc::as_ptr(c) as usize));
+                prev_small_ptrs.extend(chunks.iter().map(|c| match c {
+                    Some(arc) => Arc::as_ptr(arc) as usize,
+                    None => ZERO_PTR_SENTINEL,
+                }));
                 max_len
             }
             Self::LargeCowPages { pages, .. } => {
@@ -313,11 +342,19 @@ impl MemorySnapshot {
                     if start + WASM_PAGE_SIZE > dst.len() {
                         break;
                     }
-                    let ptr = Arc::as_ptr(page) as usize;
-                    if check_ptrs && prev_page_ptrs[i] == ptr {
-                        continue;
+                    match page {
+                        None => {
+                            if !(check_ptrs && prev_page_ptrs[i] == ZERO_PTR_SENTINEL) {
+                                dst[start..start + WASM_PAGE_SIZE].fill(0);
+                            }
+                        }
+                        Some(arc) => {
+                            let ptr = Arc::as_ptr(arc) as usize;
+                            if !(check_ptrs && prev_page_ptrs[i] == ptr) {
+                                dst[start..start + WASM_PAGE_SIZE].copy_from_slice(arc.as_slice());
+                            }
+                        }
                     }
-                    dst[start..start + WASM_PAGE_SIZE].copy_from_slice(page.as_slice());
                 }
                 let clear_end = prev_dirty_high_water.max(max_len).min(dst.len());
                 if clear_end > max_len {
@@ -325,8 +362,62 @@ impl MemorySnapshot {
                 }
                 prev_small_ptrs.clear();
                 prev_page_ptrs.clear();
-                prev_page_ptrs.extend(pages.iter().map(|p| Arc::as_ptr(p) as usize));
+                prev_page_ptrs.extend(pages.iter().map(|p| match p {
+                    Some(arc) => Arc::as_ptr(arc) as usize,
+                    None => ZERO_PTR_SENTINEL,
+                }));
                 max_len
+            }
+        }
+    }
+
+    /// Repairs only dirty heap chunks/pages after a non-trapping read-only guest call
+    /// (`guest_verify` / `guest_canonical_state`), preserving the already-zeroed MMIO prefix.
+    pub fn repair_dirty_tail(&self, dst: &mut [u8], clean_prefix_bytes: usize) {
+        match self {
+            Self::SmallCowChunks { chunks, .. } => {
+                let start_idx = (clean_prefix_bytes / SMALL_CHUNK_SIZE).min(chunks.len());
+                for (i, chunk) in chunks.iter().enumerate().skip(start_idx) {
+                    let start = i * SMALL_CHUNK_SIZE;
+                    if start + SMALL_CHUNK_SIZE > dst.len() {
+                        break;
+                    }
+                    let slice = &mut dst[start..start + SMALL_CHUNK_SIZE];
+                    match chunk {
+                        None => {
+                            if !is_all_zero(slice) {
+                                slice.fill(0);
+                            }
+                        }
+                        Some(arc) => {
+                            if slice != arc.as_slice() {
+                                slice.copy_from_slice(arc.as_slice());
+                            }
+                        }
+                    }
+                }
+            }
+            Self::LargeCowPages { pages, .. } => {
+                let start_idx = (clean_prefix_bytes / WASM_PAGE_SIZE).min(pages.len());
+                for (i, page) in pages.iter().enumerate().skip(start_idx) {
+                    let start = i * WASM_PAGE_SIZE;
+                    if start + WASM_PAGE_SIZE > dst.len() {
+                        break;
+                    }
+                    let slice = &mut dst[start..start + WASM_PAGE_SIZE];
+                    match page {
+                        None => {
+                            if !is_all_zero(slice) {
+                                slice.fill(0);
+                            }
+                        }
+                        Some(arc) => {
+                            if slice != arc.as_slice() {
+                                slice.copy_from_slice(arc.as_slice());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -336,12 +427,18 @@ impl MemorySnapshot {
         match self {
             Self::SmallCowChunks { chunks, .. } => {
                 for c in chunks.iter() {
-                    hasher.update(c.as_slice());
+                    match c {
+                        Some(arc) => hasher.update(arc.as_slice()),
+                        None => hasher.update(&ZERO_BYTES_4K),
+                    };
                 }
             }
             Self::LargeCowPages { pages, .. } => {
                 for p in pages.iter() {
-                    hasher.update(p.as_slice());
+                    match p {
+                        Some(arc) => hasher.update(arc.as_slice()),
+                        None => hasher.update(&ZERO_BYTES_64K),
+                    };
                 }
             }
         }
@@ -393,5 +490,353 @@ impl TripletSnapshot {
         h.update(b":host:");
         host_ctx.update_canonical_hash(&mut h);
         *h.finalize().as_bytes()
+    }
+
+    /// Exports this `TripletSnapshot` as a sparse zero-suppressed binary blob (`SBSN` v1)
+    /// protected by a trailing 32-byte BLAKE3 integrity checksum.
+    pub fn to_sparse_bytes(&self) -> Vec<u8> {
+        let mut non_zero_4k: Vec<(u32, &[u8])> = Vec::new();
+        match &self.memory {
+            MemorySnapshot::SmallCowChunks { chunks, .. } => {
+                for (i, c) in chunks.iter().enumerate() {
+                    if let Some(arc) = c {
+                        if !is_all_zero(arc.as_slice()) {
+                            non_zero_4k.push((i as u32, arc.as_slice()));
+                        }
+                    }
+                }
+            }
+            MemorySnapshot::LargeCowPages { pages, .. } => {
+                let subs_per_page = WASM_PAGE_SIZE / SMALL_CHUNK_SIZE;
+                for (p_idx, p) in pages.iter().enumerate() {
+                    if let Some(arc) = p {
+                        let base = p_idx * subs_per_page;
+                        for s_idx in 0..subs_per_page {
+                            let start = s_idx * SMALL_CHUNK_SIZE;
+                            let sub = &arc.as_slice()[start..start + SMALL_CHUNK_SIZE];
+                            if !is_all_zero(sub) {
+                                non_zero_4k.push(((base + s_idx) as u32, sub));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let est_cap = 64 + non_zero_4k.len() * (4 + SMALL_CHUNK_SIZE) + 256;
+        let mut buf = Vec::with_capacity(est_cap);
+        buf.extend_from_slice(SNAPSHOT_WIRE_MAGIC);
+        buf.push(SNAPSHOT_WIRE_VERSION);
+        buf.extend_from_slice(&self.memory.wasm_page_count().to_le_bytes());
+        buf.extend_from_slice(&(non_zero_4k.len() as u32).to_le_bytes());
+        for (idx, slice) in non_zero_4k {
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(slice);
+        }
+
+        buf.extend_from_slice(&(self.globals.len() as u16).to_le_bytes());
+        for g in &self.globals {
+            match g {
+                GlobalValue::I32(x) => {
+                    buf.push(1);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                GlobalValue::I64(x) => {
+                    buf.push(2);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                GlobalValue::F32(x) => {
+                    buf.push(3);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+                GlobalValue::F64(x) => {
+                    buf.push(4);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+
+        let hc = &self.host_ctx;
+        buf.extend_from_slice(&hc.logical_clock_ms.to_le_bytes());
+        buf.extend_from_slice(&hc.clock_step_delta_ms.to_le_bytes());
+        buf.extend_from_slice(&hc.rng_seed.to_le_bytes());
+        buf.extend_from_slice(&hc.rng.get_seed());
+        buf.extend_from_slice(&hc.rng.get_stream().to_le_bytes());
+        buf.extend_from_slice(&hc.rng.get_word_pos().to_le_bytes());
+
+        buf.extend_from_slice(&(hc.memfs.len() as u32).to_le_bytes());
+        for (k, v) in hc.memfs.iter() {
+            buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            buf.extend_from_slice(k.as_bytes());
+            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            buf.extend_from_slice(v.as_ref());
+        }
+
+        let committed_len = hc.committed_outbox_cursor.min(hc.outbox.len());
+        buf.extend_from_slice(&(committed_len as u32).to_le_bytes());
+        for ev in &hc.outbox[..committed_len] {
+            buf.extend_from_slice(&(ev.topic.len() as u32).to_le_bytes());
+            buf.extend_from_slice(ev.topic.as_bytes());
+            buf.extend_from_slice(&(ev.payload_json.len() as u32).to_le_bytes());
+            buf.extend_from_slice(ev.payload_json.as_bytes());
+            buf.extend_from_slice(&ev.logical_ts_ms.to_le_bytes());
+        }
+
+        let digest = blake3::hash(&buf);
+        buf.extend_from_slice(digest.as_bytes());
+        buf
+    }
+
+    /// Parses and validates a sparse `SBSN` v1 binary snapshot blob produced by `to_sparse_bytes`.
+    pub fn from_sparse_bytes(
+        blob: &[u8],
+        http_stubs: Arc<SemanticStubRegistry>,
+        policy: Arc<CapabilityPolicy>,
+    ) -> Result<Self> {
+        if blob.len() < 5 + 32 {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot blob too short".into(),
+            ));
+        }
+        let (payload, checksum) = blob.split_at(blob.len() - 32);
+        if &payload[..4] != SNAPSHOT_WIRE_MAGIC {
+            return Err(SongBoxError::ProtocolError(
+                "invalid snapshot magic".into(),
+            ));
+        }
+        if payload[4] != SNAPSHOT_WIRE_VERSION {
+            return Err(SongBoxError::ProtocolError(format!(
+                "unsupported snapshot version: {}",
+                payload[4]
+            )));
+        }
+        let expected = blake3::hash(payload);
+        if expected.as_bytes() != checksum {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot checksum mismatch or corrupted blob".into(),
+            ));
+        }
+
+        let mut cur = ByteCursor::new(&payload[5..]);
+        let wasm_page_count = cur.read_u32()?;
+        if wasm_page_count == 0 || wasm_page_count > MAX_SNAPSHOT_PAGES {
+            return Err(SongBoxError::ProtocolError(format!(
+                "invalid wasm_page_count in snapshot: {wasm_page_count}"
+            )));
+        }
+        let total_bytes = wasm_page_count as usize * WASM_PAGE_SIZE;
+        let total_4k_chunks = total_bytes / SMALL_CHUNK_SIZE;
+        let non_zero_count = cur.read_u32()? as usize;
+        if non_zero_count > total_4k_chunks {
+            return Err(SongBoxError::ProtocolError(
+                "non_zero_count exceeds logical snapshot size".into(),
+            ));
+        }
+
+        let memory = if total_bytes <= SMALL_SNAPSHOT_THRESHOLD_BYTES {
+            let mut chunks: Vec<Option<Arc<[u8; SMALL_CHUNK_SIZE]>>> =
+                vec![None; total_4k_chunks];
+            for _ in 0..non_zero_count {
+                let idx = cur.read_u32()? as usize;
+                if idx >= total_4k_chunks {
+                    return Err(SongBoxError::ProtocolError(
+                        "snapshot 4k chunk index out of range".into(),
+                    ));
+                }
+                let data = cur.read_bytes(SMALL_CHUNK_SIZE)?;
+                if !is_all_zero(data) {
+                    let mut boxed = Box::new([0u8; SMALL_CHUNK_SIZE]);
+                    boxed.copy_from_slice(data);
+                    chunks[idx] = Some(Arc::from(boxed));
+                }
+            }
+            let zero_count = chunks.iter().filter(|c| c.is_none()).count();
+            MemorySnapshot::SmallCowChunks {
+                wasm_page_count,
+                chunks: Arc::from(chunks),
+                reused_or_zero_chunks: zero_count,
+            }
+        } else {
+            let subs_per_page = WASM_PAGE_SIZE / SMALL_CHUNK_SIZE;
+            let mut pages_buf: Vec<Option<Box<[u8; WASM_PAGE_SIZE]>>> =
+                (0..wasm_page_count as usize).map(|_| None).collect();
+            for _ in 0..non_zero_count {
+                let idx = cur.read_u32()? as usize;
+                if idx >= total_4k_chunks {
+                    return Err(SongBoxError::ProtocolError(
+                        "snapshot 4k chunk index out of range".into(),
+                    ));
+                }
+                let data = cur.read_bytes(SMALL_CHUNK_SIZE)?;
+                let p_idx = idx / subs_per_page;
+                let s_off = (idx % subs_per_page) * SMALL_CHUNK_SIZE;
+                let page = pages_buf[p_idx].get_or_insert_with(|| Box::new([0u8; WASM_PAGE_SIZE]));
+                page[s_off..s_off + SMALL_CHUNK_SIZE].copy_from_slice(data);
+            }
+            let pages: Vec<Option<Arc<[u8; WASM_PAGE_SIZE]>>> = pages_buf
+                .into_iter()
+                .map(|opt| opt.map(Arc::from))
+                .collect();
+            MemorySnapshot::LargeCowPages {
+                wasm_page_count,
+                pages: Arc::from(pages),
+                reused_pages_from_parent: 0,
+            }
+        };
+
+        let global_count = cur.read_u16()? as usize;
+        let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::with_capacity(global_count);
+        for _ in 0..global_count {
+            let tag = cur.read_u8()?;
+            let gv = match tag {
+                1 => GlobalValue::I32(cur.read_u32()? as i32),
+                2 => GlobalValue::I64(cur.read_u64()? as i64),
+                3 => GlobalValue::F32(cur.read_u32()?),
+                4 => GlobalValue::F64(cur.read_u64()?),
+                _ => {
+                    return Err(SongBoxError::ProtocolError(format!(
+                        "invalid global tag in snapshot: {tag}"
+                    )));
+                }
+            };
+            globals.push(gv);
+        }
+
+        let logical_clock_ms = cur.read_u64()?;
+        let clock_step_delta_ms = cur.read_u64()?;
+        let rng_seed = cur.read_u64()?;
+        let seed_slice = cur.read_bytes(32)?;
+        let seed32: [u8; 32] = seed_slice.try_into().unwrap();
+        let stream = cur.read_u64()?;
+        let word_pos = cur.read_u128()?;
+        let mut rng = ChaCha8Rng::from_seed(seed32);
+        rng.set_stream(stream);
+        rng.set_word_pos(word_pos);
+
+        let memfs_count = cur.read_u32()? as usize;
+        let mut memfs_map: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        let mut memfs_bytes = 0usize;
+        for _ in 0..memfs_count {
+            let k_len = cur.read_u32()? as usize;
+            let k_bytes = cur.read_bytes(k_len)?;
+            let key = std::str::from_utf8(k_bytes)
+                .map_err(|e| SongBoxError::ProtocolError(format!("invalid memfs key utf8: {e}")))?
+                .to_string();
+            let v_len = cur.read_u32()? as usize;
+            let v_bytes = cur.read_bytes(v_len)?;
+            memfs_bytes = memfs_bytes.saturating_add(v_len);
+            if memfs_bytes > policy.max_memfs_bytes {
+                return Err(SongBoxError::ProtocolError(
+                    "snapshot memfs exceeds policy max_memfs_bytes".into(),
+                ));
+            }
+            memfs_map.insert(key, Arc::from(v_bytes.to_vec()));
+        }
+
+        let outbox_count = cur.read_u32()? as usize;
+        if outbox_count > policy.max_outbox_entries {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot outbox exceeds policy max_outbox_entries".into(),
+            ));
+        }
+        let mut outbox = Vec::with_capacity(outbox_count);
+        for _ in 0..outbox_count {
+            let t_len = cur.read_u32()? as usize;
+            let t_bytes = cur.read_bytes(t_len)?;
+            let topic = std::str::from_utf8(t_bytes)
+                .map_err(|e| SongBoxError::ProtocolError(format!("invalid outbox topic utf8: {e}")))?
+                .to_string();
+            let p_len = cur.read_u32()? as usize;
+            let p_bytes = cur.read_bytes(p_len)?;
+            let payload_json = std::str::from_utf8(p_bytes)
+                .map_err(|e| {
+                    SongBoxError::ProtocolError(format!("invalid outbox payload utf8: {e}"))
+                })?
+                .to_string();
+            let logical_ts_ms = cur.read_u64()?;
+            outbox.push(OutboxEvent {
+                topic,
+                payload_json,
+                logical_ts_ms,
+            });
+        }
+        if cur.remaining() != 0 {
+            return Err(SongBoxError::ProtocolError(
+                "unexpected trailing bytes in snapshot payload".into(),
+            ));
+        }
+
+        let host_ctx = HostCtx {
+            logical_clock_ms,
+            clock_step_delta_ms,
+            rng_seed,
+            rng,
+            memfs: Arc::new(memfs_map),
+            memfs_bytes,
+            http_stubs,
+            committed_outbox_cursor: outbox.len(),
+            outbox,
+            policy,
+        };
+
+        Ok(Self {
+            memory,
+            globals,
+            host_ctx,
+            canonical_state_hash: OnceLock::new(),
+            raw_memory_hash: OnceLock::new(),
+        })
+    }
+}
+
+struct ByteCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| SongBoxError::ProtocolError("snapshot length overflow".into()))?;
+        if end > self.data.len() {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot blob truncated".into(),
+            ));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+
+    fn read_u128(&mut self) -> Result<u128> {
+        Ok(u128::from_le_bytes(
+            self.read_bytes(16)?.try_into().unwrap(),
+        ))
     }
 }

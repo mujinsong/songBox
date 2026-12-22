@@ -121,10 +121,9 @@ class SandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> List[StepOutcome]:
-        id_list = [int(i) for i in env_ids]
-        act_list = [self._encode_action(a) for a in actions]
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return self._inner.step_batch(
-            id_list, act_list, transactional, fuel_budget, epoch_deadline_ms
+            id_list, actions, transactional, fuel_budget, epoch_deadline_ms
         )
 
     def snapshot(self, env_id: int) -> int:
@@ -149,7 +148,8 @@ class SandboxPool:
         return str(self._inner.state_hash(int(env_id)))
 
     def state_hash_batch(self, env_ids: Sequence[int]) -> List[str]:
-        return list(self._inner.state_hash_batch([int(i) for i in env_ids]))
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
+        return list(self._inner.state_hash_batch(id_list))
 
     def memory_hash(self, env_id: int) -> str:
         return str(self._inner.memory_hash(int(env_id)))
@@ -158,7 +158,8 @@ class SandboxPool:
         return self._inner.evaluate(int(env_id))
 
     def evaluate_batch(self, env_ids: Sequence[int]) -> List[EvalOutcome]:
-        return self._inner.evaluate_batch([int(i) for i in env_ids])
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
+        return self._inner.evaluate_batch(id_list)
 
     def register_http_stub(
         self, endpoint: str, query: str | Dict[str, Any], response: str | Dict[str, Any]
@@ -198,10 +199,17 @@ class SandboxPool:
         return bool(self._inner.remove_env(int(env_id)))
 
     def remove_envs(self, env_ids: Sequence[int]) -> int:
-        return int(self._inner.remove_envs([int(i) for i in env_ids]))
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
+        return int(self._inner.remove_envs(id_list))
 
     def remove_snapshot(self, snapshot_id: int) -> bool:
         return bool(self._inner.remove_snapshot(int(snapshot_id)))
+
+    def export_snapshot(self, snapshot_id: int) -> bytes:
+        return bytes(self._inner.export_snapshot(int(snapshot_id)))
+
+    def import_snapshot(self, blob: bytes) -> int:
+        return int(self._inner.import_snapshot(bytes(blob)))
 
     def handle_mcp_rpc(
         self,

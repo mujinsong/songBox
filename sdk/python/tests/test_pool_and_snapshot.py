@@ -105,3 +105,73 @@ def test_small_cow_4kb_zero_dedup_and_state_hash_batch(pool):
     assert batch_hashes[0] == pool.state_hash(e0)
     assert len(batch_hashes[0]) == 64
 
+
+def test_cross_pool_snapshot_export_import_bitwise_continuation_and_tamper_check(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_a", num_workers=2)
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        {"risk_tier": "low", "note": "portable"},
+    )
+    [e0] = pool.create_envs(1, base_seed=4242)
+    pool.step_transactional(
+        e0, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    pool.step_transactional(
+        e0, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    pool.step_transactional(
+        e0, {"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}}
+    )
+    pool.step_transactional(
+        e0, {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}}
+    )
+
+    snap = pool.snapshot(e0)
+    blob = pool.export_snapshot(snap)
+    assert len(blob) < 48 * 1024  # sparse zero-suppressed < 48 KiB vs 128 KiB logical memory
+
+    pool2 = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_b", num_workers=2)
+    snap2 = pool2.import_snapshot(blob)
+    env1 = pool.fork(snap)
+    env2 = pool2.fork(snap2)
+
+    assert pool.state_hash(env1) == pool2.state_hash(env2)
+    assert pool.read_memfs(env1, "/audit/ACC-1001.log") == pool2.read_memfs(
+        env2, "/audit/ACC-1001.log"
+    )
+    assert pool.drain_outbox(env1) == pool2.drain_outbox(env2)
+
+    # Verify ChaCha8Rng stream state continues identically across pools!
+    otp1 = pool.step_transactional(
+        env1, {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}}
+    )
+    otp2 = pool2.step_transactional(
+        env2, {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}}
+    )
+    assert otp1.response["data"]["otp_code"] == otp2.response["data"]["otp_code"]
+    assert pool.state_hash(env1) == pool2.state_hash(env2)
+
+    # Flip 1 byte and confirm BLAKE3 integrity check rejects corrupted blob.
+    tampered = bytearray(blob)
+    tampered[len(tampered) // 2] ^= 0x55
+    with pytest.raises(RuntimeError):
+        pool2.import_snapshot(bytes(tampered))
+
+
+def test_readonly_evaluate_and_state_hash_preserve_worker_pin(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_pin", num_workers=2)
+    [e0] = pool.create_envs(1, base_seed=33)
+    pool.step_transactional(
+        e0, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    hits0 = pool.telemetry_snapshot()["worker_hot_hits"]
+    _ = pool.state_hash(e0)
+    _ = pool.evaluate(e0)
+    _ = pool.evaluate(e0)
+    pool.step_transactional(
+        e0, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+    )
+    hits1 = pool.telemetry_snapshot()["worker_hot_hits"]
+    assert hits1 >= hits0 + 4
+

@@ -73,6 +73,15 @@ int64_t songbox_remove_envs(SongBoxPool* pool, const char* env_ids_json);
 /* Removes one snapshot. Returns 1 if removed, 0 if not found, -1 on error. */
 int32_t songbox_remove_snapshot(SongBoxPool* pool, uint64_t snapshot_id);
 
+/* Exports a sparse zero-suppressed SBSN v1 snapshot blob (free with songbox_bytes_free). */
+uint8_t* songbox_export_snapshot(SongBoxPool* pool, uint64_t snapshot_id, size_t* out_len);
+
+/* Frees a byte buffer returned by songbox_export_snapshot. */
+void songbox_bytes_free(uint8_t* ptr, size_t len);
+
+/* Imports and verifies an SBSN v1 snapshot blob; returns new snapshot ID (0 on error). */
+uint64_t songbox_import_snapshot(SongBoxPool* pool, const uint8_t* data, size_t len);
+
 /* Exports MCP tool list JSON from a SKILL.md directory. */
 char* songbox_export_mcp_tools(const char* skill_dir);
 

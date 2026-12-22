@@ -80,7 +80,7 @@ class NativeSandboxPool:
     def step_batch(
         self,
         env_ids: List[int],
-        actions: List[str],
+        actions: Any,
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
@@ -115,6 +115,8 @@ class NativeSandboxPool:
     def remove_env(self, env_id: int) -> bool: ...
     def remove_envs(self, env_ids: List[int]) -> int: ...
     def remove_snapshot(self, snapshot_id: int) -> bool: ...
+    def export_snapshot(self, snapshot_id: int) -> bytes: ...
+    def import_snapshot(self, blob: bytes) -> int: ...
     def handle_mcp_rpc(
         self,
         skill_dir: str,

@@ -29,9 +29,9 @@
   从而在 `vm.overcommit_memory = 0` 的默认 Linux 内核限制下安全运行池化分配器，避免 `ENOMEM`。
 - **热页常驻、64 分片表、无锁亲和调度与 1-Call MMIO 快路径**：
   - `envs` 拆分为 **64 分片** `RwLock<HashMap<...>>`（`(env_id as usize) & 63`），`snapshots` 拆分为 **16 分片**（`(snap_id as usize) & 15`）；`create_envs`、`fork_n` 与 `remove_envs` 均先按分片分桶再按序加锁批量操作，`remove_snapshot` 支持多轮 RL 扁平内存回收。
-  - `WorkerPoolQueue` 使用 `slot_busy: Box<[AtomicBool]>` + `waiters: AtomicUsize` + `SeqCst` fence/Condvar 兜底：优先尝试当前 `rayon::current_thread_index() % n` 无锁借用，再从 `preferred_env_id % n` 环形扫描；`step_batch` 单元素路径直接内联执行，避免 Rayon 唤醒抖动。
+  - `WorkerPoolQueue` 使用 `slot_busy: Box<[AtomicBool]>` + `slot_pinned_env: Box<[AtomicU64]>` + `waiters: AtomicUsize` + `SeqCst` fence/Condvar 兜底：优先命中已绑定 `preferred_env_id` 的空闲热槽位，再尝试当前 `rayon::current_thread_index() % n` 无锁借用，最后从 `preferred_env_id % n` 环形扫描；`step_batch` 单元素直接内联执行，并泛型化为 `S: AsRef<str> + Sync` 配合 PyO3 `PyString::to_cow()` 指针去重与 `AbiCodec::encode_json_str` 的 `Cow<'_, [u8]>` 零分配直传。
   - `HotWorker` 实例化时探测 `guest_alloc(8) == IN_BUF_BASE (0x0040)`：命中 SongBox 静态 MMIO 协议且载荷 `<= 16,320 B` 时，宿主直接写入 `0x0040` 并将 `guest_alloc + guest_step + guest_free` 3 次跨边界调用压缩为 **1 次 Wasm 调用**；Guest 侧 `write_bytes_prefix_to_mem` 与 `read_bytes_from_mem` 采用 **4 字节字对齐 `mem_store32`/`mem_load32` 展开循环**。
-  - `evaluate()` 在单次 `HotWorker` 借用内融合 `guest_verify` + 按需 `guest_canonical_state`，非 Trap 返回后调用 `invalidate_heap_pin()` 仅失效堆区指针并保留 `0x0000..0x10000` 全零 MMIO 前缀指针（`ZERO_CHUNK_4K` / `ZERO_PAGE_64K`），减半后续恢复拷贝量。
+  - `evaluate()` 与 `state_hash()` 在单次 `HotWorker` 借用内执行只读调用后，通过 `repin_after_readonly()` 仅修补脏堆块并恢复 Globals / 最小 `HostCtx` 字段（保留 `(env_id, generation)` 绑定与 `0x0000..0x10000` `ZERO_PTR_SENTINEL` 前缀，避免只读检查驱逐热槽位）。
   - 配合 `loaded_small_ptrs` / `loaded_page_ptrs` 跳过未变块拷贝，并以 `zero_dirty_mmio()` 仅清零控制头与本步触碰的输入/输出区（仅在触发宿主总线回调时才擦除 `0x4000..0x8000`），规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与整页 `memset` 开销。
 - **零双层 JSON 的原生 PyO3 对象与 GIL 释放**：`crates/songbox-py/src/lib.rs` 直接暴露 `#[pyclass]` 的 `StepOutcome` / `EvalOutcome`（`.response` / `.report` 通过 `OnceLock<Py<PyAny>>` 按需惰性解析），并在 `reset_batch`、`step_batch`、`fork_n`、`state_hash_batch`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)` 交由 Rust Rayon 线程池多核并行执行。
 
@@ -40,11 +40,12 @@
 - **锁定 `--target wasm` 连续线性内存后端**：MoonBit 在该后端采用编译期 **Perceus 精确引用计数**，无后台追踪式 GC 线程，堆状态紧凑驻留在连续线性内存中，轮次边界调用栈自然归零。
 - **自动导出全部未导出可变 Globals**：编译器通常将影子栈指针与分配器游标存放在未导出的可变 Wasm `Global` 中；`instrument_mutable_globals()` 在编译前利用 `wasmparser` + `wasm-encoder` 扫描 `ImportSection`、`GlobalSection` 与 `ExportSection`，将缺失导出的可变全局变量自动补充为 `__songbox_mut_global_{idx}`，确保快照与恢复 **100% 一致**（`finrisk_env.wasm` 共自动捕获 8 个可变 Globals）。
 - **原子“三元组快照”契约 (`TripletSnapshot`)**：
-  1. `MemorySnapshot`（自适应 4 KiB / 64 KiB 分层写时复制 + 前导零直跳）：
-     - `SmallCowChunks`（`<= 256 KiB`）：按 **4 KiB 子页**切片；当确认静态 MMIO 协议清零完毕时，`capture_with_zero_prefix(..., 0x10000)` 直接将前 16 个块绑定至全局单例 `ZERO_CHUNK_4K`（跳过 `is_all_zero` 全量扫描），未变更的静态/堆块与父快照共享 `Arc<[u8; 4096]>` 指针。
-     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，同样支持前导零页直跳，并与 `ZERO_PAGE_64K` 和父快照比对后复用 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
+  1. `MemorySnapshot`（`Option<Arc>` 无锁零块 CoW + 前导零直跳）：
+     - `SmallCowChunks`（`<= 256 KiB`）：按 **4 KiB 子页**切片，全零块统一存为 `None`（消除跨核全局零 `Arc` 原子引用计数争用；热槽位以 `ZERO_PTR_SENTINEL = 1` 标记常驻全零区），未变更的静态/堆块与父快照共享 `Some(Arc<[u8; 4096]>)`。
+     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，全零页同样存为 `None`，与父快照比对后复用 `Some(Arc<[u8; 65536]>)` 指针实现零拷贝写时复制。
   2. `globals`：全部可变 Wasm Globals 镜像值（`I32` / `I64` / `F32` / `F64`）。
-  3. `HostCtx`：宿主侧逻辑时钟、`ChaCha8Rng` 随机流内部状态、`Arc<BTreeMap>` CoW 虚拟文件系统、语义 HTTP 桩及事务 Outbox 游标。
+  3. `HostCtx`：宿主侧逻辑时钟、`ChaCha8Rng` 随机流内部状态、`Arc<BTreeMap>` CoW 虚拟文件系统（$O(1)$ `memfs_bytes` 配额跟踪）、语义 HTTP 桩及仅对已提交游标参与哈希的事务 Outbox（非零状态返回时自动截断未提交 Outbox）。
+- **分布式稀疏二进制快照 (`SBSN` v1)**：`TripletSnapshot::to_sparse_bytes()` / `from_sparse_bytes()` 跳过全部全零 4 KiB 块，编码非零块索引、可变 Globals、精确 `ChaCha8Rng` `(seed, stream, word_pos)`、`MemFS` 与已提交 `Outbox`，尾部附 **32 字节 BLAKE3 完整性校验**；跨池导入时强校验魔数、版本、校验和、`max_memory_bytes`、`exported_mut_globals` 数量与策略配额，并暴露于 Python `export_snapshot`/`import_snapshot` 与 C-ABI/Go `ExportSnapshot`/`ImportSnapshot`（`40.31 KB`，导出 `14.32 µs` / 导入 `16.34 µs` p50）。
 - **按需惰性 $O(1)$ 状态去重与二进制 `SBFK` v1 编码**：`guest_canonical_state()` 通过 `Buffer` 输出定长前缀分帧二进制（头 `"SBFK" + v1`，`write_int_le` / `write_int64_le` / `write_string_utf16le`），彻底消除 `Json` AST 堆分配与浮点转十进制开销（`canonical_state_json()` 保留用于调试与纯单元测试）。`TripletSnapshot` 使用 `OnceLock<[u8; 32]>` 惰性缓存 `canonical_state_hash` 与 `raw_memory_hash`（默认 `eager_state_hash = false`），冷态批量 `state_hash_batch()` 实测 **206k hashes/s**，缓存态读取达 **1.06M hashes/s**；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
 
 ### 2.3 确定性虚拟宿主总线与同内存双层判题

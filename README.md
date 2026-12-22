@@ -30,9 +30,9 @@ flowchart TB
 
     subgraph L2["Layer 2: 运行时管控内核 (crates/songbox-core)"]
         AOT["AotCacheManager<br/>可变 Globals 自动导出 + .cwasm mmap"]
-        POOL["锁自由亲和 HotWorker 池<br/>64分片 EnvTable · 1-Call MMIO · 单租用 Verify · 批量回收"]
-        SNAP["TripletSnapshot 引擎<br/>4KiB/64KiB 分层 CoW · 前缀指针保留 · 二进制 BLAKE3"]
-        BUS["确定性虚拟宿主总线<br/>逻辑时钟 · ChaCha8Rng · CoWMemFS · 语义 HTTP 桩 · Outbox"]
+        POOL["锁自由亲和 HotWorker 池<br/>64分片 · 槽位亲和 · 1-Call MMIO · 只读重钉 · 批量回收"]
+        SNAP["TripletSnapshot 引擎<br/>Option&lt;Arc&gt; 零原子 CoW · SBSN v1 稀疏快照 · 二进制 BLAKE3"]
+        BUS["确定性虚拟宿主总线<br/>逻辑时钟 · ChaCha8Rng · CoWMemFS(O(1)配额) · 语义 HTTP 桩 · Outbox"]
         GUARD["资源熔断与可观测性<br/>Fuel · 1ms Epoch · StoreLimits · VecDeque 轨迹环 / OTel"]
         CM["CodeMode / MCP Bridge<br/>Schema→.mbti · 诊断蒸馏 · SkillPackage 缓存 · 池化 JIT"]
     end
@@ -60,39 +60,40 @@ flowchart TB
 
 ## 五大核心技术破局
 
-1. **高密度吞吐底座**：将业务状态机编译为轻量 `.cwasm`（523.98 KB）并通过 `mmap` 共享只读代码页；将 64 位 Wasm 默认 4 GiB 虚拟地址预留收敛至 `2 MiB`；使用 64 分片 `envs` / 16 分片 `snapshots` 表（支持分桶 `remove_envs` / `remove_snapshot` 扁平内存回收）、无锁 `AtomicBool` 线程本地 `HotWorker` 借用、**1-Call 静态 MMIO 输入快路径**与 Guest **4 字节字对齐 `mem_load32`/`mem_store32` MMIO 搬运**，并通过 Python 原生 PyO3 `StepOutcome`/`EvalOutcome` 与 `py.allow_threads` 消除双层 JSON 序列化与 GIL 竞争（附 PEP 561 `py.typed` 与 `_native.pyi` 完整类型存根）。
-2. **微秒级三元组快照与 4 KiB / 64 KiB 分层 CoW 分叉**：锁定 MoonBit `--target wasm`（编译期 Perceus 引用计数连续线性内存）；自动导出模块内全部未导出的可变 Globals；原子捕获 `(Linear Memory, Mutable Globals, HostCtx)`；`<= 256 KiB` 走 **4 KiB 子页 CoW**（前导 `0x0000..0x10000` 零区直跳 `ZERO_CHUNK_4K` + 父子未变块 `Arc` 共享），`> 256 KiB` 走 **64 KiB 页级 CoW**；`guest_canonical_state()` 升级为**零 JSON AST 二进制 `Buffer` 编码（`SBFK` v1）**，冷态批量 `state_hash_batch` 达 **206k hashes/s**，缓存态 `OnceLock` 读取达 **1.06M hashes/s**。
-3. **确定性总线与单租用融合判题**：Core Wasm 默认零隐式权限，全部时间、随机流、虚拟文件系统、语义 HTTP 桩（自动剥离 `request_id` 等瞬态字段）与 Outbox 均由宿主显式注入；`ComplianceDFA` 与业务状态机编译进同一份线性内存，随分叉同步、违规立即短路剪枝；`evaluate()` 在**单次 Worker 借用**内融合 `guest_verify` + 按需 `guest_canonical_state`，并通过 `invalidate_heap_pin()` 保留 `0x0000..0x10000` 全零前缀指针，减半后续恢复拷贝量。
-4. **Code Mode 静态自愈与池化 JIT 晋升**：`Schema → .mbti` 极简契约注入、常驻预热 `moon check --target wasm --output-json` 报错蒸馏（支持模糊符号纠错、类型不匹配、`match` 漏分支与未处理 `raise` 受检错误）、快照兜底原子执行、以及池化 Wasmtime + 缓存 `Linker` + 1ms `EpochTicker` 护航的 `.cwasm` JIT 晋升缓存（命中后个位数微秒级 `p50`）。
-5. **细粒度多租户熔断、MCP 缓存与 RL/Go 全量对齐**：Fuel + 1ms Epoch + `StoreLimits` 三重硬熔断；`VecDeque` $O(1)$ 轨迹环形缓冲区 + OTel；`SandboxPool::handle_mcp_rpc` 缓存解析后的 `Arc<SkillPackage>` 消除每请求读盘；Python 内置 `GRPOGroupRunner`（含 `cleanup_branches=True`）与 Gymnasium/veRL 风格 `VectorSandboxEnv`；C-ABI 与 Go SDK 全量对齐 `ForkN` / `EvaluateBatch` / `RegisterHTTPStub` / `SnapshotStats` / `RemoveEnv(s)` / `RemoveSnapshot`。
+1. **高密度吞吐底座**：将业务状态机编译为轻量 `.cwasm`（523.98 KB）并通过 `mmap` 共享只读代码页；收敛 64 位 Wasm 默认 4 GiB 虚拟地址预留至 `2 MiB`；使用 64 分片 `envs` / 16 分片 `snapshots` 表（支持分桶 `remove_envs` / `remove_snapshot`）、锁自由 `slot_pinned_env` 槽位亲和、`Cow<'_, [u8]>` 零拷贝 JSON ABI 编码、**1-Call 静态 MMIO 快路径**、PyO3 `PyString` 指针去重，以及 Guest **4 字节字对齐 `mem_load32`/`mem_store32` MMIO 搬运**（附 PEP 561 `py.typed` 与 `_native.pyi` 完整类型存根）。
+2. **微秒级无锁零块 CoW 与 `SBSN` v1 稀疏分布式快照**：锁定 MoonBit `--target wasm`（编译期 Perceus 引用计数连续线性内存）；`MemorySnapshot` 用 `None` 表示全零 4 KiB / 64 KiB 块（彻底消除跨核全局零 `Arc` 原子引用计数争用）；`guest_canonical_state()` 输出零 `Json` AST 的二进制 `SBFK` v1；新增带 **BLAKE3 完整性校验的 `SBSN` v1 稀疏二进制导出/导入**（`export_snapshot` / `import_snapshot`，`40.31 KB` 导出 `14.32 µs` / 导入 `16.34 µs`，含 `ChaCha8Rng` 流位置跨池精确续跑）。
+3. **确定性总线与只读重钉 (`repin_after_readonly`)**：Core Wasm 默认零隐式权限，全部时间、随机流、`MemFS`（$O(1)$ 字节配额跟踪）、语义 HTTP 桩与仅哈希已提交游标的 Outbox 均由宿主显式注入（非零状态自动回滚未提交 Outbox）；`evaluate()` 与 `state_hash()` 结束后仅修补脏堆块并保留 `(env_id, generation)` 热槽位绑定，避免只读检查驱逐热 Worker。
+4. **Code Mode 静态自愈与池化 JIT 晋升**：`Schema → .mbti` 极简契约注入、常驻预热 `moon check --target wasm --output-json` 报错蒸馏（模糊符号纠错、类型不匹配、`match` 漏分支、未处理 `raise` 受检错误）、快照兜底原子执行、以及池化 Wasmtime + 缓存 `Linker` + 1ms `EpochTicker` 护航的 `.cwasm` JIT 晋升缓存（命中后 **`6.0 µs` `p50`**）。
+5. **细粒度多租户熔断、MCP 缓存与 RL/Go 全量对齐**：Fuel + 1ms Epoch + `StoreLimits` 三重硬熔断；`VecDeque` $O(1)$ 轨迹环形缓冲区 + OTel；`SandboxPool::handle_mcp_rpc` 缓存解析后的 `Arc<SkillPackage>`；Python 内置 `GRPOGroupRunner`（含 `cleanup_branches=True`）与 Gymnasium/veRL 风格 `VectorSandboxEnv`；C-ABI 与 Go SDK 全量对齐 `ForkN` / `EvaluateBatch` / `RegisterHTTPStub` / `SnapshotStats` / `RemoveEnv(s)` / `RemoveSnapshot` / `ExportSnapshot` / `ImportSnapshot`。
 
 ## 实测基准（10,000 并发环境，2 vCPU）
 
 完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **96.41 KB** / `.cwasm` **523.98 KB**）。
 
-| 指标 | SongBox (优化后实测, 2 vCPU) | Python MP + Pickle (实测, 16 `spawn` 进程) | Docker 容器 (参考值) |
+| 指标 | SongBox (优化后实测, 2 vCPU, 8 slots) | Python MP + Pickle (实测, 16 `spawn` 进程) | Docker 容器 (参考值) |
 | --- | ---: | ---: | ---: |
-| **10,000 并发环境总内存** | **157.8 MB (0.154 GB)** | 201.6 GB (按实测外推) | 390.6 GB |
-| **单环境物理内存** | **16.16 KB (活跃) / 0.82 KB (空闲)** | 20.64 MB / 进程 | 40.0 MB / 容器 |
-| **16 GB 节点预估并发上限** | **1,038,296** | 793 | 409 |
-| **10,000 环境创建耗时** | **9.51 ms** | N/A | N/A |
-| **5 轮 50,000 步全量 Rollout** | **0.967 s（51,699.4 steps/s，p50 33 µs）** | OOM | OOM |
-| **热常驻吞吐** | **46,522.3 steps/s** | 14,919.5 steps/s | 350 steps/s |
-| **单次快照分叉 (p50 / p99)** | **0.74 µs / 1.37 µs** | 97.07 µs / 570.35 µs | 150,000 µs / 350,000 µs |
-| **GRPO 批量分叉 (8,000 分支)** | **6.86 ms (0.857 µs/分支)** | N/A | N/A |
-| **BLAKE3 `state_hash()` 读取** | **1,063,745 hashes/s 缓存 / 206,051 hashes/s 冷批量（Turn-4 去重率 99.98%）** | N/A | N/A |
+| **10,000 并发环境总内存** | **151.4 MB (0.148 GB)** | 204.3 GB (按实测外推) | 390.6 GB |
+| **单环境物理内存** | **15.51 KB (活跃) / 0.83 KB (空闲)** | 20.92 MB / 进程 | 40.0 MB / 容器 |
+| **16 GB 节点预估并发上限** | **1,081,982** | 783 | 409 |
+| **10,000 环境创建耗时** | **8.53 ms** | N/A | N/A |
+| **5 轮 50,000 步全量 Rollout** | **0.947 s（52,793.0 steps/s，p50 32 µs）** | OOM | OOM |
+| **热常驻吞吐** | **30,222.8 steps/s**（含 2-vCPU 波动；前次 39,735.9） | 11,171.2 steps/s | 350 steps/s |
+| **单次快照分叉 (p50 / p99)** | **1.05 µs / 1.65 µs** | 106.52 µs / 154.08 µs | 150,000 µs / 350,000 µs |
+| **GRPO 批量分叉 (8,000 分支)** | **9.72 ms (1.215 µs/分支)** | N/A | N/A |
+| **稀疏快照 `SBSN` v1 导出 / 导入** | **40.31 KB**（`14.32 µs` / `16.34 µs` p50） | N/A | N/A |
+| **BLAKE3 `state_hash()` 读取** | **708,153 hashes/s 缓存 / 157,128 hashes/s 冷批量（Turn-4 去重率 99.98%）** | N/A | N/A |
 | **ComplianceDFA 早剪枝节省** | **31.25% 步数（300/800 违规分支 Turn 1 即剪枝）** | N/A | N/A |
-| **同内存判题耗时 (冷 p50 / p99)** | **39.0 µs / 55.0 µs**（热 p50 57.0 µs） | 81.07 µs (IPC p50) | 1,200 µs |
-| **Code Mode JIT 缓存执行 (p50 / p99)** | **9.0 µs / 18.0 µs**（冷编译 146.2 ms） | N/A | N/A |
+| **同内存判题耗时 (热 / 冷 p50)** | **44.0 µs / 62.0 µs**（前次 38.0 / 41.0 µs） | 88.24 µs (IPC p50) | 1,200 µs |
+| **Code Mode JIT 缓存执行 (p50 / p99)** | **6.0 µs / 22.0 µs**（冷编译 153.4 ms） | N/A | N/A |
 
-### 三轮热路径优化演进对比（同机 2 vCPU）
+### 四轮热路径优化演进对比（同机 2 vCPU）
 
-| 指标 | 初版基线 | Round-1 | Round-2 | **Round-3 (当前)** |
-| --- | ---: | ---: | ---: | ---: |
-| 10,000 环境活跃 RSS | 1,316.2 MB (134.8 KB/env) | 156.5 MB (16.0 KB/env) | 153.9 MB (15.8 KB/env) | **157.8 MB (16.2 KB/env)** |
-| 10k 轮转 Rollout 吞吐 | 5,723.6 steps/s | 51,960.6 steps/s | 57,959.8 steps/s | **51,699.4 steps/s** |
-| 冷态 `evaluate()` p50 / p99 | 167.0 µs / — | 41.0 µs / — | 41.0 µs / 75.0 µs | **39.0 µs / 55.0 µs** |
-| 冷态二进制 `state_hash_batch` | — | — | — | **206,051 hashes/s** |
+| 指标 | 初版基线 | Round-1 | Round-2 | Round-3 | **Round-4 (当前)** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10,000 环境活跃 RSS | 1,316.2 MB | 156.5 MB | 153.9 MB | 157.8 MB | **151.4 MB (15.5 KB/env)** |
+| 10k 轮转 Rollout 吞吐 | 5,723.6 steps/s | 51,960.6 steps/s | 57,959.8 steps/s | 51,699.4 steps/s | **52,793.0 steps/s** |
+| 分布式 `SBSN` v1 稀疏快照 | — | — | — | — | **40.31 KB (14.3 / 16.3 µs)** |
+| Code Mode JIT 缓存 `p50` | — | — | 6.0 µs | 9.0 µs | **6.0 µs** |
 
 ## 仓库目录结构
 
@@ -137,7 +138,7 @@ source ./activate_env.sh
 # 优化并构建 MoonBit Wasm、Rust 内核，打包 dist/songbox-0.1.0-py3-none-any.whl
 make wheel
 
-# 运行全部四套测试（MoonBit 6/6 + Rust 3/3 + Python 16/16 + Go PASS）
+# 运行全部四套测试（MoonBit 6/6 + Rust 3/3 + Python 18/18 + Go PASS）
 make test
 
 # 运行 GRPO 组采样 + 合规早剪枝 + Code Mode 自愈端到端演示

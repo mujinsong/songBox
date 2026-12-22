@@ -148,6 +148,7 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
 | **Rollout Throughput (10k rotating swap)** | **{sb["steps_per_sec"]:,.1f} steps/s** | OOM on 16 GB node | OOM on 16 GB node |
 | **Snapshot + Fork Latency (p50 / p99)** | **{sb["fork_single_p50_us"]:.2f} / {sb["fork_single_p99_us"]:.2f} us** | {py["pickle_ipc_fork_p50_us"]:.1f} / {py["pickle_ipc_fork_p99_us"]:.1f} us | 150,000 / 350,000 us |
 | **GRPO Batch Fork (8,000 branches)** | **{sb["grpo_fork_8000_ms"]:.2f} ms ({sb["grpo_fork_avg_us"]:.3f} us/branch)** | N/A | N/A |
+| **Sparse Snapshot Wire (`SBSN` v1)** | **{sb.get("snapshot_export_kb", 0.0):.2f} KB** (export `{sb.get("snapshot_export_p50_us", 0.0):.1f} us` / import `{sb.get("snapshot_import_p50_us", 0.0):.1f} us`) | N/A | N/A |
 | **Verifier Latency (hot / cold p50)** | **{sb["verify_hot_p50_us"]:.2f} / {sb["verify_cold_p50_us"]:.2f} us** | {py["external_verify_p50_us"]:.2f} us (IPC p50) | 1,200 us |
 | **Code Mode JIT Cached Exec (p50 / p99)** | **{sb.get("codemode_jit_p50_us", 0.0):.1f} / {sb.get("codemode_jit_p99_us", 0.0):.1f} us** (cold `{sb.get("codemode_cold_compile_ms", 0.0):.1f} ms`) | N/A | N/A |
 

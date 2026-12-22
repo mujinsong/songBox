@@ -349,6 +349,29 @@ func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
 	return rc == 1, nil
 }
 
+// ExportSnapshot serializes a snapshot as a sparse zero-suppressed SBSN v1 binary blob.
+func (p *Pool) ExportSnapshot(snapshotID uint64) ([]byte, error) {
+	var outLen C.size_t
+	raw := C.songbox_export_snapshot(p.ptr, C.uint64_t(snapshotID), &outLen)
+	if raw == nil {
+		return nil, lastError()
+	}
+	defer C.songbox_bytes_free(raw, outLen)
+	return C.GoBytes(unsafe.Pointer(raw), C.int(outLen)), nil
+}
+
+// ImportSnapshot validates and imports an SBSN v1 snapshot blob into this pool.
+func (p *Pool) ImportSnapshot(blob []byte) (uint64, error) {
+	if len(blob) == 0 {
+		return 0, errors.New("songbox: empty snapshot blob")
+	}
+	id := uint64(C.songbox_import_snapshot(p.ptr, (*C.uint8_t)(unsafe.Pointer(&blob[0])), C.size_t(len(blob))))
+	if id == 0 {
+		return 0, lastError()
+	}
+	return id, nil
+}
+
 // ExportMCPTools extracts MCP tool definitions from a SKILL.md directory.
 func ExportMCPTools(skillDir string) (string, error) {
 	cDir := C.CString(skillDir)

@@ -153,6 +153,38 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	if err != nil || !snapRemoved {
 		t.Fatalf("RemoveSnapshot failed: removed=%v err=%v", snapRemoved, err)
 	}
+
+	// Verify sparse SBSN v1 ExportSnapshot / ImportSnapshot & tamper rejection.
+	snapExport, err := pool.Snapshot(envs[0])
+	if err != nil {
+		t.Fatalf("Snapshot for export failed: %v", err)
+	}
+	blob, err := pool.ExportSnapshot(snapExport)
+	if err != nil || len(blob) == 0 || len(blob) >= 48*1024 {
+		t.Fatalf("ExportSnapshot failed or not sparse: len=%d err=%v", len(blob), err)
+	}
+	snapImported, err := pool.ImportSnapshot(blob)
+	if err != nil {
+		t.Fatalf("ImportSnapshot failed: %v", err)
+	}
+	importedEnv, err := pool.Fork(snapImported, nil)
+	if err != nil {
+		t.Fatalf("Fork imported snapshot failed: %v", err)
+	}
+	hOrig, _ := pool.StateHash(envs[0])
+	hImp, _ := pool.StateHash(importedEnv)
+	if hOrig != hImp {
+		t.Fatalf("imported state hash mismatch: %s vs %s", hOrig, hImp)
+	}
+	badBlob := append([]byte(nil), blob...)
+	badBlob[len(badBlob)/2] ^= 0xFF
+	if _, err := pool.ImportSnapshot(badBlob); err == nil {
+		t.Fatalf("expected error importing tampered snapshot blob")
+	}
+	_, _ = pool.RemoveEnv(importedEnv)
+	_, _ = pool.RemoveSnapshot(snapExport)
+	_, _ = pool.RemoveSnapshot(snapImported)
+
 	metricsRaw, err := pool.MetricsJSON()
 	if err != nil {
 		t.Fatalf("MetricsJSON failed: %v", err)

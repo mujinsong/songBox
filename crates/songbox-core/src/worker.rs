@@ -573,7 +573,7 @@ impl HotWorker {
 
     /// Invalidates heap pinning after a non-trapping read-only scratch call (`guest_verify` /
     /// `guest_canonical_state`) while preserving the known-zero `0x0000..0x10000` MMIO prefix
-    /// pointers so the next restore skips copying the zero MMIO page.
+    /// sentinel (`ZERO_PTR_SENTINEL`) so the next restore skips copying the zero MMIO page.
     pub fn invalidate_heap_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
@@ -589,9 +589,8 @@ impl HotWorker {
                 self.loaded_page_ptrs.clear();
                 self.loaded_small_ptrs.clear();
                 self.loaded_small_ptrs.resize(total_chunks, 0);
-                let zptr = crate::snapshot::zero_chunk_4k_ptr();
                 for slot in &mut self.loaded_small_ptrs[..zero_chunks] {
-                    *slot = zptr;
+                    *slot = crate::snapshot::ZERO_PTR_SENTINEL;
                 }
             } else {
                 let total_pages = mem_len / crate::snapshot::WASM_PAGE_SIZE;
@@ -600,15 +599,52 @@ impl HotWorker {
                 self.loaded_small_ptrs.clear();
                 self.loaded_page_ptrs.clear();
                 self.loaded_page_ptrs.resize(total_pages, 0);
-                let zptr = crate::snapshot::zero_page_64k_ptr();
                 for slot in &mut self.loaded_page_ptrs[..zero_pages] {
-                    *slot = zptr;
+                    *slot = crate::snapshot::ZERO_PTR_SENTINEL;
                 }
             }
             self.dirty_high_water = mem_len;
         } else {
             self.invalidate_pin();
         }
+    }
+
+    /// Repairs only dirty heap chunks/pages after a non-trapping read-only scratch call and
+    /// restores globals + minimal `HostCtx` fields so this worker stays pinned to `(env_id, generation)`.
+    pub fn repin_after_readonly(&mut self, env_id: u64, generation: u64, snap: &TripletSnapshot) {
+        let target_bytes = snap.memory.total_logical_bytes();
+        if self.memory.data_size(&self.store) != target_bytes {
+            self.invalidate_pin();
+            return;
+        }
+        let clean_prefix = if self.uses_static_mmio_in_buf {
+            MMIO_SCRATCH_END.min(target_bytes)
+        } else {
+            0
+        };
+        if clean_prefix > 0 {
+            debug_assert!(self.memory.data(&self.store)[..clean_prefix]
+                .iter()
+                .all(|&b| b == 0));
+        }
+        snap.memory
+            .repair_dirty_tail(self.memory.data_mut(&mut self.store), clean_prefix);
+        for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
+            let _ = g_handle.set(&mut self.store, g_val.to_val());
+        }
+        let data = self.store.data_mut();
+        if data.bus_touched {
+            data.host_ctx = snap.host_ctx.clone();
+            data.bus_touched = false;
+        } else {
+            data.host_ctx.logical_clock_ms = snap.host_ctx.logical_clock_ms;
+            data.host_ctx.rng = snap.host_ctx.rng.clone();
+        }
+        snap.memory
+            .populate_loaded_ptrs(&mut self.loaded_small_ptrs, &mut self.loaded_page_ptrs);
+        self.dirty_high_water = target_bytes;
+        self.pinned_env_id = Some(env_id);
+        self.pinned_generation = generation;
     }
 
     fn read_mmio_output(&self) -> (i32, String, bool, usize, usize) {
@@ -692,6 +728,26 @@ impl HotWorker {
         }
     }
 
+    /// Computes canonical guest state bytes and repairs any scratch heap diffs in place so
+    /// this worker remains hot-pinned to `(env_id, generation)`.
+    pub fn compute_canonical_and_repin(
+        &mut self,
+        env_id: u64,
+        generation: u64,
+        snap: &TripletSnapshot,
+    ) -> Vec<u8> {
+        match self.read_canonical_guest_state() {
+            Some(bytes) => {
+                self.repin_after_readonly(env_id, generation, snap);
+                bytes
+            }
+            None => {
+                self.invalidate_pin();
+                Vec::new()
+            }
+        }
+    }
+
     pub fn init_fresh(
         &mut self,
         host_ctx: HostCtx,
@@ -727,6 +783,43 @@ impl HotWorker {
             true,
             eager_state_hash,
         )
+    }
+
+    pub fn call_verify_and_repin(
+        &mut self,
+        env_id: u64,
+        generation: u64,
+        snap: &TripletSnapshot,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+        need_canonical_state: bool,
+    ) -> Result<WorkerExecResult> {
+        let res = self.exec_with_payload(
+            CallKind::Verify,
+            "",
+            fuel_budget,
+            epoch_deadline_ticks,
+            false,
+            false,
+        );
+        match res {
+            Ok(mut exec) if exec.trap_kind.is_none() => {
+                if need_canonical_state {
+                    if let Some(bytes) = self.read_canonical_guest_state() {
+                        exec.canonical_guest_json = Some(bytes);
+                    } else {
+                        self.invalidate_pin();
+                        return Ok(exec);
+                    }
+                }
+                self.repin_after_readonly(env_id, generation, snap);
+                Ok(exec)
+            }
+            other => {
+                self.invalidate_pin();
+                other
+            }
+        }
     }
 
     pub fn call_verify(
@@ -862,8 +955,12 @@ impl HotWorker {
             let _ = self.fn_free.call(&mut self.store, (ptr, len));
         }
         let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
-        if commit_outbox_on_ok && status == 0 {
-            self.store.data_mut().host_ctx.commit_outbox();
+        if commit_outbox_on_ok {
+            if status == 0 {
+                self.store.data_mut().host_ctx.commit_outbox();
+            } else {
+                self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+            }
         }
         self.zero_dirty_mmio(ptr, encoded.len(), out_ptr, out_len);
 

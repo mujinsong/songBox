@@ -640,6 +640,91 @@ pub unsafe extern "C" fn songbox_remove_snapshot(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_export_snapshot(
+    pool: *mut SongBoxPool,
+    snapshot_id: u64,
+    out_len: *mut usize,
+) -> *mut u8 {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        if out_len.is_null() {
+            return Err("null out_len pointer".to_string());
+        }
+        let bytes = (*pool)
+            .0
+            .export_snapshot(snapshot_id)
+            .map_err(|e| e.to_string())?;
+        let boxed = bytes.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *mut u8;
+        *out_len = len;
+        Ok::<_, String>(ptr)
+    }));
+    match res {
+        Ok(Ok(ptr)) => ptr,
+        Ok(Err(e)) => {
+            if !out_len.is_null() {
+                *out_len = 0;
+            }
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            if !out_len.is_null() {
+                *out_len = 0;
+            }
+            set_last_error("panic in songbox_export_snapshot");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_bytes_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_import_snapshot(
+    pool: *mut SongBoxPool,
+    data: *const u8,
+    len: usize,
+) -> u64 {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        if data.is_null() || len == 0 {
+            return Err("null or empty snapshot buffer".to_string());
+        }
+        let slice = std::slice::from_raw_parts(data, len);
+        (*pool)
+            .0
+            .import_snapshot(slice)
+            .map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(id)) => id,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            0
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_import_snapshot");
+            0
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_export_mcp_tools(skill_dir: *const c_char) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {

@@ -128,6 +128,7 @@ pub struct HostCtx {
     pub rng_seed: u64,
     pub rng: ChaCha8Rng,
     pub memfs: Arc<BTreeMap<String, Arc<[u8]>>>,
+    pub memfs_bytes: usize,
     pub http_stubs: Arc<SemanticStubRegistry>,
     pub outbox: Vec<OutboxEvent>,
     pub committed_outbox_cursor: usize,
@@ -148,6 +149,7 @@ impl HostCtx {
             rng_seed,
             rng: ChaCha8Rng::seed_from_u64(rng_seed),
             memfs: Arc::new(BTreeMap::new()),
+            memfs_bytes: 0,
             http_stubs,
             outbox: Vec::new(),
             committed_outbox_cursor: 0,
@@ -183,13 +185,14 @@ impl HostCtx {
         if !self.policy.allow_memfs {
             return false;
         }
-        let existing_bytes: usize = self.memfs.values().map(|v| v.len()).sum();
         let replaced = self.memfs.get(&path).map(|v| v.len()).unwrap_or(0);
-        if existing_bytes - replaced + data.len() > self.policy.max_memfs_bytes {
+        let next_bytes = self.memfs_bytes.saturating_sub(replaced).saturating_add(data.len());
+        if next_bytes > self.policy.max_memfs_bytes {
             return false;
         }
         let map = Arc::make_mut(&mut self.memfs);
         map.insert(path, Arc::from(data));
+        self.memfs_bytes = next_bytes;
         true
     }
 
@@ -244,8 +247,9 @@ impl HostCtx {
             hasher.update(&(v.len() as u64).to_le_bytes());
             hasher.update(v.as_ref());
         }
-        hasher.update(&(self.outbox.len() as u64).to_le_bytes());
-        for ev in &self.outbox {
+        let committed_len = self.committed_outbox_cursor.min(self.outbox.len());
+        hasher.update(&(committed_len as u64).to_le_bytes());
+        for ev in &self.outbox[..committed_len] {
             hasher.update(ev.topic.as_bytes());
             hasher.update(b"|");
             hasher.update(ev.payload_json.as_bytes());

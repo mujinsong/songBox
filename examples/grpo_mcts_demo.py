@@ -95,7 +95,15 @@ def main() -> None:
             f"live_envs_after_cleanup={m_after['live_envs']}, stored_snapshots={m_after['stored_snapshots']}"
         )
 
-        # 2b. VectorSandboxEnv (Gymnasium / veRL-style vectorized adapter)
+        # 2b. Distributed sparse SBSN v1 snapshot export/import
+        demo_snap = pool.snapshot(root_env)
+        blob = pool.export_snapshot(demo_snap)
+        reimported = pool.import_snapshot(blob)
+        pool.remove_snapshot(demo_snap)
+        pool.remove_snapshot(reimported)
+        print(f"      sparse_snapshot_bytes={len(blob)} (vs 131072 logical bytes)")
+
+        # 2c. VectorSandboxEnv (Gymnasium / veRL-style vectorized adapter)
         vec = VectorSandboxEnv(pool, num_envs=2, base_seed=500, max_turns=4)
         _obs, _info = vec.reset()
         _, vec_rewards, vec_term, vec_trunc, _ = vec.step(

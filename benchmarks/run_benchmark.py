@@ -198,7 +198,7 @@ def run_python_mp_baseline(num_workers: int = 16, rounds: int = 100) -> Dict[str
 def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, Any]:
     from songbox import SandboxPool
 
-    num_workers = max(2, min(8, os.cpu_count() or 2))
+    num_workers = max(4, min(8, (os.cpu_count() or 2) * 4))
     rss_before_kb = read_rss_kb()
 
     pool = SandboxPool(
@@ -227,15 +227,15 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     envs_only_mb = max(0.0, (rss_after_10k_kb - rss_after_pool_kb) / 1024.0)
     kb_per_env = (envs_only_mb * 1024.0) / num_envs
 
-    # 2a. Hot-pinned throughput (16 hot envs -> avoids Rayon wakeup dominating 2-item batches)
-    hot_envs = env_ids[:16]
+    # 2a. Hot-pinned throughput (8 resident slots matching num_workers -> 100% pinned hits)
+    hot_envs = env_ids[:num_workers]
     hot_actions = [
         json.dumps({"action": "lookup_customer", "args": {"user_id": "USR-1001"}}),
         json.dumps({"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}),
     ]
     hot_steps = 0
     t_hot = time.perf_counter()
-    for r in range(250):
+    for r in range(500):
         act = hot_actions[r % 2]
         pool.step_batch(hot_envs, [act] * len(hot_envs), transactional=True)
         hot_steps += len(hot_envs)
@@ -287,6 +287,20 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     grpo_branch_ids = pool.fork_n(snap_parent, 8000, branch_seed_offset=5000)
     grpo_fork_ms = (time.perf_counter() - t_grpo) * 1000.0
     grpo_per_fork_us = (grpo_fork_ms * 1000.0) / len(grpo_branch_ids)
+
+    # 3b. Sparse SBSN v1 distributed snapshot export/import latency & wire size
+    export_us: List[float] = []
+    import_us: List[float] = []
+    snap_blob = b""
+    for _ in range(200):
+        et0 = time.perf_counter()
+        snap_blob = pool.export_snapshot(snap_parent)
+        export_us.append((time.perf_counter() - et0) * 1e6)
+        it0 = time.perf_counter()
+        imp_id = pool.import_snapshot(snap_blob)
+        import_us.append((time.perf_counter() - it0) * 1e6)
+        pool.remove_snapshot(imp_id)
+    snapshot_export_kb = len(snap_blob) / 1024.0
 
     # 4. Lazy OnceLock BLAKE3 state_hash(): measure cold binary batch hash + O(1) cached reads
     t_cold_hash = time.perf_counter()
@@ -378,6 +392,9 @@ pub fn skill_run(seed : Int32) -> Int32 {
         "fork_single_p99_us": round(percentile(single_fork_us, 99), 2),
         "grpo_fork_8000_ms": round(grpo_fork_ms, 2),
         "grpo_fork_avg_us": round(grpo_per_fork_us, 3),
+        "snapshot_export_kb": round(snapshot_export_kb, 2),
+        "snapshot_export_p50_us": round(percentile(export_us, 50), 2),
+        "snapshot_import_p50_us": round(percentile(import_us, 50), 2),
         "state_hash_per_sec": round(hashes_per_sec, 1),
         "state_hash_cold_batch_per_sec": round(cold_hashes_per_sec, 1),
         "state_hash_dedup_hit_rate": round(dedup_hit_rate_turn4, 4),

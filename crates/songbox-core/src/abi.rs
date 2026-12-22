@@ -36,14 +36,17 @@ impl Default for AbiCodec {
 }
 
 impl AbiCodec {
-    pub fn encode_json_str(&self, json_str: &str) -> Vec<u8> {
+    pub fn encode_json_str<'a>(&self, json_str: &'a str) -> std::borrow::Cow<'a, [u8]> {
         match self {
-            Self::Json => json_str.as_bytes().to_vec(),
+            Self::Json => std::borrow::Cow::Borrowed(json_str.as_bytes()),
             Self::Msgpack => {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    rmp_serde::to_vec_named(&val).unwrap_or_else(|_| json_str.as_bytes().to_vec())
+                    std::borrow::Cow::Owned(
+                        rmp_serde::to_vec_named(&val)
+                            .unwrap_or_else(|_| json_str.as_bytes().to_vec()),
+                    )
                 } else {
-                    json_str.as_bytes().to_vec()
+                    std::borrow::Cow::Owned(json_str.as_bytes().to_vec())
                 }
             }
         }

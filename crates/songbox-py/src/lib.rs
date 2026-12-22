@@ -1,12 +1,12 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBytes, PyDict, PyString};
 use songbox_core::{
     schema_to_mbti, AbiCodec, CapabilityPolicy, CodeModeEngine, EvalOutcome, PoolConfig,
     SandboxPool, SkillPackage, StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 fn py_err(e: impl ToString) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -277,16 +277,55 @@ impl PySandboxPool {
         &self,
         py: Python<'_>,
         env_ids: Vec<u64>,
-        actions: Vec<String>,
+        actions: &Bound<'_, PyAny>,
         transactional: bool,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
+        let mut act_arcs: Vec<Arc<str>> = Vec::with_capacity(env_ids.len());
+        let mut last_ptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut last_arc: Option<Arc<str>> = None;
+        let mut json_dumps: Option<Bound<'_, PyAny>> = None;
+        let mut dumps_kw: Option<Bound<'_, PyDict>> = None;
+        for item in actions.try_iter()? {
+            let item = item?;
+            let ptr = item.as_ptr();
+            if ptr == last_ptr {
+                if let Some(ref cached) = last_arc {
+                    act_arcs.push(Arc::clone(cached));
+                    continue;
+                }
+            }
+            if let Ok(py_str) = item.downcast::<PyString>() {
+                let s = py_str.to_cow()?;
+                let arc: Arc<str> = Arc::from(s.as_ref());
+                last_ptr = ptr;
+                last_arc = Some(Arc::clone(&arc));
+                act_arcs.push(arc);
+            } else {
+                if json_dumps.is_none() {
+                    let json_mod = py.import("json")?;
+                    json_dumps = Some(json_mod.getattr("dumps")?);
+                    let kw = PyDict::new(py);
+                    kw.set_item("separators", (",", ":"))?;
+                    dumps_kw = Some(kw);
+                }
+                let dumped: String = json_dumps
+                    .as_ref()
+                    .unwrap()
+                    .call((item,), dumps_kw.as_ref())?
+                    .extract()?;
+                let arc: Arc<str> = Arc::from(dumped);
+                last_ptr = std::ptr::null_mut();
+                last_arc = None;
+                act_arcs.push(arc);
+            }
+        }
         let res = py
             .allow_threads(|| {
                 self.inner.step_batch(
                     &env_ids,
-                    &actions,
+                    &act_arcs,
                     transactional,
                     fuel_budget,
                     epoch_deadline_ms,
@@ -399,6 +438,18 @@ impl PySandboxPool {
 
     fn remove_snapshot(&self, snapshot_id: u64) -> bool {
         self.inner.remove_snapshot(snapshot_id)
+    }
+
+    fn export_snapshot<'py>(&self, py: Python<'py>, snapshot_id: u64) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py
+            .allow_threads(|| self.inner.export_snapshot(snapshot_id))
+            .map_err(py_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn import_snapshot(&self, py: Python<'_>, blob: &[u8]) -> PyResult<u64> {
+        py.allow_threads(|| self.inner.import_snapshot(blob))
+            .map_err(py_err)
     }
 
     #[pyo3(signature = (skill_dir, env_id, request_json, fuel_budget = None))]

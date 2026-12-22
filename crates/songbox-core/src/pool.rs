@@ -106,6 +106,7 @@ struct EnvRecord {
 struct WorkerPoolQueue {
     workers: Vec<Mutex<HotWorker>>,
     slot_busy: Box<[AtomicBool]>,
+    slot_pinned_env: Box<[AtomicU64]>,
     waiters: AtomicUsize,
     sleep_lock: Mutex<()>,
     cv: parking_lot::Condvar,
@@ -115,9 +116,11 @@ impl WorkerPoolQueue {
     fn new(workers: Vec<HotWorker>) -> Self {
         let n = workers.len();
         let slot_busy = (0..n).map(|_| AtomicBool::new(false)).collect();
+        let slot_pinned_env = (0..n).map(|_| AtomicU64::new(0)).collect();
         Self {
             workers: workers.into_iter().map(Mutex::new).collect(),
             slot_busy,
+            slot_pinned_env,
             waiters: AtomicUsize::new(0),
             sleep_lock: Mutex::new(()),
             cv: parking_lot::Condvar::new(),
@@ -137,6 +140,15 @@ impl WorkerPoolQueue {
         let n = self.slot_busy.len();
         if n == 0 {
             return None;
+        }
+        if preferred_env_id != 0 {
+            for idx in 0..n {
+                if self.slot_pinned_env[idx].load(Ordering::Relaxed) == preferred_env_id
+                    && self.try_claim(idx)
+                {
+                    return Some(idx);
+                }
+            }
         }
         if let Some(tidx) = rayon::current_thread_index() {
             let idx = tidx % n;
@@ -184,6 +196,10 @@ impl<'a> WorkerLease<'a> {
 
 impl Drop for WorkerLease<'_> {
     fn drop(&mut self) {
+        if let Some(w) = self.pool.workers[self.idx].try_lock() {
+            self.pool.slot_pinned_env[self.idx]
+                .store(w.pinned_env_id.unwrap_or(0), Ordering::Relaxed);
+        }
         self.pool.slot_busy[self.idx].store(false, Ordering::Release);
         fence(Ordering::SeqCst);
         if self.pool.waiters.load(Ordering::Relaxed) > 0 {
@@ -472,10 +488,10 @@ impl SandboxPool {
         self.exec_step(env_id, action_json, true, fuel_budget, epoch_deadline_ms)
     }
 
-    pub fn step_batch(
+    pub fn step_batch<S: AsRef<str> + Sync>(
         &self,
         env_ids: &[u64],
-        actions: &[String],
+        actions: &[S],
         transactional: bool,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
@@ -489,7 +505,7 @@ impl SandboxPool {
         let outcomes: Vec<StepOutcome> = if env_ids.len() == 1 {
             vec![self.exec_step(
                 env_ids[0],
-                &actions[0],
+                actions[0].as_ref(),
                 transactional,
                 fuel_budget,
                 epoch_deadline_ms,
@@ -502,7 +518,7 @@ impl SandboxPool {
                     .map(|(&env_id, action_json)| {
                         self.exec_step(
                             env_id,
-                            action_json,
+                            action_json.as_ref(),
                             transactional,
                             fuel_budget,
                             epoch_deadline_ms,
@@ -748,10 +764,13 @@ impl SandboxPool {
         let canon_bytes = {
             let lease = self.workers.acquire(env_id);
             let mut w = lease.worker();
-            if w.pinned_env_id != Some(env_id) || w.pinned_generation != gen {
+            if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
+                self.telemetry.record_worker_hit();
+            } else {
+                self.telemetry.record_worker_miss();
                 w.restore_triplet(env_id, gen, &snap)?;
             }
-            w.compute_canonical_guest_state()
+            w.compute_canonical_and_repin(env_id, gen, &snap)
         };
         let hash = TripletSnapshot::compute_canonical_state_hash(&canon_bytes, &snap.host_ctx);
         let _ = snap.canonical_state_hash.set(hash);
@@ -792,7 +811,10 @@ impl SandboxPool {
             self.telemetry.record_worker_miss();
             w.restore_triplet(env_id, gen, &snap)?;
         }
-        let exec = w.call_verify(
+        let exec = w.call_verify_and_repin(
+            env_id,
+            gen,
+            &snap,
             self.config.default_fuel_budget,
             self.config.default_epoch_deadline_ms,
             cached_hash.is_none(),
@@ -976,6 +998,36 @@ impl SandboxPool {
             }
         }
         removed
+    }
+
+    pub fn export_snapshot(&self, snapshot_id: u64) -> Result<Vec<u8>> {
+        let snap = self.get_snap_arc(snapshot_id)?;
+        Ok(snap.to_sparse_bytes())
+    }
+
+    pub fn import_snapshot(&self, blob: &[u8]) -> Result<u64> {
+        let stubs = self.current_stubs();
+        let snap = TripletSnapshot::from_sparse_bytes(blob, stubs, Arc::clone(&self.policy))?;
+        if snap.memory.total_logical_bytes() > self.config.max_memory_bytes {
+            return Err(SongBoxError::ProtocolError(format!(
+                "snapshot memory {} exceeds pool max_memory_bytes {}",
+                snap.memory.total_logical_bytes(),
+                self.config.max_memory_bytes
+            )));
+        }
+        if snap.globals.len() != self.artifact.exported_mut_globals.len() {
+            return Err(SongBoxError::ProtocolError(format!(
+                "snapshot global count {} does not match module global count {}",
+                snap.globals.len(),
+                self.artifact.exported_mut_globals.len()
+            )));
+        }
+        let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
+        self.snap_shard(snap_id)
+            .write()
+            .insert(snap_id, Arc::new(snap));
+        self.telemetry.record_snapshot();
+        Ok(snap_id)
     }
 
     pub fn remove_snapshot(&self, snapshot_id: u64) -> bool {
