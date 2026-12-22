@@ -348,12 +348,46 @@ pub fn mem_write_ascii_or_utf8(pos : Int32, limit : Int32, s : String) -> Int32 
 }
 
 ///|
+#borrow(lit)
+extern "wasm" fn bytes_raw_ptr(lit : Bytes) -> Int32 =
+  #|(func (param i32) (result i32) local.get 0)
+
+///|
 pub fn mem_eq_bytes(addr : Int32, len : Int32, lit : Bytes) -> Bool {
   if len != lit.length() {
     return false
   }
+  let lptr = bytes_raw_ptr(lit)
+  let mut i = 0
+  let limit = len - 3
+  let mut eq = true
+  while i < limit {
+    if mem_load32(addr + i) != mem_load32(lptr + i) {
+      eq = false
+      break
+    }
+    i = i + 4
+  }
+  if eq {
+    while i < len {
+      if mem_load8_u(addr + i) != mem_load8_u(lptr + i) {
+        eq = false
+        break
+      }
+      i = i + 1
+    }
+  }
+  ignore(lit.length())
+  eq
+}
+
+///|
+pub fn mem_eq_ascii_str(addr : Int32, len : Int32, s : String) -> Bool {
+  if len != s.length() {
+    return false
+  }
   for i = 0; i < len; i = i + 1 {
-    if mem_load8_u(addr + i) != lit.unsafe_get(i).to_int() {
+    if mem_load8_u(addr + i) != s.at(i).to_int() {
       return false
     }
   }

@@ -470,3 +470,68 @@ test "direct_mem_fast_paths_match_reference_encoders" {
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "exec_step_mem_single_pass_matches_reference" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+  let in_buf = FixedArray::make(1024, b'\x00')
+  let in_ptr = @sdk.fixed_bytes_ptr(in_buf)
+
+  let a = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let b = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let actions : Array[Bytes] = [
+    b"{\"action\":\"lookup_customer\",\"user_id\":\"BAD\",\"args\":{\"user_id\":\"USR-1001\"}}",
+    b"{\"action\":\"verify_kyc\",\"user_id\":\"USR-1001\",\"kyc_pin\":\"4829\"}",
+    b"{\"action\":\"run_aml_risk_scan\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+    b"{\"action\":\"unfreeze_account\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+    b"{\"action\":\"request_otp_challenge\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+  ]
+  for raw in actions {
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    let (s1, n1, p1) = a.exec_step_mem(in_ptr, n, out_ptr, 8192, 1000L, 123456UL, fx)
+    let parsed = @finrisk_core.parse_action(@utf8.decode_lossy(raw[:]))
+    match parsed {
+      Ok(act) => {
+        let (s2, j2, p2) = b.step(act, 1000L, 123456UL, fx)
+        assert_eq(s1, s2)
+        assert_eq(p1, p2)
+        assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, n1)[:])), j2)
+      }
+      Err(e) => fail("unexpected parse err: " + e)
+    }
+  }
+  assert_eq(a.last_otp_hint, b.last_otp_hint)
+
+  let otp_raw = @utf8.encode(
+    "{\"action\":\"verify_otp_challenge\",\"args\":{\"account_id\":\"ACC-1001\",\"otp_code\":\"" +
+    a.last_otp_hint +
+    "\"}}",
+  )
+  let tail : Array[Bytes] = [
+    otp_raw,
+    b"{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":68000}}",
+    b"{\"action\":\"submit_resolution\",\"args\":{\"account_id\":\"ACC-1001\",\"claimed_unfrozen\":true,\"claimed_refund_cents\":68000,\"claimed_escalated\":false,\"summary\":\"\xe5\xb7\xb2\xe9\x80\x80\xe6\xac\xbe \\\"680\\\"\"}}",
+    b"{\"action\":\"verify_kyc\",\"args\":null,\"user_id\":\"USR-1001\",\"kyc_pin\":\"4829\"}",
+    b"{\"action\":\"lookup_customer\",\"args\":{\"user_id\":123}}",
+    b"{\"args\":{\"user_id\":\"USR-1001\"}}",
+    b"{\"action\":\"unknown_tool\",\"args\":{}}",
+  ]
+  for raw in tail {
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    let (s1, n1, p1) = a.exec_step_mem(in_ptr, n, out_ptr, 8192, 2000L, 0UL, fx)
+    match @finrisk_core.parse_action(@utf8.decode_lossy(raw[:])) {
+      Ok(act) => {
+        let (s2, j2, p2) = b.step(act, 2000L, 0UL, fx)
+        assert_eq(s1, s2)
+        assert_eq(p1, p2)
+        assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, n1)[:])), j2)
+      }
+      Err(_) => assert_eq(s1, @sdk.STATUS_PROTOCOL_ERR)
+    }
+  }
+  assert_eq(a.encode_canonical_bytes(), b.encode_canonical_bytes())
+  assert_eq(in_buf.length(), 1024)
+  assert_eq(out_buf.length(), 8192)
+}

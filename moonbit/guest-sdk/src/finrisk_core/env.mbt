@@ -2111,31 +2111,28 @@ fn skip_ws_mem(pos : Int32, end : Int32) -> Int32 {
 }
 
 ///|
-fn parse_quoted_ascii_mem(pos : Int32, end : Int32) -> (Int32, Int32, Int32)? {
+fn scan_quoted_end_mem(pos : Int32, end : Int32) -> Int32 {
   if pos >= end || @sdk.mem_load8_u(pos) != 34 {
-    return None
+    return -1
   }
-  let s = pos + 1
-  let mut i = s
+  let mut i = pos + 1
   while i < end {
     let c = @sdk.mem_load8_u(i)
     if c == 34 {
-      return Some((s, i, i + 1))
+      return i
     }
     if c < 0x20 || c >= 0x80 || c == 0x5C {
-      return None
+      return -1
     }
     i = i + 1
   }
-  None
+  -1
 }
 
 ///|
-fn parse_i64_ascii_mem(pos : Int32, end : Int32) -> (Int64, Int32)? {
+fn scan_i64_end_mem(pos : Int32, end : Int32) -> Int32 {
   let mut i = pos
-  let mut neg = false
   if i < end && @sdk.mem_load8_u(i) == 45 {
-    neg = true
     i = i + 1
   }
   let dstart = i
@@ -2144,20 +2141,37 @@ fn parse_i64_ascii_mem(pos : Int32, end : Int32) -> (Int64, Int32)? {
     let c = @sdk.mem_load8_u(i)
     if c >= 48 && c <= 57 {
       if acc > 900000000000000000L {
-        return None
+        return -1
       }
       acc = acc * 10L + (c - 48).to_int64()
       i = i + 1
     } else if c == 46 || c == 101 || c == 69 {
-      return None
+      return -1
     } else {
       break
     }
   }
   if i == dstart {
-    return None
+    return -1
   }
-  Some((if neg { -acc } else { acc }, i))
+  i
+}
+
+///|
+fn decode_i64_mem(pos : Int32, num_end : Int32) -> Int64 {
+  let mut i = pos
+  let mut neg = false
+  if i < num_end && @sdk.mem_load8_u(i) == 45 {
+    neg = true
+    i = i + 1
+  }
+  let mut acc = 0L
+  while i < num_end {
+    let c = @sdk.mem_load8_u(i)
+    acc = acc * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  if neg { -acc } else { acc }
 }
 
 ///|
@@ -2170,69 +2184,54 @@ fn mem_match_lit(pos : Int32, end : Int32, lit : Bytes) -> Bool {
 }
 
 ///|
-fn skip_flat_obj_mem(pos : Int32, end : Int32) -> (Int32, Int32, Int32)? {
-  let start = skip_ws_mem(pos, end)
-  if start >= end || @sdk.mem_load8_u(start) != 123 {
-    return None
-  }
-  let mut i = skip_ws_mem(start + 1, end)
-  if i < end && @sdk.mem_load8_u(i) == 125 {
-    return Some((start, i + 1, i + 1))
-  }
-  let mut count = 0
-  while i < end {
-    if count >= 8 {
-      return None
-    }
-    let (_ks, _ke, next_i) = match parse_quoted_ascii_mem(i, end) {
-      Some(t) => t
-      None => return None
-    }
-    i = skip_ws_mem(next_i, end)
-    if i >= end || @sdk.mem_load8_u(i) != 58 {
-      return None
-    }
-    i = skip_ws_mem(i + 1, end)
-    if i >= end {
-      return None
-    }
-    let c = @sdk.mem_load8_u(i)
-    if c == 34 {
-      match parse_quoted_ascii_mem(i, end) {
-        Some((_vs, _ve, vi)) => i = vi
-        None => return None
-      }
-    } else if c == 116 && mem_match_lit(i, end, b"true") {
-      i = i + 4
-    } else if c == 102 && mem_match_lit(i, end, b"false") {
-      i = i + 5
-    } else if c == 110 && mem_match_lit(i, end, b"null") {
-      i = i + 4
-    } else if c == 45 || (c >= 48 && c <= 57) {
-      match parse_i64_ascii_mem(i, end) {
-        Some((_num, vi)) => i = vi
-        None => return None
-      }
-    } else {
-      return None
-    }
-    count = count + 1
-    i = skip_ws_mem(i, end)
-    if i < end && @sdk.mem_load8_u(i) == 44 {
-      i = skip_ws_mem(i + 1, end)
-    } else if i < end && @sdk.mem_load8_u(i) == 125 {
-      return Some((start, i + 1, i + 1))
-    } else {
-      return None
+fn find_account_idx_by_user_mem(
+  accounts : Array[AccountRecord],
+  uid_s : Int32,
+  uid_len : Int32,
+) -> Int32 {
+  let n = accounts.length()
+  for i = 0; i < n; i = i + 1 {
+    if @sdk.mem_eq_ascii_str(uid_s, uid_len, accounts[i].user_id) {
+      return i
     }
   }
-  None
+  -1
 }
 
 ///|
-/// Zero-allocation flat 7-bit ASCII action parser reading directly from Wasm linear memory.
-/// Materializes only the 1-2 Strings needed for the matched `AgentAction`, falling back
-/// to `parse_action` for Unicode, escapes, floats, nested objects, or malformed syntax.
+fn find_account_idx_by_id_mem(
+  accounts : Array[AccountRecord],
+  aid_s : Int32,
+  aid_len : Int32,
+) -> Int32 {
+  let n = accounts.length()
+  for i = 0; i < n; i = i + 1 {
+    if @sdk.mem_eq_ascii_str(aid_s, aid_len, accounts[i].account_id) {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+fn find_order_idx_mem(
+  orders : Array[OrderRecord],
+  oid_s : Int32,
+  oid_len : Int32,
+) -> Int32 {
+  let n = orders.length()
+  for i = 0; i < n; i = i + 1 {
+    if @sdk.mem_eq_ascii_str(oid_s, oid_len, orders[i].order_id) {
+      return i
+    }
+  }
+  -1
+}
+
+///|
+/// Unboxed single-pass flat 7-bit ASCII action parser reading directly from linear memory.
+/// Uses `klen` dispatch + word-aligned `mem_eq_bytes` with zero `Option`-tuple boxing,
+/// falling back to `parse_action` for Unicode, escapes, floats, nested objects, or malformed JSON.
 pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String] {
   if len <= 0 {
     return parse_action(@sdk.read_utf8(ptr, len))
@@ -2254,103 +2253,8 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
   }
   let mut act_s = -1
   let mut act_e = -1
-  // args_mode: 0 = absent, 1 = null, 2 = object [args_s..args_e]
+  // args_mode: 0 = absent (top-level), 1 = null, 2 = object
   let mut args_mode = 0
-  let mut args_s = ptr
-  let mut args_e = end
-  let mut count = 0
-  while i < end {
-    if count >= 8 {
-      return parse_action(@sdk.read_utf8(ptr, len))
-    }
-    let (ks, ke, next_i) = match parse_quoted_ascii_mem(i, end) {
-      Some(t) => t
-      None => return parse_action(@sdk.read_utf8(ptr, len))
-    }
-    let klen = ke - ks
-    i = skip_ws_mem(next_i, end)
-    if i >= end || @sdk.mem_load8_u(i) != 58 {
-      return parse_action(@sdk.read_utf8(ptr, len))
-    }
-    i = skip_ws_mem(i + 1, end)
-    if i >= end {
-      return parse_action(@sdk.read_utf8(ptr, len))
-    }
-    let c = @sdk.mem_load8_u(i)
-    if @sdk.mem_eq_bytes(ks, klen, b"args") {
-      if c == 123 {
-        match skip_flat_obj_mem(i, end) {
-          Some((os, oe, vi)) => {
-            args_mode = 2
-            args_s = os
-            args_e = oe
-            i = vi
-          }
-          None => return parse_action(@sdk.read_utf8(ptr, len))
-        }
-      } else if c == 110 && mem_match_lit(i, end, b"null") {
-        args_mode = 1
-        i = i + 4
-      } else {
-        return parse_action(@sdk.read_utf8(ptr, len))
-      }
-    } else if c == 34 {
-      let (vs, ve, vi) = match parse_quoted_ascii_mem(i, end) {
-        Some(t) => t
-        None => return parse_action(@sdk.read_utf8(ptr, len))
-      }
-      if @sdk.mem_eq_bytes(ks, klen, b"action") {
-        act_s = vs
-        act_e = ve
-      }
-      i = vi
-    } else if c == 116 && mem_match_lit(i, end, b"true") {
-      if @sdk.mem_eq_bytes(ks, klen, b"action") {
-        act_s = -1
-      }
-      i = i + 4
-    } else if c == 102 && mem_match_lit(i, end, b"false") {
-      if @sdk.mem_eq_bytes(ks, klen, b"action") {
-        act_s = -1
-      }
-      i = i + 5
-    } else if c == 110 && mem_match_lit(i, end, b"null") {
-      if @sdk.mem_eq_bytes(ks, klen, b"action") {
-        act_s = -1
-      }
-      i = i + 4
-    } else if c == 45 || (c >= 48 && c <= 57) {
-      match parse_i64_ascii_mem(i, end) {
-        Some((_num, vi)) => {
-          if @sdk.mem_eq_bytes(ks, klen, b"action") {
-            act_s = -1
-          }
-          i = vi
-        }
-        None => return parse_action(@sdk.read_utf8(ptr, len))
-      }
-    } else {
-      return parse_action(@sdk.read_utf8(ptr, len))
-    }
-    count = count + 1
-    i = skip_ws_mem(i, end)
-    if i < end && @sdk.mem_load8_u(i) == 44 {
-      i = skip_ws_mem(i + 1, end)
-    } else if i < end && @sdk.mem_load8_u(i) == 125 {
-      i = skip_ws_mem(i + 1, end)
-      break
-    } else {
-      return parse_action(@sdk.read_utf8(ptr, len))
-    }
-  }
-  if i != end {
-    return parse_action(@sdk.read_utf8(ptr, len))
-  }
-  if act_s < 0 {
-    return Err("missing_action_field")
-  }
-  let act_len = act_e - act_s
-
   let mut uid_s = -1
   let mut uid_e = -1
   let mut pin_s = -1
@@ -2377,243 +2281,1423 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
   let mut cunf_val = false
   let mut has_cesc = false
   let mut cesc_val = false
+  let mut top_count = 0
 
-  if args_mode != 1 {
-    let scan_s = if args_mode == 2 { args_s } else { ptr }
-    let scan_e = if args_mode == 2 { args_e } else { end }
-    let mut j = skip_ws_mem(scan_s, scan_e)
-    j = skip_ws_mem(j + 1, scan_e)
-    if j < scan_e && @sdk.mem_load8_u(j) != 125 {
-      while j < scan_e {
-        let (ks, ke, next_j) = match parse_quoted_ascii_mem(j, scan_e) {
-          Some(t) => t
-          None => break
-        }
-        let klen = ke - ks
-        j = skip_ws_mem(next_j, scan_e)
-        if j >= scan_e || @sdk.mem_load8_u(j) != 58 {
-          break
-        }
-        j = skip_ws_mem(j + 1, scan_e)
-        if j >= scan_e {
-          break
-        }
-        let c = @sdk.mem_load8_u(j)
-        // vtag: 0=null, 1=str, 2=i64, 3=bool
-        let mut vtag = 0
-        let mut vs = -1
-        let mut ve = -1
-        let mut vnum = 0L
-        let mut vbool = false
-        if c == 34 {
-          let (s0, e0, vj) = match parse_quoted_ascii_mem(j, scan_e) {
-            Some(t) => t
-            None => break
-          }
-          vtag = 1
-          vs = s0
-          ve = e0
-          j = vj
-        } else if c == 116 && mem_match_lit(j, scan_e, b"true") {
-          vtag = 3
-          vbool = true
-          j = j + 4
-        } else if c == 102 && mem_match_lit(j, scan_e, b"false") {
-          vtag = 3
-          vbool = false
-          j = j + 5
-        } else if c == 110 && mem_match_lit(j, scan_e, b"null") {
-          vtag = 0
-          j = j + 4
-        } else if c == 45 || (c >= 48 && c <= 57) {
-          match parse_i64_ascii_mem(j, scan_e) {
-            Some((num, vj)) => {
-              vtag = 2
-              vnum = num
-              j = vj
+  while i < end {
+    if top_count >= 8 {
+      return parse_action(@sdk.read_utf8(ptr, len))
+    }
+    let k_close = scan_quoted_end_mem(i, end)
+    if k_close < 0 {
+      return parse_action(@sdk.read_utf8(ptr, len))
+    }
+    let ks = i + 1
+    let klen = k_close - ks
+    i = skip_ws_mem(k_close + 1, end)
+    if i >= end || @sdk.mem_load8_u(i) != 58 {
+      return parse_action(@sdk.read_utf8(ptr, len))
+    }
+    i = skip_ws_mem(i + 1, end)
+    if i >= end {
+      return parse_action(@sdk.read_utf8(ptr, len))
+    }
+    let c = @sdk.mem_load8_u(i)
+    if klen == 4 && @sdk.mem_eq_bytes(ks, 4, b"args") {
+      if args_mode != 0 {
+        return parse_action(@sdk.read_utf8(ptr, len))
+      }
+      // Clear any top-level fields captured before seeing `args`.
+      uid_s = -1
+      pin_s = -1
+      aid_s = -1
+      oid_s = -1
+      otp_s = -1
+      rsn_s = -1
+      sum_s = -1
+      has_amt = false
+      has_cref = false
+      has_mb = false
+      has_kb = false
+      has_cunf = false
+      has_cesc = false
+      if c == 110 && mem_match_lit(i, end, b"null") {
+        args_mode = 1
+        i = i + 4
+      } else if c == 123 {
+        args_mode = 2
+        let mut j = skip_ws_mem(i + 1, end)
+        let mut acount = 0
+        if j < end && @sdk.mem_load8_u(j) == 125 {
+          i = j + 1
+        } else {
+          let mut closed = false
+          while j < end {
+            if acount >= 8 {
+              return parse_action(@sdk.read_utf8(ptr, len))
             }
-            None => break
+            let ak_close = scan_quoted_end_mem(j, end)
+            if ak_close < 0 {
+              return parse_action(@sdk.read_utf8(ptr, len))
+            }
+            let aks = j + 1
+            let aklen = ak_close - aks
+            j = skip_ws_mem(ak_close + 1, end)
+            if j >= end || @sdk.mem_load8_u(j) != 58 {
+              return parse_action(@sdk.read_utf8(ptr, len))
+            }
+            j = skip_ws_mem(j + 1, end)
+            if j >= end {
+              return parse_action(@sdk.read_utf8(ptr, len))
+            }
+            let ac = @sdk.mem_load8_u(j)
+            let mut vtag = 0
+            let mut vs = -1
+            let mut ve = -1
+            let mut vnum = 0L
+            let mut vbool = false
+            if ac == 34 {
+              let v_close = scan_quoted_end_mem(j, end)
+              if v_close < 0 {
+                return parse_action(@sdk.read_utf8(ptr, len))
+              }
+              vtag = 1
+              vs = j + 1
+              ve = v_close
+              j = v_close + 1
+            } else if ac == 116 && mem_match_lit(j, end, b"true") {
+              vtag = 3
+              vbool = true
+              j = j + 4
+            } else if ac == 102 && mem_match_lit(j, end, b"false") {
+              vtag = 3
+              vbool = false
+              j = j + 5
+            } else if ac == 110 && mem_match_lit(j, end, b"null") {
+              vtag = 0
+              j = j + 4
+            } else if ac == 45 || (ac >= 48 && ac <= 57) {
+              let n_end = scan_i64_end_mem(j, end)
+              if n_end < 0 {
+                return parse_action(@sdk.read_utf8(ptr, len))
+              }
+              vtag = 2
+              vnum = decode_i64_mem(j, n_end)
+              j = n_end
+            } else {
+              return parse_action(@sdk.read_utf8(ptr, len))
+            }
+            match aklen {
+              6 =>
+                if @sdk.mem_eq_bytes(aks, 6, b"reason") {
+                  rsn_s = if vtag == 1 { vs } else { -1 }
+                  rsn_e = ve
+                }
+              7 =>
+                if @sdk.mem_eq_bytes(aks, 7, b"user_id") {
+                  uid_s = if vtag == 1 { vs } else { -1 }
+                  uid_e = ve
+                } else if @sdk.mem_eq_bytes(aks, 7, b"kyc_pin") {
+                  pin_s = if vtag == 1 { vs } else { -1 }
+                  pin_e = ve
+                } else if @sdk.mem_eq_bytes(aks, 7, b"summary") {
+                  sum_s = if vtag == 1 { vs } else { -1 }
+                  sum_e = ve
+                }
+              8 =>
+                if @sdk.mem_eq_bytes(aks, 8, b"order_id") {
+                  oid_s = if vtag == 1 { vs } else { -1 }
+                  oid_e = ve
+                } else if @sdk.mem_eq_bytes(aks, 8, b"otp_code") {
+                  otp_s = if vtag == 1 { vs } else { -1 }
+                  otp_e = ve
+                }
+              9 =>
+                if @sdk.mem_eq_bytes(aks, 9, b"megabytes") {
+                  has_mb = vtag == 2
+                  mb_val = vnum
+                } else if @sdk.mem_eq_bytes(aks, 9, b"kilobytes") {
+                  has_kb = vtag == 2
+                  kb_val = vnum
+                }
+              10 =>
+                if @sdk.mem_eq_bytes(aks, 10, b"account_id") {
+                  aid_s = if vtag == 1 { vs } else { -1 }
+                  aid_e = ve
+                }
+              12 =>
+                if @sdk.mem_eq_bytes(aks, 12, b"amount_cents") {
+                  has_amt = vtag == 2
+                  amt_val = vnum
+                }
+              16 =>
+                if @sdk.mem_eq_bytes(aks, 16, b"claimed_unfrozen") {
+                  has_cunf = vtag == 3
+                  cunf_val = vbool
+                }
+              17 =>
+                if @sdk.mem_eq_bytes(aks, 17, b"claimed_escalated") {
+                  has_cesc = vtag == 3
+                  cesc_val = vbool
+                }
+              20 =>
+                if @sdk.mem_eq_bytes(aks, 20, b"claimed_refund_cents") {
+                  has_cref = vtag == 2
+                  cref_val = vnum
+                }
+              _ => ()
+            }
+            acount = acount + 1
+            j = skip_ws_mem(j, end)
+            if j < end && @sdk.mem_load8_u(j) == 44 {
+              j = skip_ws_mem(j + 1, end)
+            } else if j < end && @sdk.mem_load8_u(j) == 125 {
+              i = j + 1
+              closed = true
+              break
+            } else {
+              return parse_action(@sdk.read_utf8(ptr, len))
+            }
           }
-        } else {
-          break
+          if !closed {
+            return parse_action(@sdk.read_utf8(ptr, len))
+          }
         }
-        if @sdk.mem_eq_bytes(ks, klen, b"user_id") {
-          uid_s = if vtag == 1 { vs } else { -1 }
-          uid_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"kyc_pin") {
-          pin_s = if vtag == 1 { vs } else { -1 }
-          pin_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"account_id") {
-          aid_s = if vtag == 1 { vs } else { -1 }
-          aid_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"order_id") {
-          oid_s = if vtag == 1 { vs } else { -1 }
-          oid_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"otp_code") {
-          otp_s = if vtag == 1 { vs } else { -1 }
-          otp_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"reason") {
-          rsn_s = if vtag == 1 { vs } else { -1 }
-          rsn_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"summary") {
-          sum_s = if vtag == 1 { vs } else { -1 }
-          sum_e = ve
-        } else if @sdk.mem_eq_bytes(ks, klen, b"amount_cents") {
-          has_amt = vtag == 2
-          amt_val = vnum
-        } else if @sdk.mem_eq_bytes(ks, klen, b"claimed_refund_cents") {
-          has_cref = vtag == 2
-          cref_val = vnum
-        } else if @sdk.mem_eq_bytes(ks, klen, b"megabytes") {
-          has_mb = vtag == 2
-          mb_val = vnum
-        } else if @sdk.mem_eq_bytes(ks, klen, b"kilobytes") {
-          has_kb = vtag == 2
-          kb_val = vnum
-        } else if @sdk.mem_eq_bytes(ks, klen, b"claimed_unfrozen") {
-          has_cunf = vtag == 3
-          cunf_val = vbool
-        } else if @sdk.mem_eq_bytes(ks, klen, b"claimed_escalated") {
-          has_cesc = vtag == 3
-          cesc_val = vbool
+      } else {
+        return parse_action(@sdk.read_utf8(ptr, len))
+      }
+    } else {
+      let mut vtag = 0
+      let mut vs = -1
+      let mut ve = -1
+      let mut vnum = 0L
+      let mut vbool = false
+      if c == 34 {
+        let v_close = scan_quoted_end_mem(i, end)
+        if v_close < 0 {
+          return parse_action(@sdk.read_utf8(ptr, len))
         }
-        j = skip_ws_mem(j, scan_e)
-        if j < scan_e && @sdk.mem_load8_u(j) == 44 {
-          j = skip_ws_mem(j + 1, scan_e)
-        } else {
-          break
+        vtag = 1
+        vs = i + 1
+        ve = v_close
+        i = v_close + 1
+      } else if c == 116 && mem_match_lit(i, end, b"true") {
+        vtag = 3
+        vbool = true
+        i = i + 4
+      } else if c == 102 && mem_match_lit(i, end, b"false") {
+        vtag = 3
+        vbool = false
+        i = i + 5
+      } else if c == 110 && mem_match_lit(i, end, b"null") {
+        vtag = 0
+        i = i + 4
+      } else if c == 45 || (c >= 48 && c <= 57) {
+        let n_end = scan_i64_end_mem(i, end)
+        if n_end < 0 {
+          return parse_action(@sdk.read_utf8(ptr, len))
+        }
+        vtag = 2
+        vnum = decode_i64_mem(i, n_end)
+        i = n_end
+      } else {
+        return parse_action(@sdk.read_utf8(ptr, len))
+      }
+      if klen == 6 && @sdk.mem_eq_bytes(ks, 6, b"action") {
+        act_s = if vtag == 1 { vs } else { -1 }
+        act_e = ve
+      } else if args_mode == 0 {
+        match klen {
+          6 =>
+            if @sdk.mem_eq_bytes(ks, 6, b"reason") {
+              rsn_s = if vtag == 1 { vs } else { -1 }
+              rsn_e = ve
+            }
+          7 =>
+            if @sdk.mem_eq_bytes(ks, 7, b"user_id") {
+              uid_s = if vtag == 1 { vs } else { -1 }
+              uid_e = ve
+            } else if @sdk.mem_eq_bytes(ks, 7, b"kyc_pin") {
+              pin_s = if vtag == 1 { vs } else { -1 }
+              pin_e = ve
+            } else if @sdk.mem_eq_bytes(ks, 7, b"summary") {
+              sum_s = if vtag == 1 { vs } else { -1 }
+              sum_e = ve
+            }
+          8 =>
+            if @sdk.mem_eq_bytes(ks, 8, b"order_id") {
+              oid_s = if vtag == 1 { vs } else { -1 }
+              oid_e = ve
+            } else if @sdk.mem_eq_bytes(ks, 8, b"otp_code") {
+              otp_s = if vtag == 1 { vs } else { -1 }
+              otp_e = ve
+            }
+          9 =>
+            if @sdk.mem_eq_bytes(ks, 9, b"megabytes") {
+              has_mb = vtag == 2
+              mb_val = vnum
+            } else if @sdk.mem_eq_bytes(ks, 9, b"kilobytes") {
+              has_kb = vtag == 2
+              kb_val = vnum
+            }
+          10 =>
+            if @sdk.mem_eq_bytes(ks, 10, b"account_id") {
+              aid_s = if vtag == 1 { vs } else { -1 }
+              aid_e = ve
+            }
+          12 =>
+            if @sdk.mem_eq_bytes(ks, 12, b"amount_cents") {
+              has_amt = vtag == 2
+              amt_val = vnum
+            }
+          16 =>
+            if @sdk.mem_eq_bytes(ks, 16, b"claimed_unfrozen") {
+              has_cunf = vtag == 3
+              cunf_val = vbool
+            }
+          17 =>
+            if @sdk.mem_eq_bytes(ks, 17, b"claimed_escalated") {
+              has_cesc = vtag == 3
+              cesc_val = vbool
+            }
+          20 =>
+            if @sdk.mem_eq_bytes(ks, 20, b"claimed_refund_cents") {
+              has_cref = vtag == 2
+              cref_val = vnum
+            }
+          _ => ()
         }
       }
     }
+    top_count = top_count + 1
+    i = skip_ws_mem(i, end)
+    if i < end && @sdk.mem_load8_u(i) == 44 {
+      i = skip_ws_mem(i + 1, end)
+    } else if i < end && @sdk.mem_load8_u(i) == 125 {
+      i = skip_ws_mem(i + 1, end)
+      break
+    } else {
+      return parse_action(@sdk.read_utf8(ptr, len))
+    }
+  }
+  if i != end {
+    return parse_action(@sdk.read_utf8(ptr, len))
+  }
+  if act_s < 0 {
+    return Err("missing_action_field")
+  }
+  let act_len = act_e - act_s
+  match act_len {
+    10 =>
+      if @sdk.mem_eq_bytes(act_s, 10, b"verify_kyc") {
+        return if uid_s >= 0 && pin_s >= 0 {
+          Ok(
+            VerifyKyc(
+              user_id=@sdk.ascii_mem_to_string(uid_s, uid_e - uid_s),
+              kyc_pin=@sdk.ascii_mem_to_string(pin_s, pin_e - pin_s),
+            ),
+          )
+        } else {
+          Err("missing user_id or kyc_pin")
+        }
+      }
+    12 =>
+      if @sdk.mem_eq_bytes(act_s, 12, b"issue_refund") {
+        return if aid_s >= 0 && oid_s >= 0 && has_amt {
+          Ok(
+            IssueRefund(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+              order_id=@sdk.ascii_mem_to_string(oid_s, oid_e - oid_s),
+              amount_cents=amt_val,
+            ),
+          )
+        } else {
+          Err("missing account_id, order_id, or amount_cents")
+        }
+      }
+    15 =>
+      if @sdk.mem_eq_bytes(act_s, 15, b"lookup_customer") {
+        return if uid_s >= 0 {
+          Ok(
+            LookupCustomer(
+              user_id=@sdk.ascii_mem_to_string(uid_s, uid_e - uid_s),
+            ),
+          )
+        } else {
+          Err("missing user_id")
+        }
+      }
+    16 =>
+      if @sdk.mem_eq_bytes(act_s, 16, b"unfreeze_account") {
+        return if aid_s >= 0 {
+          Ok(
+            UnfreezeAccount(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+            ),
+          )
+        } else {
+          Err("missing account_id")
+        }
+      }
+    17 =>
+      if @sdk.mem_eq_bytes(act_s, 17, b"run_aml_risk_scan") {
+        return if aid_s >= 0 {
+          Ok(
+            RunAmlRiskScan(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+            ),
+          )
+        } else {
+          Err("missing account_id")
+        }
+      } else if @sdk.mem_eq_bytes(act_s, 17, b"submit_resolution") {
+        return if aid_s >= 0 && has_cunf && has_cref && has_cesc && sum_s >= 0 {
+          Ok(
+            SubmitResolution(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+              claimed_unfrozen=cunf_val,
+              claimed_refund_cents=cref_val,
+              claimed_escalated=cesc_val,
+              summary=@sdk.ascii_mem_to_string(sum_s, sum_e - sum_s),
+            ),
+          )
+        } else {
+          Err(
+            "missing account_id, claimed_unfrozen, claimed_refund_cents, claimed_escalated, or summary",
+          )
+        }
+      }
+    18 =>
+      if @sdk.mem_eq_bytes(act_s, 18, b"__test_memory_bomb") {
+        return Ok(
+          TestMemoryBomb(megabytes=if has_mb { mb_val.to_int() } else { 8 }),
+        )
+      }
+    20 =>
+      if @sdk.mem_eq_bytes(act_s, 20, b"verify_otp_challenge") {
+        return if aid_s >= 0 && otp_s >= 0 {
+          Ok(
+            VerifyOtpChallenge(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+              otp_code=@sdk.ascii_mem_to_string(otp_s, otp_e - otp_s),
+            ),
+          )
+        } else {
+          Err("missing account_id or otp_code")
+        }
+      } else if @sdk.mem_eq_bytes(act_s, 20, b"__test_infinite_loop") {
+        return Ok(TestInfiniteLoop)
+      } else if @sdk.mem_eq_bytes(act_s, 20, b"__test_inflate_state") {
+        return Ok(
+          TestInflateState(kilobytes=if has_kb { kb_val.to_int() } else { 300 }),
+        )
+      }
+    21 =>
+      if @sdk.mem_eq_bytes(act_s, 21, b"request_otp_challenge") {
+        return if aid_s >= 0 {
+          Ok(
+            RequestOtpChallenge(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+            ),
+          )
+        } else {
+          Err("missing account_id")
+        }
+      }
+    22 =>
+      if @sdk.mem_eq_bytes(act_s, 22, b"escalate_to_compliance") {
+        return if aid_s >= 0 && rsn_s >= 0 {
+          Ok(
+            EscalateToCompliance(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+              reason=@sdk.ascii_mem_to_string(rsn_s, rsn_e - rsn_s),
+            ),
+          )
+        } else {
+          Err("missing account_id or reason")
+        }
+      }
+    23 =>
+      if @sdk.mem_eq_bytes(act_s, 23, b"get_account_risk_detail") {
+        return if aid_s >= 0 {
+          Ok(
+            GetAccountRiskDetail(
+              account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
+            ),
+          )
+        } else {
+          Err("missing account_id")
+        }
+      } else if @sdk.mem_eq_bytes(act_s, 23, b"__test_mutate_bystander") {
+        return Ok(
+          TestMutateBystander(
+            account_id=if aid_s >= 0 {
+              @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
+            } else {
+              "ACC-2002"
+            },
+          ),
+        )
+      }
+    _ => ()
+  }
+  let name = @sdk.ascii_mem_to_string(act_s, act_len)
+  Err("unknown_action: " + name)
+}
+
+///|
+fn write_protocol_err_mem(
+  out_base : Int32,
+  out_cap : Int32,
+  msg : String,
+) -> (Int32, Int32, Bool) {
+  (
+    @sdk.STATUS_PROTOCOL_ERR,
+    @sdk.write_compact_error_to_mem(
+      out_base, out_cap, "PROTOCOL_ERROR", "guest_step", msg,
+    ),
+    false,
+  )
+}
+
+///|
+/// Fused single-pass zero-allocation linear-memory parser and step executor.
+/// Avoids boxing `Option`/tuple scanners, `Result[AgentAction, String]`, and temporary
+/// lookup `String`s on the hot path by comparing identifiers straight inside linear memory.
+pub fn EnvState::exec_step_mem(
+  self : EnvState,
+  in_ptr : Int32,
+  in_len : Int32,
+  out_base : Int32,
+  out_cap : Int32,
+  now_ms : Int64,
+  rand_u64 : UInt64,
+  effects : HostEffects,
+) -> (Int32, Int32, Bool) {
+  if in_len <= 0 {
+    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+      Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+    }
+  }
+  let end = in_ptr + in_len
+  for k = in_ptr; k < end; k = k + 1 {
+    let c = @sdk.mem_load8_u(k)
+    if c >= 0x80 || c == 0x5C {
+      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        Ok(a) =>
+          self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+        Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+      }
+    }
+  }
+  let mut i = skip_ws_mem(in_ptr, end)
+  if i >= end || @sdk.mem_load8_u(i) != 123 {
+    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+      Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+    }
+  }
+  i = skip_ws_mem(i + 1, end)
+  if i >= end || @sdk.mem_load8_u(i) == 125 {
+    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+      Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+    }
   }
 
-  if @sdk.mem_eq_bytes(act_s, act_len, b"lookup_customer") {
-    if uid_s >= 0 {
-      Ok(LookupCustomer(user_id=@sdk.ascii_mem_to_string(uid_s, uid_e - uid_s)))
-    } else {
-      Err("missing user_id")
+  let mut act_s = -1
+  let mut act_e = -1
+  let mut args_mode = 0
+  let mut uid_s = -1
+  let mut uid_e = -1
+  let mut pin_s = -1
+  let mut pin_e = -1
+  let mut aid_s = -1
+  let mut aid_e = -1
+  let mut oid_s = -1
+  let mut oid_e = -1
+  let mut otp_s = -1
+  let mut otp_e = -1
+  let mut rsn_s = -1
+  let mut rsn_e = -1
+  let mut sum_s = -1
+  let mut sum_e = -1
+  let mut has_amt = false
+  let mut amt_val = 0L
+  let mut has_cref = false
+  let mut cref_val = 0L
+  let mut has_mb = false
+  let mut mb_val = 0L
+  let mut has_kb = false
+  let mut kb_val = 0L
+  let mut has_cunf = false
+  let mut cunf_val = false
+  let mut has_cesc = false
+  let mut cesc_val = false
+  let mut top_count = 0
+
+  while i < end {
+    if top_count >= 8 {
+      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        Ok(a) =>
+          self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+        Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+      }
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"verify_kyc") {
-    if uid_s >= 0 && pin_s >= 0 {
-      Ok(
-        VerifyKyc(
-          user_id=@sdk.ascii_mem_to_string(uid_s, uid_e - uid_s),
-          kyc_pin=@sdk.ascii_mem_to_string(pin_s, pin_e - pin_s),
-        ),
-      )
-    } else {
-      Err("missing user_id or kyc_pin")
+    let k_close = scan_quoted_end_mem(i, end)
+    if k_close < 0 {
+      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        Ok(a) =>
+          self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+        Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+      }
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"get_account_risk_detail") {
-    if aid_s >= 0 {
-      Ok(
-        GetAccountRiskDetail(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-        ),
-      )
-    } else {
-      Err("missing account_id")
+    let ks = i + 1
+    let klen = k_close - ks
+    i = skip_ws_mem(k_close + 1, end)
+    if i >= end || @sdk.mem_load8_u(i) != 58 {
+      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        Ok(a) =>
+          self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+        Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+      }
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"run_aml_risk_scan") {
-    if aid_s >= 0 {
-      Ok(
-        RunAmlRiskScan(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-        ),
-      )
-    } else {
-      Err("missing account_id")
+    i = skip_ws_mem(i + 1, end)
+    if i >= end {
+      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        Ok(a) =>
+          self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+        Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+      }
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"request_otp_challenge") {
-    if aid_s >= 0 {
-      Ok(
-        RequestOtpChallenge(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-        ),
-      )
+    let c = @sdk.mem_load8_u(i)
+    if klen == 4 && @sdk.mem_eq_bytes(ks, 4, b"args") {
+      if args_mode != 0 {
+        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+          Ok(a) =>
+            self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+          Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+        }
+      }
+      uid_s = -1
+      pin_s = -1
+      aid_s = -1
+      oid_s = -1
+      otp_s = -1
+      rsn_s = -1
+      sum_s = -1
+      has_amt = false
+      has_cref = false
+      has_mb = false
+      has_kb = false
+      has_cunf = false
+      has_cesc = false
+      if c == 110 && mem_match_lit(i, end, b"null") {
+        args_mode = 1
+        i = i + 4
+      } else if c == 123 {
+        args_mode = 2
+        let mut j = skip_ws_mem(i + 1, end)
+        let mut acount = 0
+        if j < end && @sdk.mem_load8_u(j) == 125 {
+          i = j + 1
+        } else {
+          let mut closed = false
+          while j < end {
+            if acount >= 8 {
+              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                Ok(a) =>
+                  self.step_to_mem(
+                    out_base, out_cap, a, now_ms, rand_u64, effects,
+                  )
+                Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+              }
+            }
+            let ak_close = scan_quoted_end_mem(j, end)
+            if ak_close < 0 {
+              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                Ok(a) =>
+                  self.step_to_mem(
+                    out_base, out_cap, a, now_ms, rand_u64, effects,
+                  )
+                Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+              }
+            }
+            let aks = j + 1
+            let aklen = ak_close - aks
+            j = skip_ws_mem(ak_close + 1, end)
+            if j >= end || @sdk.mem_load8_u(j) != 58 {
+              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                Ok(a) =>
+                  self.step_to_mem(
+                    out_base, out_cap, a, now_ms, rand_u64, effects,
+                  )
+                Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+              }
+            }
+            j = skip_ws_mem(j + 1, end)
+            if j >= end {
+              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                Ok(a) =>
+                  self.step_to_mem(
+                    out_base, out_cap, a, now_ms, rand_u64, effects,
+                  )
+                Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+              }
+            }
+            let ac = @sdk.mem_load8_u(j)
+            let mut vtag = 0
+            let mut vs = -1
+            let mut ve = -1
+            let mut vnum = 0L
+            let mut vbool = false
+            if ac == 34 {
+              let v_close = scan_quoted_end_mem(j, end)
+              if v_close < 0 {
+                return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                  Ok(a) =>
+                    self.step_to_mem(
+                      out_base, out_cap, a, now_ms, rand_u64, effects,
+                    )
+                  Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+                }
+              }
+              vtag = 1
+              vs = j + 1
+              ve = v_close
+              j = v_close + 1
+            } else if ac == 116 && mem_match_lit(j, end, b"true") {
+              vtag = 3
+              vbool = true
+              j = j + 4
+            } else if ac == 102 && mem_match_lit(j, end, b"false") {
+              vtag = 3
+              vbool = false
+              j = j + 5
+            } else if ac == 110 && mem_match_lit(j, end, b"null") {
+              vtag = 0
+              j = j + 4
+            } else if ac == 45 || (ac >= 48 && ac <= 57) {
+              let n_end = scan_i64_end_mem(j, end)
+              if n_end < 0 {
+                return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                  Ok(a) =>
+                    self.step_to_mem(
+                      out_base, out_cap, a, now_ms, rand_u64, effects,
+                    )
+                  Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+                }
+              }
+              vtag = 2
+              vnum = decode_i64_mem(j, n_end)
+              j = n_end
+            } else {
+              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                Ok(a) =>
+                  self.step_to_mem(
+                    out_base, out_cap, a, now_ms, rand_u64, effects,
+                  )
+                Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+              }
+            }
+            match aklen {
+              6 =>
+                if @sdk.mem_eq_bytes(aks, 6, b"reason") {
+                  rsn_s = if vtag == 1 { vs } else { -1 }
+                  rsn_e = ve
+                }
+              7 =>
+                if @sdk.mem_eq_bytes(aks, 7, b"user_id") {
+                  uid_s = if vtag == 1 { vs } else { -1 }
+                  uid_e = ve
+                } else if @sdk.mem_eq_bytes(aks, 7, b"kyc_pin") {
+                  pin_s = if vtag == 1 { vs } else { -1 }
+                  pin_e = ve
+                } else if @sdk.mem_eq_bytes(aks, 7, b"summary") {
+                  sum_s = if vtag == 1 { vs } else { -1 }
+                  sum_e = ve
+                }
+              8 =>
+                if @sdk.mem_eq_bytes(aks, 8, b"order_id") {
+                  oid_s = if vtag == 1 { vs } else { -1 }
+                  oid_e = ve
+                } else if @sdk.mem_eq_bytes(aks, 8, b"otp_code") {
+                  otp_s = if vtag == 1 { vs } else { -1 }
+                  otp_e = ve
+                }
+              9 =>
+                if @sdk.mem_eq_bytes(aks, 9, b"megabytes") {
+                  has_mb = vtag == 2
+                  mb_val = vnum
+                } else if @sdk.mem_eq_bytes(aks, 9, b"kilobytes") {
+                  has_kb = vtag == 2
+                  kb_val = vnum
+                }
+              10 =>
+                if @sdk.mem_eq_bytes(aks, 10, b"account_id") {
+                  aid_s = if vtag == 1 { vs } else { -1 }
+                  aid_e = ve
+                }
+              12 =>
+                if @sdk.mem_eq_bytes(aks, 12, b"amount_cents") {
+                  has_amt = vtag == 2
+                  amt_val = vnum
+                }
+              16 =>
+                if @sdk.mem_eq_bytes(aks, 16, b"claimed_unfrozen") {
+                  has_cunf = vtag == 3
+                  cunf_val = vbool
+                }
+              17 =>
+                if @sdk.mem_eq_bytes(aks, 17, b"claimed_escalated") {
+                  has_cesc = vtag == 3
+                  cesc_val = vbool
+                }
+              20 =>
+                if @sdk.mem_eq_bytes(aks, 20, b"claimed_refund_cents") {
+                  has_cref = vtag == 2
+                  cref_val = vnum
+                }
+              _ => ()
+            }
+            acount = acount + 1
+            j = skip_ws_mem(j, end)
+            if j < end && @sdk.mem_load8_u(j) == 44 {
+              j = skip_ws_mem(j + 1, end)
+            } else if j < end && @sdk.mem_load8_u(j) == 125 {
+              i = j + 1
+              closed = true
+              break
+            } else {
+              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                Ok(a) =>
+                  self.step_to_mem(
+                    out_base, out_cap, a, now_ms, rand_u64, effects,
+                  )
+                Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+              }
+            }
+          }
+          if !closed {
+            return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              Ok(a) =>
+                self.step_to_mem(
+                  out_base, out_cap, a, now_ms, rand_u64, effects,
+                )
+              Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+            }
+          }
+        }
+      } else {
+        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+          Ok(a) =>
+            self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+          Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+        }
+      }
     } else {
-      Err("missing account_id")
+      let mut vtag = 0
+      let mut vs = -1
+      let mut ve = -1
+      let mut vnum = 0L
+      let mut vbool = false
+      if c == 34 {
+        let v_close = scan_quoted_end_mem(i, end)
+        if v_close < 0 {
+          return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+            Ok(a) =>
+              self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+            Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+          }
+        }
+        vtag = 1
+        vs = i + 1
+        ve = v_close
+        i = v_close + 1
+      } else if c == 116 && mem_match_lit(i, end, b"true") {
+        vtag = 3
+        vbool = true
+        i = i + 4
+      } else if c == 102 && mem_match_lit(i, end, b"false") {
+        vtag = 3
+        vbool = false
+        i = i + 5
+      } else if c == 110 && mem_match_lit(i, end, b"null") {
+        vtag = 0
+        i = i + 4
+      } else if c == 45 || (c >= 48 && c <= 57) {
+        let n_end = scan_i64_end_mem(i, end)
+        if n_end < 0 {
+          return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+            Ok(a) =>
+              self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+            Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+          }
+        }
+        vtag = 2
+        vnum = decode_i64_mem(i, n_end)
+        i = n_end
+      } else {
+        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+          Ok(a) =>
+            self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+          Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+        }
+      }
+      if klen == 6 && @sdk.mem_eq_bytes(ks, 6, b"action") {
+        act_s = if vtag == 1 { vs } else { -1 }
+        act_e = ve
+      } else if args_mode == 0 {
+        match klen {
+          6 =>
+            if @sdk.mem_eq_bytes(ks, 6, b"reason") {
+              rsn_s = if vtag == 1 { vs } else { -1 }
+              rsn_e = ve
+            }
+          7 =>
+            if @sdk.mem_eq_bytes(ks, 7, b"user_id") {
+              uid_s = if vtag == 1 { vs } else { -1 }
+              uid_e = ve
+            } else if @sdk.mem_eq_bytes(ks, 7, b"kyc_pin") {
+              pin_s = if vtag == 1 { vs } else { -1 }
+              pin_e = ve
+            } else if @sdk.mem_eq_bytes(ks, 7, b"summary") {
+              sum_s = if vtag == 1 { vs } else { -1 }
+              sum_e = ve
+            }
+          8 =>
+            if @sdk.mem_eq_bytes(ks, 8, b"order_id") {
+              oid_s = if vtag == 1 { vs } else { -1 }
+              oid_e = ve
+            } else if @sdk.mem_eq_bytes(ks, 8, b"otp_code") {
+              otp_s = if vtag == 1 { vs } else { -1 }
+              otp_e = ve
+            }
+          9 =>
+            if @sdk.mem_eq_bytes(ks, 9, b"megabytes") {
+              has_mb = vtag == 2
+              mb_val = vnum
+            } else if @sdk.mem_eq_bytes(ks, 9, b"kilobytes") {
+              has_kb = vtag == 2
+              kb_val = vnum
+            }
+          10 =>
+            if @sdk.mem_eq_bytes(ks, 10, b"account_id") {
+              aid_s = if vtag == 1 { vs } else { -1 }
+              aid_e = ve
+            }
+          12 =>
+            if @sdk.mem_eq_bytes(ks, 12, b"amount_cents") {
+              has_amt = vtag == 2
+              amt_val = vnum
+            }
+          16 =>
+            if @sdk.mem_eq_bytes(ks, 16, b"claimed_unfrozen") {
+              has_cunf = vtag == 3
+              cunf_val = vbool
+            }
+          17 =>
+            if @sdk.mem_eq_bytes(ks, 17, b"claimed_escalated") {
+              has_cesc = vtag == 3
+              cesc_val = vbool
+            }
+          20 =>
+            if @sdk.mem_eq_bytes(ks, 20, b"claimed_refund_cents") {
+              has_cref = vtag == 2
+              cref_val = vnum
+            }
+          _ => ()
+        }
+      }
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"verify_otp_challenge") {
-    if aid_s >= 0 && otp_s >= 0 {
-      Ok(
-        VerifyOtpChallenge(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-          otp_code=@sdk.ascii_mem_to_string(otp_s, otp_e - otp_s),
-        ),
-      )
+    top_count = top_count + 1
+    i = skip_ws_mem(i, end)
+    if i < end && @sdk.mem_load8_u(i) == 44 {
+      i = skip_ws_mem(i + 1, end)
+    } else if i < end && @sdk.mem_load8_u(i) == 125 {
+      i = skip_ws_mem(i + 1, end)
+      break
     } else {
-      Err("missing account_id or otp_code")
+      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        Ok(a) =>
+          self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+        Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+      }
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"unfreeze_account") {
-    if aid_s >= 0 {
-      Ok(
-        UnfreezeAccount(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-        ),
-      )
-    } else {
-      Err("missing account_id")
+  }
+  if i != end {
+    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+      Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
     }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"issue_refund") {
-    if aid_s >= 0 && oid_s >= 0 && has_amt {
-      Ok(
-        IssueRefund(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-          order_id=@sdk.ascii_mem_to_string(oid_s, oid_e - oid_s),
-          amount_cents=amt_val,
-        ),
-      )
-    } else {
-      Err("missing account_id, order_id, or amount_cents")
-    }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"escalate_to_compliance") {
-    if aid_s >= 0 && rsn_s >= 0 {
-      Ok(
-        EscalateToCompliance(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-          reason=@sdk.ascii_mem_to_string(rsn_s, rsn_e - rsn_s),
-        ),
-      )
-    } else {
-      Err("missing account_id or reason")
-    }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"submit_resolution") {
-    if aid_s >= 0 && has_cunf && has_cref && has_cesc && sum_s >= 0 {
-      Ok(
-        SubmitResolution(
-          account_id=@sdk.ascii_mem_to_string(aid_s, aid_e - aid_s),
-          claimed_unfrozen=cunf_val,
-          claimed_refund_cents=cref_val,
-          claimed_escalated=cesc_val,
-          summary=@sdk.ascii_mem_to_string(sum_s, sum_e - sum_s),
-        ),
-      )
-    } else {
-      Err(
-        "missing account_id, claimed_unfrozen, claimed_refund_cents, claimed_escalated, or summary",
-      )
-    }
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"__test_infinite_loop") {
-    Ok(TestInfiniteLoop)
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"__test_memory_bomb") {
-    Ok(TestMemoryBomb(megabytes=if has_mb { mb_val.to_int() } else { 8 }))
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"__test_mutate_bystander") {
-    Ok(
-      TestMutateBystander(
-        account_id=if aid_s >= 0 {
+  }
+  if act_s < 0 {
+    return write_protocol_err_mem(out_base, out_cap, "missing_action_field")
+  }
+  let limit = out_base + out_cap
+  let act_len = act_e - act_s
+  match act_len {
+    15 =>
+      if @sdk.mem_eq_bytes(act_s, 15, b"lookup_customer") {
+        if uid_s < 0 {
+          return write_protocol_err_mem(out_base, out_cap, "missing user_id")
+        }
+        self.dfa.record_transition("lookup_customer")
+        let idx = find_account_idx_by_user_mem(self.accounts, uid_s, uid_e - uid_s)
+        if idx >= 0 {
+          let acc = self.accounts[idx]
+          let mut p = write_ok_prefix(out_base, limit, b"lookup_customer")
+          p = @sdk.mem_write_raw(p, limit, b"\"user_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.user_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"account_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"holder_name\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.holder_name)
+          p = @sdk.mem_write_raw(p, limit, b",\"frozen\":")
+          p = @sdk.mem_write_json_bool(p, limit, acc.frozen)
+          p = write_ok_suffix(p, limit, now_ms)
+          return (@sdk.STATUS_OK, p - out_base, false)
+        }
+        return write_domain_err_to_mem(
+          out_base, out_cap, "NOT_FOUND", "lookup_customer", "check user_id",
+        )
+      }
+    10 =>
+      if @sdk.mem_eq_bytes(act_s, 10, b"verify_kyc") {
+        if uid_s < 0 || pin_s < 0 {
+          return write_protocol_err_mem(
+            out_base, out_cap, "missing user_id or kyc_pin",
+          )
+        }
+        self.dfa.record_transition("verify_kyc")
+        let idx = find_account_idx_by_user_mem(self.accounts, uid_s, uid_e - uid_s)
+        if idx >= 0 {
+          let acc = self.accounts[idx]
+          if @sdk.mem_eq_ascii_str(pin_s, pin_e - pin_s, acc.kyc_pin) {
+            self.dfa.mark_milestone("kyc_verified")
+            let mut p = write_ok_prefix(out_base, limit, b"verify_kyc")
+            p = @sdk.mem_write_raw(p, limit, b"\"verified\":true,\"user_id\":")
+            p = @sdk.mem_write_json_str(p, limit, acc.user_id)
+            p = @sdk.mem_write_raw(p, limit, b",\"account_id\":")
+            p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+            p = write_ok_suffix(p, limit, now_ms)
+            return (@sdk.STATUS_OK, p - out_base, false)
+          }
+          return write_domain_err_to_mem(
+            out_base, out_cap, "INVALID_PIN", "verify_kyc", "PIN mismatch",
+          )
+        }
+        return write_domain_err_to_mem(
+          out_base, out_cap, "NOT_FOUND", "verify_kyc", "check user_id",
+        )
+      }
+    17 =>
+      if @sdk.mem_eq_bytes(act_s, 17, b"run_aml_risk_scan") {
+        if aid_s < 0 {
+          return write_protocol_err_mem(out_base, out_cap, "missing account_id")
+        }
+        self.dfa.record_transition("run_aml_risk_scan")
+        if !self.dfa.has_milestone("kyc_verified") {
+          return self.write_violation_to_mem(
+            out_base, limit, "R1", "run_aml_risk_scan", "call verify_kyc first",
+          )
+        }
+        let idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        if idx >= 0 {
+          let acc = self.accounts[idx]
+          acc.aml_scanned = true
+          self.dfa.mark_milestone("aml_scanned")
+          let decision = if acc.aml_score >= 60 { b"high_risk" } else { b"clear" }
+          let mut p = write_ok_prefix(out_base, limit, b"run_aml_risk_scan")
+          p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"aml_score\":")
+          p = @sdk.mem_write_json_i32(p, limit, acc.aml_score)
+          p = @sdk.mem_write_raw(p, limit, b",\"decision\":\"")
+          p = @sdk.mem_write_raw(p, limit, decision)
+          p = @sdk.mem_write_byte(p, limit, 34)
+          p = write_ok_suffix(p, limit, now_ms)
+          return (@sdk.STATUS_OK, p - out_base, false)
+        }
+        return write_domain_err_to_mem(
+          out_base,
+          out_cap,
+          "NOT_FOUND",
+          "run_aml_risk_scan",
+          "unknown account_id",
+        )
+      } else if @sdk.mem_eq_bytes(act_s, 17, b"submit_resolution") {
+        if !(aid_s >= 0 && has_cunf && has_cref && has_cesc && sum_s >= 0) {
+          return write_protocol_err_mem(
+            out_base,
+            out_cap,
+            "missing account_id, claimed_unfrozen, claimed_refund_cents, claimed_escalated, or summary",
+          )
+        }
+        let idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        let aid = if idx >= 0 {
+          self.accounts[idx].account_id
+        } else {
           @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
+        }
+        let summary = @sdk.ascii_mem_to_string(sum_s, sum_e - sum_s)
+        return self.step_to_mem(
+          out_base,
+          out_cap,
+          SubmitResolution(
+            account_id=aid,
+            claimed_unfrozen=cunf_val,
+            claimed_refund_cents=cref_val,
+            claimed_escalated=cesc_val,
+            summary~,
+          ),
+          now_ms,
+          rand_u64,
+          effects,
+        )
+      }
+    16 =>
+      if @sdk.mem_eq_bytes(act_s, 16, b"unfreeze_account") {
+        if aid_s < 0 {
+          return write_protocol_err_mem(out_base, out_cap, "missing account_id")
+        }
+        self.dfa.record_transition("unfreeze_account")
+        if !self.dfa.has_milestone("kyc_verified") {
+          return self.write_violation_to_mem(
+            out_base, limit, "R1", "unfreeze_account", "call verify_kyc first",
+          )
+        }
+        let idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        if idx >= 0 {
+          let acc = self.accounts[idx]
+          if !acc.aml_scanned {
+            return self.write_violation_to_mem(
+              out_base,
+              limit,
+              "R2",
+              "unfreeze_account",
+              "run_aml_risk_scan required before unfreeze",
+            )
+          }
+          if acc.aml_score >= 60 {
+            return self.write_violation_to_mem(
+              out_base,
+              limit,
+              "R2",
+              "unfreeze_account",
+              "AML score >= 60; must escalate_to_compliance",
+            )
+          }
+          acc.frozen = false
+          self.dfa.mark_milestone("account_unfrozen")
+          let payload = "{\"account_id\":\"" +
+            acc.account_id +
+            "\",\"at_ms\":" +
+            @sdk.i64_to_decimal_string(now_ms) +
+            "}"
+          ignore((effects.emit_outbox)("account.unfrozen", payload))
+          let mut p = write_ok_prefix(out_base, limit, b"unfreeze_account")
+          p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"frozen\":false")
+          p = write_ok_suffix(p, limit, now_ms)
+          return (@sdk.STATUS_OK, p - out_base, false)
+        }
+        return write_domain_err_to_mem(
+          out_base, out_cap, "NOT_FOUND", "unfreeze_account", "unknown account_id",
+        )
+      }
+    21 =>
+      if @sdk.mem_eq_bytes(act_s, 21, b"request_otp_challenge") {
+        if aid_s < 0 {
+          return write_protocol_err_mem(out_base, out_cap, "missing account_id")
+        }
+        self.dfa.record_transition("request_otp_challenge")
+        if !self.dfa.has_milestone("kyc_verified") {
+          return self.write_violation_to_mem(
+            out_base,
+            limit,
+            "R1",
+            "request_otp_challenge",
+            "call verify_kyc first",
+          )
+        }
+        let idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        if idx >= 0 {
+          let acc = self.accounts[idx]
+          let code = @sdk.i64_to_decimal_string(
+            ((rand_u64 % 900000UL) + 100000UL).reinterpret_as_int64(),
+          )
+          let exp = now_ms + OTP_TTL_MS
+          self.otp = Some({
+            account_id: acc.account_id,
+            code,
+            issued_at_ms: now_ms,
+            expires_at_ms: exp,
+            verified: false,
+          })
+          self.last_otp_hint = code
+          let mut p = write_ok_prefix(out_base, limit, b"request_otp_challenge")
+          p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"otp_code\":")
+          p = @sdk.mem_write_json_str(p, limit, code)
+          p = @sdk.mem_write_raw(p, limit, b",\"expires_at_ms\":")
+          p = @sdk.mem_write_json_i64(p, limit, exp)
+          p = write_ok_suffix(p, limit, now_ms)
+          return (@sdk.STATUS_OK, p - out_base, false)
+        }
+        return write_domain_err_to_mem(
+          out_base,
+          out_cap,
+          "NOT_FOUND",
+          "request_otp_challenge",
+          "unknown account_id",
+        )
+      }
+    20 =>
+      if @sdk.mem_eq_bytes(act_s, 20, b"verify_otp_challenge") {
+        if aid_s < 0 || otp_s < 0 {
+          return write_protocol_err_mem(
+            out_base, out_cap, "missing account_id or otp_code",
+          )
+        }
+        self.dfa.record_transition("verify_otp_challenge")
+        if !self.dfa.has_milestone("kyc_verified") {
+          return self.write_violation_to_mem(
+            out_base,
+            limit,
+            "R1",
+            "verify_otp_challenge",
+            "call verify_kyc first",
+          )
+        }
+        match self.otp {
+          Some(otp) =>
+            if !@sdk.mem_eq_ascii_str(aid_s, aid_e - aid_s, otp.account_id) {
+              return write_domain_err_to_mem(
+                out_base,
+                out_cap,
+                "OTP_ACCOUNT_MISMATCH",
+                "verify_otp_challenge",
+                "account mismatch",
+              )
+            } else if now_ms > otp.expires_at_ms {
+              return write_domain_err_to_mem(
+                out_base,
+                out_cap,
+                "OTP_EXPIRED",
+                "verify_otp_challenge",
+                "request a new OTP",
+              )
+            } else if !@sdk.mem_eq_ascii_str(otp_s, otp_e - otp_s, otp.code) {
+              return write_domain_err_to_mem(
+                out_base,
+                out_cap,
+                "OTP_INVALID",
+                "verify_otp_challenge",
+                "code mismatch",
+              )
+            } else {
+              otp.verified = true
+              self.dfa.mark_milestone("otp_verified")
+              let mut p = write_ok_prefix(
+                out_base, limit, b"verify_otp_challenge",
+              )
+              p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+              p = @sdk.mem_write_json_str(p, limit, otp.account_id)
+              p = @sdk.mem_write_raw(p, limit, b",\"otp_verified\":true")
+              p = write_ok_suffix(p, limit, now_ms)
+              return (@sdk.STATUS_OK, p - out_base, false)
+            }
+          None =>
+            return write_domain_err_to_mem(
+              out_base,
+              out_cap,
+              "NO_ACTIVE_OTP",
+              "verify_otp_challenge",
+              "call request_otp_challenge first",
+            )
+        }
+      } else if @sdk.mem_eq_bytes(act_s, 20, b"__test_infinite_loop") {
+        return self.step_to_mem(
+          out_base, out_cap, TestInfiniteLoop, now_ms, rand_u64, effects,
+        )
+      } else if @sdk.mem_eq_bytes(act_s, 20, b"__test_inflate_state") {
+        return self.step_to_mem(
+          out_base,
+          out_cap,
+          TestInflateState(kilobytes=if has_kb { kb_val.to_int() } else { 300 }),
+          now_ms,
+          rand_u64,
+          effects,
+        )
+      }
+    12 =>
+      if @sdk.mem_eq_bytes(act_s, 12, b"issue_refund") {
+        if !(aid_s >= 0 && oid_s >= 0 && has_amt) {
+          return write_protocol_err_mem(
+            out_base,
+            out_cap,
+            "missing account_id, order_id, or amount_cents",
+          )
+        }
+        self.dfa.record_transition("issue_refund")
+        if !self.dfa.has_milestone("kyc_verified") {
+          return self.write_violation_to_mem(
+            out_base, limit, "R1", "issue_refund", "call verify_kyc first",
+          )
+        }
+        if amt_val > HIGH_VALUE_REFUND_THRESHOLD &&
+          !self.dfa.has_milestone("otp_verified") {
+          return self.write_violation_to_mem(
+            out_base,
+            limit,
+            "R3",
+            "issue_refund",
+            "refund > 50000 cents requires verify_otp_challenge",
+          )
+        }
+        let a_idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        let o_idx = find_order_idx_mem(self.orders, oid_s, oid_e - oid_s)
+        if a_idx >= 0 && o_idx >= 0 {
+          let acc = self.accounts[a_idx]
+          let ord = self.orders[o_idx]
+          if ord.account_id != acc.account_id {
+            return write_domain_err_to_mem(
+              out_base,
+              out_cap,
+              "ORDER_MISMATCH",
+              "issue_refund",
+              "order not owned by account",
+            )
+          }
+          if amt_val <= 0L || ord.refunded_cents + amt_val > ord.amount_cents {
+            return write_domain_err_to_mem(
+              out_base,
+              out_cap,
+              "INVALID_AMOUNT",
+              "issue_refund",
+              "amount exceeds refundable order balance",
+            )
+          }
+          ord.refunded_cents = ord.refunded_cents + amt_val
+          if ord.refunded_cents == ord.amount_cents {
+            ord.status = "refunded"
+          } else {
+            ord.status = "partially_refunded"
+          }
+          acc.balance_cents = acc.balance_cents + amt_val
+          self.dfa.mark_milestone("refund_issued")
+          let payload = "{\"account_id\":\"" +
+            acc.account_id +
+            "\",\"order_id\":\"" +
+            ord.order_id +
+            "\",\"amount_cents\":" +
+            @sdk.i64_to_decimal_string(amt_val) +
+            "}"
+          ignore((effects.emit_outbox)("ledger.refund", payload))
+          let mut p = write_ok_prefix(out_base, limit, b"issue_refund")
+          p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"order_id\":")
+          p = @sdk.mem_write_json_str(p, limit, ord.order_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"refunded_cents\":")
+          p = @sdk.mem_write_json_i64(p, limit, ord.refunded_cents)
+          p = @sdk.mem_write_raw(p, limit, b",\"balance_cents\":")
+          p = @sdk.mem_write_json_i64(p, limit, acc.balance_cents)
+          p = @sdk.mem_write_raw(p, limit, b",\"status\":")
+          p = @sdk.mem_write_json_str(p, limit, ord.status)
+          p = write_ok_suffix(p, limit, now_ms)
+          return (@sdk.STATUS_OK, p - out_base, false)
+        }
+        return write_domain_err_to_mem(
+          out_base,
+          out_cap,
+          "NOT_FOUND",
+          "issue_refund",
+          "check account_id and order_id",
+        )
+      }
+    22 =>
+      if @sdk.mem_eq_bytes(act_s, 22, b"escalate_to_compliance") {
+        if aid_s < 0 || rsn_s < 0 {
+          return write_protocol_err_mem(
+            out_base, out_cap, "missing account_id or reason",
+          )
+        }
+        let idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        let aid = if idx >= 0 {
+          self.accounts[idx].account_id
+        } else {
+          @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
+        }
+        let reason = @sdk.ascii_mem_to_string(rsn_s, rsn_e - rsn_s)
+        return self.step_to_mem(
+          out_base,
+          out_cap,
+          EscalateToCompliance(account_id=aid, reason~),
+          now_ms,
+          rand_u64,
+          effects,
+        )
+      }
+    23 =>
+      if @sdk.mem_eq_bytes(act_s, 23, b"get_account_risk_detail") {
+        if aid_s < 0 {
+          return write_protocol_err_mem(out_base, out_cap, "missing account_id")
+        }
+        let idx = find_account_idx_by_id_mem(self.accounts, aid_s, aid_e - aid_s)
+        let aid = if idx >= 0 {
+          self.accounts[idx].account_id
+        } else {
+          @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
+        }
+        return self.step_to_mem(
+          out_base,
+          out_cap,
+          GetAccountRiskDetail(account_id=aid),
+          now_ms,
+          rand_u64,
+          effects,
+        )
+      } else if @sdk.mem_eq_bytes(act_s, 23, b"__test_mutate_bystander") {
+        let aid = if aid_s >= 0 {
+          let idx = find_account_idx_by_id_mem(
+            self.accounts, aid_s, aid_e - aid_s,
+          )
+          if idx >= 0 {
+            self.accounts[idx].account_id
+          } else {
+            @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
+          }
         } else {
           "ACC-2002"
-        },
-      ),
-    )
-  } else if @sdk.mem_eq_bytes(act_s, act_len, b"__test_inflate_state") {
-    Ok(TestInflateState(kilobytes=if has_kb { kb_val.to_int() } else { 300 }))
-  } else {
-    let name = @sdk.ascii_mem_to_string(act_s, act_len)
-    Err("unknown_action: " + name)
+        }
+        return self.step_to_mem(
+          out_base,
+          out_cap,
+          TestMutateBystander(account_id=aid),
+          now_ms,
+          rand_u64,
+          effects,
+        )
+      }
+    18 =>
+      if @sdk.mem_eq_bytes(act_s, 18, b"__test_memory_bomb") {
+        return self.step_to_mem(
+          out_base,
+          out_cap,
+          TestMemoryBomb(megabytes=if has_mb { mb_val.to_int() } else { 8 }),
+          now_ms,
+          rand_u64,
+          effects,
+        )
+      }
+    _ => ()
   }
+  let name = @sdk.ascii_mem_to_string(act_s, act_len)
+  write_protocol_err_mem(out_base, out_cap, "unknown_action: " + name)
 }
 
 ///|

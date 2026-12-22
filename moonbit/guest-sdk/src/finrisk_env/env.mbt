@@ -94,25 +94,13 @@ pub fn guest_step(ptr : Int32, len : Int32) -> Int32 {
       s
     }
   }
-  let action = match @finrisk_core.parse_action_mem(ptr, len) {
-    Ok(a) => a
-    Err(msg) => {
-      let err_len = @sdk.write_compact_error_to_mem(
-        @sdk.OUT_BUF_BASE,
-        @sdk.OUT_BUF_CAP,
-        "PROTOCOL_ERROR",
-        "guest_step",
-        msg,
-      )
-      return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
-    }
-  }
   let now = @host_bus.now_ms()
   let rnd = @host_bus.random_u64()
-  let (status, out_len, prune) = state.step_to_mem(
+  let (status, out_len, prune) = state.exec_step_mem(
+    ptr,
+    len,
     @sdk.OUT_BUF_BASE,
     @sdk.OUT_BUF_CAP,
-    action,
     now,
     rnd,
     live_effects(),

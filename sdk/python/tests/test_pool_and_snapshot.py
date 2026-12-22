@@ -175,3 +175,43 @@ def test_readonly_evaluate_and_state_hash_preserve_worker_pin(tmp_path):
     hits1 = pool.telemetry_snapshot()["worker_hot_hits"]
     assert hits1 >= hits0 + 4
 
+
+def test_cow_stamp_in_place_reuse_and_interleaved_fork_isolation(tmp_path):
+    """Exercise unshared in-place `Arc::get_mut` chunk updates interleaved with `snapshot()`/`fork()`
+    and worker slot migration (> num_workers) to verify ABA-free `CowChunk::stamp` isolation."""
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_stamp", num_workers=2, max_trajectory_records=0)
+    env_ids = pool.create_envs(12, base_seed=500)
+    kyc = json.dumps({"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}})
+    aml = json.dumps({"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}})
+    unf = json.dumps({"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}})
+    lk = json.dumps({"action": "lookup_customer", "args": {"user_id": "USR-1001"}})
+
+    # All 12 envs start sharing the template Arc; Turn 1 triggers CoW fork, Turn 2+ mutates unshared in place.
+    pool.step_batch(env_ids, [kyc] * len(env_ids), transactional=True)
+    snap_post_kyc = pool.snapshot(env_ids[0])
+    hash_post_kyc = pool.state_hash(env_ids[0])
+
+    # Step unshared envs across multiple turns & force migration over 2 worker slots.
+    pool.step_batch(env_ids, [aml] * len(env_ids), transactional=True)
+    snap_post_aml = pool.snapshot(env_ids[0])
+    hash_post_aml = pool.state_hash(env_ids[0])
+    assert hash_post_aml != hash_post_kyc
+
+    # Mutate env_ids[0] further (now sharing snap_post_aml, forcing CoW copy again) and check siblings.
+    pool.step_batch(env_ids, [unf] * len(env_ids), transactional=True)
+    hash_post_unf = pool.state_hash(env_ids[0])
+    assert hash_post_unf != hash_post_aml
+
+    # Read-only lookup rotates across 2 workers without changing canonical state hash.
+    pool.step_batch(env_ids, [lk] * len(env_ids), transactional=True)
+    assert pool.state_hash(env_ids[0]) == hash_post_unf
+
+    # Previously captured snapshots must remain bitwise intact!
+    b_kyc = pool.fork(snap_post_kyc)
+    b_aml = pool.fork(snap_post_aml)
+    assert pool.state_hash(b_kyc) == hash_post_kyc
+    assert pool.state_hash(b_aml) == hash_post_aml
+    assert pool.state_hash(env_ids[5]) == hash_post_unf
+    assert pool.evaluate(b_kyc).hard_gate_passed is False
+
+

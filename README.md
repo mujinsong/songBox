@@ -19,7 +19,7 @@
 - **One-line definition**: An in-process pooled Wasm control plane, microsecond state-forking engine, and co-located verifier built for multi-turn tool RL (RLVR / GRPO / MCTS / TreeRL), self-healing Code Mode execution, and multi-tenant MCP plugin hosting.
 - **Complements MoonBit's official CLI**: Official MoonBit tooling covers single-file `.mbtx` scripts, `mooncakes.io/skills`, and `moonx`. SongBox fills the production server & RL cluster layer—resident pooling, CoW state branching, deterministic virtual buses, and in-memory grading.
 - **Clear boundary vs Docker / Firecracker**: SongBox intentionally does not target workloads needing a full Linux kernel, `fork()`, or heavy C/C++ toolchains (e.g., SWE-bench, OSWorld). It owns the high-density business-state simulation vacuum where containers are too heavy and dynamic Python is too fragile.
-- **Drop-in SDK integration**: RL and platform teams keep their existing Python (veRL, OpenRLHF, Gymnasium) or Go stack and drive precompiled `.wasm` environments directly (ships with [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm), **102.17 KB** after `wasm-opt -O3`).
+- **Drop-in SDK integration**: RL and platform teams keep their existing Python (veRL, OpenRLHF, Gymnasium) or Go stack and drive precompiled `.wasm` environments directly (ships with [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm), **105.65 KB** after `wasm-opt -O3`).
 
 ## 4-Layer Architecture
 
@@ -32,21 +32,21 @@ flowchart TB
 
     subgraph L2["Layer 2: Runtime Control Kernel (crates/songbox-core)"]
         AOT["AotCacheManager<br/>Auto-Export Mutable Globals + .cwasm mmap"]
-        POOL["Lock-Free HotWorker Pool<br/>64-Shard Table · 3-Tier Slot Affinity · 1-Call MMIO · Readonly Repin"]
-        SNAP["TripletSnapshot Engine<br/>Option&lt;Arc&gt; Zero-Atomic CoW · First-Diff Skip · SBSN v1 Sparse Wire"]
+        POOL["Cache-Line-Aligned HotWorker Pool<br/>64-Shard Table · 3-Tier Affinity · Batch Telemetry · Inline len&lt;4"]
+        SNAP["TripletSnapshot Engine<br/>Stamped CowChunk · Unshared Arc::get_mut Reuse · SBSN v1 Wire"]
         BUS["Deterministic Virtual Host Bus<br/>Logical Clock · ChaCha8Rng · CoWMemFS · Semantic HTTP Stubs · Outbox"]
         GUARD["Fuses & Observability<br/>Fuel · 1ms Epoch · StoreLimits · VecDeque Ring / OpenTelemetry"]
         CM["CodeMode / MCP Bridge<br/>SKILL.md→Policy/.mbti · Distiller · Warm JIT Slot Pool + Disk Cache"]
     end
 
     subgraph L3["Layer 3: Cross-Language ABI Layer"]
-        FFI["crates/songbox-ffi (C-ABI / songbox.h)<br/>crates/songbox-py (PyO3 abi3-py39, GIL-free)"]
+        FFI["crates/songbox-ffi (C-ABI / songbox.h)<br/>crates/songbox-py (PyO3 abi3-py39, Arena Batch)"]
         MMIO["Core Wasm 64 KiB MMIO Protocol<br/>guest_alloc / init / step / verify / canonical_state"]
     end
 
     subgraph L4["Layer 4: MoonBit Guest SDK & Environments (moonbit/)"]
-        SDK["src/sdk & src/host_bus<br/>#borrow memory.copy · Direct MMIO Writers · ComplianceDFA · Verifier"]
-        ENV["src/finrisk_core & src/finrisk_env<br/>tau-bench-style FinRisk Env · Zero-Alloc Parser · Zero-Heap Verifier & SBFK v1"]
+        SDK["src/sdk & src/host_bus<br/>#borrow memory.copy · Word mem_eq_bytes · Pre-Sized ComplianceDFA"]
+        ENV["src/finrisk_core & src/finrisk_env<br/>tau-bench-style FinRisk Env · Fused exec_step_mem · Zero-Heap Verifier & SBFK v1"]
         WS["codemode-workspace<br/>Warm Incremental Check & wasm-opt JIT Promotion Workspace"]
     end
 
@@ -62,42 +62,42 @@ Deep dive, MMIO register layout, and invariants: **[docs/ARCHITECTURE.md](./docs
 
 ## Five Core Technical Breakthroughs
 
-1. **High-Density Zero-Heap Execution Kernel**: Compiles environments to `.cwasm` (`571.82 KB`, mmap-shared read-only code pages) and converges Wasmtime's default 4 GiB 64-bit virtual memory reservation to `2 MiB`. Combines a **64-shard** `envs` table, **16-shard** `snapshots` table, **3-tier deterministic slot affinity** (**99.80%** hit rate across 8 slots), inline `len() == 1` fast-paths for `step_batch` / `evaluate_batch` / `reset_batch`, PyO3 `PyString::to_cow()` pointer deduplication, **1-call static MMIO**, and MoonBit **`#borrow` `memory.copy` + zero-heap direct linear-memory `parse_action_mem` / `step_to_mem` / `verify_to_mem` / `write_canonical_to_mem`** + `%string.unsafe_from_uint16_fixedarray` — cutting `guest_verify` Fuel **56.8×** (from `208,573` → **`3,673`** instructions!) and `guest_step` to **`19,433`** instructions.
-2. **Microsecond Zero-Atomic CoW & Sparse Portable Snapshots**: Locks MoonBit `--target wasm` (compile-time Perceus RC, linear memory, zero background GC pauses). Captures `(Linear Memory, Mutable Globals, HostCtx)` atomically; stores all-zero 4 KiB / 64 KiB blocks as `None` (eliminating cross-core atomic refcount contention) and short-circuits unchanged `SmallCowChunks` with **zero `Vec`/`Box` allocations** on first-diff scan. `guest_canonical_state()` streams binary `SBFK` v1 straight to `OUT_BUF_BASE` (`milestones` kept pre-sorted; `OnceLock` cached **1.52M hashes/s** single / **2.16M hashes/s** batch / **187.8k/s** cold binary). Exports/imports BLAKE3-verified sparse **`SBSN` v1** blobs (`44.31 KB`, `13.06 µs` export / `14.25 µs` import) including exact `ChaCha8Rng` `(seed, stream, word_pos)` continuation across nodes.
-3. **Deterministic Virtual Bus & Repinned Co-located Verifier**: Zero ambient guest authority—logical clock, `ChaCha8Rng`, `CoWMemFS` ($O(1)$ quota tracking), semantic HTTP stubs (dropping ephemeral keys like `request_id`/`trace_id`/`nonce`), and transactional Outbox (truncated on non-zero status). `ComplianceDFA` lives in the same linear memory so forks clone compliance state and short-circuit violations immediately. `evaluate()` and `state_hash()` use `repin_after_readonly()` to preserve hot worker pinning (**`4.0 µs` hot / `7.0 µs` cold `p50`**), and `EvalOutcome` exposes native `score` / `hard_gate_passed` fields (zero GIL `json.loads` in RL reward loops!).
-4. **Code Mode Self-Healing, `wasm-opt` & Warm Pooled Persistent JIT Cache**: Converts JSON Schema or `SKILL.md` directly to compact `.mbti` contracts; runs warm `moon check --target wasm --output-json` with Levenshtein symbol repair, type-mismatch, non-exhaustive `match`, and checked-error hints; snapshots before execution for atomic rollback; optimizes compiled scripts with best-effort `wasm-opt --all-features -O3`; persists `<cache_dir>/skills/<hash>.wasm` across restarts (no `moon` CLI needed on inference nodes); and reuses up to 16 warm pooled `WarmJitSlot` instances (**`1.0 µs` `p50` / `2.0 µs` `p99`**!).
+1. **High-Density Zero-Heap Execution Kernel**: Compiles environments to `.cwasm` (`600.43 KB`, mmap-shared read-only code pages) and converges Wasmtime's default 4 GiB 64-bit virtual memory reservation to `2 MiB`. Uses **64-byte cache-line-aligned `AlignedWorkerSlot`** (eliminating false sharing across busy/pin atomics and redundant `try_lock`), **64-shard** `envs` / **16-shard** `snapshots`, **3-tier deterministic slot affinity** (**99.80%** hit rate), `PAR_BATCH_THRESHOLD = 4` inline execution + Rayon `with_min_len`, batched `TelemetryHub::record_batch_all`, PyO3 **contiguous `arena: String` batch extraction** (`PyList`/`PyTuple` fast path, zero `Arc<str>` churn), and MoonBit **`#borrow` `memory.copy` + word-aligned `mem_eq_bytes` + pre-sized `ComplianceDFA` + fused single-pass unboxed `exec_step_mem`** — cutting `guest_step` Fuel to **`8,583`** and `guest_verify` Fuel **56.8×** (from `208,573` → **`3,673`** instructions)!
+2. **Microsecond ABA-Free Stamped CoW & In-Place Unshared Reuse**: Locks MoonBit `--target wasm` (compile-time Perceus RC, linear memory, zero background GC pauses). Wraps 4 KiB / 64 KiB blocks in monotonic 64-bit stamped **`CowChunk<N>`** (immune to allocator ABA); all-zero blocks stay `None`. When an env is unshared (`Arc::strong_count == 1`), `update_or_capture_clean_triplet()` mutates `CowChunk` buffers **in place via `Arc::get_mut`**, eliminating per-step `Vec`/`Box` heap churn while preserving exact CoW branching for `snapshot()`/`fork()`. `guest_canonical_state()` streams binary `SBFK` v1 straight to `OUT_BUF_BASE` (**1.52M hashes/s** single / **2.32M hashes/s** batch / **182.4k/s** cold binary). Exports/imports BLAKE3-verified sparse **`SBSN` v1** blobs (`44.31 KB`, `13.09 µs` export / `14.02 µs` import).
+3. **Deterministic Virtual Bus & Repinned Co-located Verifier**: Zero ambient guest authority—logical clock, `ChaCha8Rng`, `CoWMemFS` ($O(1)$ quota tracking), semantic HTTP stubs (dropping ephemeral keys like `request_id`/`trace_id`/`nonce`), and transactional Outbox (truncated on non-zero status). `ComplianceDFA` lives in the same linear memory so forks clone compliance state and short-circuit violations immediately. `evaluate()` and `state_hash()` use `repin_after_readonly()` to preserve hot worker pinning (**`7.0 µs` hot / `7.0 µs` cold `p50`**), and `EvalOutcome` exposes native `score` / `hard_gate_passed` fields (zero GIL `json.loads` in RL reward loops).
+4. **Code Mode Self-Healing, `wasm-opt` & Warm Pooled Persistent JIT Cache**: Converts JSON Schema or `SKILL.md` directly to compact `.mbti` contracts; runs warm `moon check --target wasm --output-json` with Levenshtein symbol repair, type-mismatch, non-exhaustive `match`, and checked-error hints; snapshots before execution for atomic rollback; optimizes compiled scripts with best-effort `wasm-opt --all-features -O3`; persists `<cache_dir>/skills/<hash>.wasm` across restarts (no `moon` CLI needed on inference nodes); and reuses up to 16 warm pooled `WarmJitSlot` instances (**`1.0 µs` `p50` / `2.0 µs` `p99`**).
 5. **Full Python & Go 4-Layer Parity, Least-Privilege `SKILL.md` & RL Adapters**: Fuel + 1 ms Epoch + `StoreLimits` hard fuses; `VecDeque` $O(1)$ trajectory ring + OpenTelemetry; `SkillDir` least-privilege auto-binding and full MCP 2024-11-05 (`initialize`, `ping`, `notifications/*`, `tools/list`, `tools/call`, batch arrays) in **both Python and Go SDKs** (including Go `CodeModeEngine`, `ExportOpenAITools`, `ExportSkillMBTI`, and `SchemaToMBTI`); Python ships `GRPOGroupRunner` (`rollout_batch_groups` + `cleanup_branches=True`) and `VectorSandboxEnv` (`autoreset=True`, fast terminal-action precheck).
 
 ## 10,000-Environment Benchmark (2 vCPU)
 
-Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) · [benchmarks/results/metrics.json](./benchmarks/results/metrics.json) (`.wasm` **102.17 KB** / `.cwasm` **571.82 KB**, `8` auto-exported mutable globals).
+Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) · [benchmarks/results/metrics.json](./benchmarks/results/metrics.json) (`.wasm` **105.65 KB** / `.cwasm` **600.43 KB**, `8` auto-exported mutable globals).
 
 | Metric | SongBox (Measured, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` procs) | Docker Container (Ref) |
 | --- | ---: | ---: | ---: |
-| **10,000 Concurrent Envs Memory** | **152.7 MB (0.149 GB)** | 205.0 GB (projected) | 390.6 GB |
-| **Memory per Env** | **15.64 KB (active) / 0.05 KB (idle)** | 20.99 MB / proc | 40.0 MB / container |
-| **Est. Max Envs (16 GB Node)** | **1,072,876** | 780 | 409 |
-| **10,000-Env Spawn Time** | **4.05 ms** | N/A | N/A |
-| **5-Turn 50,000-Step Rollout** | **0.554 s (90,325.1 steps/s, p50 16 µs)** | OOM | OOM |
-| **Hot-Pinned Throughput** | **96,828.2 steps/s (99.80% hit rate)** | 13,149.7 steps/s | 350 steps/s |
-| **Single Snapshot + Fork (p50 / p99)** | **0.67 µs / 1.17 µs** | 116.74 µs / 186.62 µs | 150,000 / 350,000 µs |
-| **GRPO Batch Fork (8,000 branches)** | **6.63 ms (0.828 µs/branch)** | N/A | N/A |
-| **Sparse `SBSN` v1 Export / Import** | **44.31 KB (13.06 µs / 14.25 µs p50)** | N/A | N/A |
-| **BLAKE3 `state_hash()` Throughput** | **1.52M/s single · 2.16M/s batch · 187.8k/s cold** | N/A | N/A |
+| **10,000 Concurrent Envs Memory** | **150.3 MB (0.147 GB)** | 205.6 GB (projected) | 390.6 GB |
+| **Memory per Env** | **15.39 KB (active) / 0.12 KB (idle)** | 21.05 MB / proc | 40.0 MB / container |
+| **Est. Max Envs (16 GB Node)** | **1,090,307** | 778 | 409 |
+| **10,000-Env Spawn Time** | **4.26 ms** | N/A | N/A |
+| **5-Turn 50,000-Step Rollout** | **0.482 s (103,768.5 steps/s, p50 14 µs)** | OOM | OOM |
+| **Hot-Pinned Throughput** | **75,818.0 steps/s (99.80% hit rate)** | 11,506.5 steps/s | 350 steps/s |
+| **Single Snapshot + Fork (p50 / p99)** | **0.77 µs / 1.35 µs** | 118.01 µs / 185.17 µs | 150,000 / 350,000 µs |
+| **GRPO Batch Fork (8,000 branches)** | **6.97 ms (0.871 µs/branch)** | N/A | N/A |
+| **Sparse `SBSN` v1 Export / Import** | **44.31 KB (13.09 µs / 14.02 µs p50)** | N/A | N/A |
+| **BLAKE3 `state_hash()` Throughput** | **1.52M/s single · 2.32M/s batch · 182.4k/s cold** | N/A | N/A |
 | **ComplianceDFA Early Pruning** | **31.25% steps saved (300/800 pruned T1)** | N/A | N/A |
-| **Co-located Verifier (hot / cold p50)** | **4.0 µs / 7.0 µs** (p99 `7 / 16 µs`) | 87.23 µs (IPC p50) | 1,200 µs |
-| **Code Mode JIT Cached Exec (p50 / p99)** | **1.0 µs / 2.0 µs** (cold `165.8 ms`, disk reload `1.6 ms`) | N/A | N/A |
+| **Co-located Verifier (hot / cold p50)** | **7.0 µs / 7.0 µs** (p99 `17 / 23 µs`) | 88.01 µs (IPC p50) | 1,200 µs |
+| **Code Mode JIT Cached Exec (p50 / p99)** | **1.0 µs / 2.0 µs** (cold `193.7 ms`, disk reload `0.31 ms`) | N/A | N/A |
 
 ### Optimization Progression (Same 2 vCPU Host)
 
-| Metric | Initial Baseline | Round 1–4 | Round 5–6 | **Current (Round 7)** | Total Gain |
+| Metric | Initial Baseline | Round 5–6 | Round 7 | **Current (Round 8)** | Total Gain |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 10k Active RSS | 1,316.2 MB | 151.4–157.8 MB | 155.0 MB | **152.7 MB (15.6 KB/env)** | **88.4% ↓ (8.6× denser)** |
-| 10k Rotating Rollout | 5,723.6 steps/s | 51.7k–58.0k steps/s | 59,009.3 steps/s | **90,325.1 steps/s** | **15.8× faster** |
-| Hot-Pinned Throughput | — | — | 47,708.3 steps/s | **96,828.2 steps/s** | **2.0× vs Round 6** |
-| Guest Verify Fuel | ~208,573 | ~208,573 | 51,271 | **3,673** | **56.8× fewer instructions** |
-| Verifier `p50` (hot / cold) | 144.0 / 167.0 µs | 38.0–44.0 / 39.0–62.0 µs | 11.0 / 14.0 µs | **4.0 / 7.0 µs** | **36.0× / 23.9× faster** |
-| CodeMode JIT Cached `p50` | — | ~13 µs | 7.0 µs | **1.0 µs** | **7.0× vs Round 6** |
+| 10k Active RSS | 1,316.2 MB | 155.0 MB | 152.7 MB | **150.3 MB (15.4 KB/env)** | **88.6% ↓ (8.8× denser)** |
+| 10k Rotating Rollout | 5,723.6 steps/s | 59,009.3 steps/s | 90,325.1 steps/s | **103,768.5 steps/s** | **18.1× faster** |
+| Guest Step Fuel | ~100,000+ | 52,862 | 19,433 | **8,583** | **11.6×+ fewer instructions** |
+| Guest Verify Fuel | ~208,573 | 51,271 | 3,673 | **3,673** | **56.8× fewer instructions** |
+| Verifier `p50` (hot / cold) | 144.0 / 167.0 µs | 11.0 / 14.0 µs | 4.0 / 7.0 µs | **7.0 / 7.0 µs** | **20.6× / 23.9× faster** |
+| CodeMode JIT Cached `p50` | — | 7.0 µs | 1.0 µs | **1.0 µs** | **7.0× vs Round 6** |
 
 ## Repository Structure
 
@@ -146,10 +146,10 @@ source ./activate_env.sh
 # Build MoonBit Wasm + Rust kernel + PEP 561 typed wheel (dist/songbox-0.1.0-py3-none-any.whl)
 make wheel
 
-# Run all 4 test suites (MoonBit 8/8 + Rust 3/3 + Python 21/21 + Go 2/2 PASS)
+# Run all 4 test suites (MoonBit 9/9 + Rust 3/3 + Python 22/22 + Go 2/2 PASS)
 make test
 
-# Run standalone demos (768 batched GRPO trajectories finish in ~60 ms)
+# Run standalone demos (768 batched GRPO trajectories finish in ~70 ms)
 python examples/grpo_mcts_demo.py
 python examples/verl_grpo_pipeline.py
 

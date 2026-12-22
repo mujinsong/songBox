@@ -333,8 +333,8 @@ pub struct HotWorker {
     pub pinned_env_id: Option<u64>,
     pub pinned_generation: u64,
     dirty_high_water: usize,
-    loaded_small_ptrs: Vec<usize>,
-    loaded_page_ptrs: Vec<usize>,
+    loaded_small_stamps: Vec<u64>,
+    loaded_page_stamps: Vec<u64>,
 }
 
 impl HotWorker {
@@ -389,15 +389,15 @@ impl HotWorker {
             pinned_env_id: None,
             pinned_generation: 0,
             dirty_high_water: initial_len,
-            loaded_small_ptrs: Vec::new(),
-            loaded_page_ptrs: Vec::new(),
+            loaded_small_stamps: Vec::new(),
+            loaded_page_stamps: Vec::new(),
         })
     }
 
     #[inline]
-    fn clear_loaded_ptrs(&mut self) {
-        self.loaded_small_ptrs.clear();
-        self.loaded_page_ptrs.clear();
+    fn clear_loaded_stamps(&mut self) {
+        self.loaded_small_stamps.clear();
+        self.loaded_page_stamps.clear();
     }
 
     fn reinstantiate(&mut self, host_ctx: HostCtx) -> Result<()> {
@@ -433,7 +433,7 @@ impl HotWorker {
         self.fn_canonical = fn_canonical;
         self.uses_static_mmio_in_buf = uses_static_mmio_in_buf;
         self.dirty_high_water = self.memory.data_size(&self.store);
-        self.clear_loaded_ptrs();
+        self.clear_loaded_stamps();
         self.pinned_env_id = None;
         self.pinned_generation = 0;
         Ok(())
@@ -461,8 +461,8 @@ impl HotWorker {
         let written_high = snap.memory.restore_into(
             dst,
             self.dirty_high_water,
-            &mut self.loaded_small_ptrs,
-            &mut self.loaded_page_ptrs,
+            &mut self.loaded_small_stamps,
+            &mut self.loaded_page_stamps,
         );
         self.dirty_high_water = written_high;
 
@@ -495,9 +495,9 @@ impl HotWorker {
             parent_mem,
             known_zero_prefix,
         );
-        // Linear memory now matches `memory` bit-for-bit; record chunk/page pointers so the next
+        // Linear memory now matches `memory` bit-for-bit; record monotonic stamps so the next
         // swap onto this worker skips identical zero/static/unchanged chunks!
-        memory.populate_loaded_ptrs(&mut self.loaded_small_ptrs, &mut self.loaded_page_ptrs);
+        memory.populate_loaded_stamps(&mut self.loaded_small_stamps, &mut self.loaded_page_stamps);
 
         let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::new();
         for g in &self.mut_globals {
@@ -526,6 +526,64 @@ impl HotWorker {
             canonical_state_hash,
             raw_memory_hash,
         }
+    }
+
+    /// Updates `state_arc` in place via `Arc::get_mut` when uniquely owned (`strong_count == 1`),
+    /// avoiding `TripletSnapshot`, `Vec`, `Arc<[...]>` and 4 KiB `Box` allocations on unshared steps.
+    pub fn update_or_capture_clean_triplet(
+        &mut self,
+        state_arc: &mut Arc<TripletSnapshot>,
+        canonical_guest_json: Option<&[u8]>,
+        compute_raw_hash: bool,
+    ) {
+        if let Some(triplet_mut) = Arc::get_mut(state_arc) {
+            let mem_bytes = self.memory.data(&self.store);
+            let known_zero_prefix = if self.uses_static_mmio_in_buf {
+                MMIO_SCRATCH_END
+            } else {
+                0
+            };
+            triplet_mut
+                .memory
+                .update_in_place_with_zero_prefix(mem_bytes, known_zero_prefix);
+            triplet_mut
+                .memory
+                .populate_loaded_stamps(&mut self.loaded_small_stamps, &mut self.loaded_page_stamps);
+
+            triplet_mut.globals.clear();
+            for g in &self.mut_globals {
+                let val = g.get(&mut self.store);
+                if let Some(gv) = GlobalValue::from_val(&val) {
+                    triplet_mut.globals.push(gv);
+                }
+            }
+            triplet_mut
+                .host_ctx
+                .clone_from(&self.store.data().host_ctx);
+            if let Some(bytes) = canonical_guest_json {
+                let h = TripletSnapshot::compute_canonical_state_hash(bytes, &triplet_mut.host_ctx);
+                triplet_mut.canonical_state_hash = OnceLock::from(h);
+            } else {
+                let _ = triplet_mut.canonical_state_hash.take();
+            }
+            if compute_raw_hash {
+                let h = TripletSnapshot::compute_raw_memory_hash(
+                    &triplet_mut.memory,
+                    &triplet_mut.globals,
+                    &triplet_mut.host_ctx,
+                );
+                triplet_mut.raw_memory_hash = OnceLock::from(h);
+            } else {
+                let _ = triplet_mut.raw_memory_hash.take();
+            }
+            return;
+        }
+        let next = self.capture_clean_triplet_from_last(
+            Some(state_arc),
+            canonical_guest_json,
+            compute_raw_hash,
+        );
+        *state_arc = Arc::new(next);
     }
 
     /// Surgically zeroes only the MMIO bytes touched during the call (header + input + output
@@ -567,13 +625,13 @@ impl HotWorker {
     pub fn invalidate_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
-        self.clear_loaded_ptrs();
+        self.clear_loaded_stamps();
         self.dirty_high_water = self.memory.data_size(&self.store);
     }
 
     /// Invalidates heap pinning after a non-trapping read-only scratch call (`guest_verify` /
     /// `guest_canonical_state`) while preserving the known-zero `0x0000..0x10000` MMIO prefix
-    /// sentinel (`ZERO_PTR_SENTINEL`) so the next restore skips copying the zero MMIO page.
+    /// sentinel (`ZERO_STAMP_SENTINEL`) so the next restore skips copying the zero MMIO page.
     pub fn invalidate_heap_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
@@ -586,21 +644,21 @@ impl HotWorker {
                 let total_chunks = mem_len / crate::snapshot::SMALL_CHUNK_SIZE;
                 let zero_chunks =
                     (MMIO_SCRATCH_END / crate::snapshot::SMALL_CHUNK_SIZE).min(total_chunks);
-                self.loaded_page_ptrs.clear();
-                self.loaded_small_ptrs.clear();
-                self.loaded_small_ptrs.resize(total_chunks, 0);
-                for slot in &mut self.loaded_small_ptrs[..zero_chunks] {
-                    *slot = crate::snapshot::ZERO_PTR_SENTINEL;
+                self.loaded_page_stamps.clear();
+                self.loaded_small_stamps.clear();
+                self.loaded_small_stamps.resize(total_chunks, 0);
+                for slot in &mut self.loaded_small_stamps[..zero_chunks] {
+                    *slot = crate::snapshot::ZERO_STAMP_SENTINEL;
                 }
             } else {
                 let total_pages = mem_len / crate::snapshot::WASM_PAGE_SIZE;
                 let zero_pages =
                     (MMIO_SCRATCH_END / crate::snapshot::WASM_PAGE_SIZE).min(total_pages);
-                self.loaded_small_ptrs.clear();
-                self.loaded_page_ptrs.clear();
-                self.loaded_page_ptrs.resize(total_pages, 0);
-                for slot in &mut self.loaded_page_ptrs[..zero_pages] {
-                    *slot = crate::snapshot::ZERO_PTR_SENTINEL;
+                self.loaded_small_stamps.clear();
+                self.loaded_page_stamps.clear();
+                self.loaded_page_stamps.resize(total_pages, 0);
+                for slot in &mut self.loaded_page_stamps[..zero_pages] {
+                    *slot = crate::snapshot::ZERO_STAMP_SENTINEL;
                 }
             }
             self.dirty_high_water = mem_len;
@@ -641,7 +699,7 @@ impl HotWorker {
             data.host_ctx.rng = snap.host_ctx.rng.clone();
         }
         snap.memory
-            .populate_loaded_ptrs(&mut self.loaded_small_ptrs, &mut self.loaded_page_ptrs);
+            .populate_loaded_stamps(&mut self.loaded_small_stamps, &mut self.loaded_page_stamps);
         self.dirty_high_water = target_bytes;
         self.pinned_env_id = Some(env_id);
         self.pinned_generation = generation;
@@ -684,7 +742,7 @@ impl HotWorker {
         if self.fn_canonical.is_none() {
             return Some(Vec::new());
         }
-        self.clear_loaded_ptrs();
+        self.clear_loaded_stamps();
         let _ = self.store.set_fuel(1_000_000);
         self.store.set_epoch_deadline(50);
         let Some(ref fn_canon) = self.fn_canonical else {
@@ -873,9 +931,9 @@ impl HotWorker {
         self.store.set_fuel(fuel_budget.max(10_000))?;
         self.store.set_epoch_deadline(epoch_deadline_ticks.max(1));
 
-        // Clear chunk/page resident pointers BEFORE guest mutates linear memory so any
+        // Clear chunk/page resident stamps BEFORE guest mutates linear memory so any
         // subsequent restore/rollback is guaranteed bit-exact.
-        self.clear_loaded_ptrs();
+        self.clear_loaded_stamps();
 
         let use_static_in_buf =
             self.uses_static_mmio_in_buf && len > 0 && encoded.len() <= IN_BUF_CAP;

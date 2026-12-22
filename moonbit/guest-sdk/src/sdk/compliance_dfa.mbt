@@ -36,8 +36,8 @@ pub fn ComplianceDFA::new(
 ) -> ComplianceDFA {
   {
     step_idx: 0,
-    milestones: [],
-    transitions: [],
+    milestones: Array(capacity=6),
+    transitions: Array(capacity=12),
     violations: [],
     poisoned: false,
     short_circuit_on_violation,

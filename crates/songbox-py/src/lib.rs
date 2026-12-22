@@ -1,12 +1,12 @@
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use songbox_core::{
     schema_to_mbti, AbiCodec, CapabilityPolicy, CodeModeEngine, EvalOutcome, PoolConfig,
     SandboxPool, SkillPackage, StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 fn py_err(e: impl ToString) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -294,26 +294,29 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
-        let mut act_arcs: Vec<Arc<str>> = Vec::with_capacity(env_ids.len());
+        // Pack all distinct action strings into one contiguous arena buffer to eliminate
+        // per-element `Arc<str>` allocations and atomic refcount traffic on large batches.
+        let mut arena = String::with_capacity(env_ids.len().min(64) * 64);
+        let mut spans: Vec<(usize, usize)> = Vec::with_capacity(env_ids.len());
         let mut last_ptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
-        let mut last_arc: Option<Arc<str>> = None;
+        let mut last_span: (usize, usize) = (0, 0);
         let mut json_dumps: Option<Bound<'_, PyAny>> = None;
         let mut dumps_kw: Option<Bound<'_, PyDict>> = None;
-        for item in actions.try_iter()? {
-            let item = item?;
+
+        let mut push_item = |item: Bound<'_, PyAny>| -> PyResult<()> {
             let ptr = item.as_ptr();
             if ptr == last_ptr {
-                if let Some(ref cached) = last_arc {
-                    act_arcs.push(Arc::clone(cached));
-                    continue;
-                }
+                spans.push(last_span);
+                return Ok(());
             }
             if let Ok(py_str) = item.downcast::<PyString>() {
                 let s = py_str.to_cow()?;
-                let arc: Arc<str> = Arc::from(s.as_ref());
+                let start = arena.len();
+                arena.push_str(s.as_ref());
+                let span = (start, arena.len());
                 last_ptr = ptr;
-                last_arc = Some(Arc::clone(&arc));
-                act_arcs.push(arc);
+                last_span = span;
+                spans.push(span);
             } else {
                 if json_dumps.is_none() {
                     let json_mod = py.import("json")?;
@@ -327,17 +330,34 @@ impl PySandboxPool {
                     .unwrap()
                     .call((item,), dumps_kw.as_ref())?
                     .extract()?;
-                let arc: Arc<str> = Arc::from(dumped);
+                let start = arena.len();
+                arena.push_str(&dumped);
+                spans.push((start, arena.len()));
                 last_ptr = std::ptr::null_mut();
-                last_arc = None;
-                act_arcs.push(arc);
+            }
+            Ok(())
+        };
+
+        if let Ok(py_list) = actions.downcast::<PyList>() {
+            for item in py_list.iter() {
+                push_item(item)?;
+            }
+        } else if let Ok(py_tuple) = actions.downcast::<PyTuple>() {
+            for item in py_tuple.iter() {
+                push_item(item)?;
+            }
+        } else {
+            for item in actions.try_iter()? {
+                push_item(item?)?;
             }
         }
+
+        let act_refs: Vec<&str> = spans.iter().map(|&(s, e)| &arena[s..e]).collect();
         let res = py
             .allow_threads(|| {
                 self.inner.step_batch(
                     &env_ids,
-                    &act_arcs,
+                    &act_refs,
                     transactional,
                     fuel_budget,
                     epoch_deadline_ms,

@@ -79,6 +79,8 @@ pub fn mem_copy_from_bytes(Int32, Bytes, Int32) -> Unit
 
 pub fn mem_copy_from_string_utf16le(Int32, String, Int32) -> Unit
 
+pub fn mem_eq_ascii_str(Int32, Int32, String) -> Bool
+
 pub fn mem_eq_bytes(Int32, Int32, Bytes) -> Bool
 
 pub fn mem_load32(Int32) -> Int32

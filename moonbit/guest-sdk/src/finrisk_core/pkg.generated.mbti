@@ -90,6 +90,7 @@ pub(all) struct EnvState {
 }
 pub fn EnvState::canonical_state_json(Self) -> @json.Json
 pub fn EnvState::encode_canonical_bytes(Self) -> Bytes
+pub fn EnvState::exec_step_mem(Self, Int32, Int32, Int32, Int32, Int64, UInt64, HostEffects) -> (Int32, Int32, Bool)
 pub fn EnvState::init_scenario(String, short_circuit? : Bool) -> Self
 pub fn EnvState::step(Self, AgentAction, Int64, UInt64, HostEffects) -> (Int32, @json.Json, Bool)
 pub fn EnvState::step_to_mem(Self, Int32, Int32, AgentAction, Int64, UInt64, HostEffects) -> (Int32, Int32, Bool)

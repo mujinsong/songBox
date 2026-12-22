@@ -147,6 +147,43 @@ impl TelemetryHub {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_batch_all(
+        &self,
+        steps: u64,
+        fuel: u64,
+        max_memory_bytes: u64,
+        traps: u64,
+        pruned: u64,
+        rollbacks: u64,
+        worker_hits: u64,
+        worker_misses: u64,
+    ) {
+        self.total_steps.fetch_add(steps, Ordering::Relaxed);
+        self.total_fuel_consumed.fetch_add(fuel, Ordering::Relaxed);
+        self.max_memory_watermark_bytes
+            .fetch_max(max_memory_bytes, Ordering::Relaxed);
+        if traps > 0 {
+            self.total_traps.fetch_add(traps, Ordering::Relaxed);
+        }
+        if pruned > 0 {
+            self.total_compliance_pruned
+                .fetch_add(pruned, Ordering::Relaxed);
+        }
+        if rollbacks > 0 {
+            self.total_rollbacks.fetch_add(rollbacks, Ordering::Relaxed);
+        }
+        if worker_hits > 0 {
+            self.worker_hot_hits
+                .fetch_add(worker_hits, Ordering::Relaxed);
+        }
+        if worker_misses > 0 {
+            self.worker_hot_misses
+                .fetch_add(worker_misses, Ordering::Relaxed);
+        }
+        self.record_batch_summary(steps, fuel, traps, pruned);
+    }
+
     pub fn record_step(&self, rec: TrajectoryRecord) {
         self.record_step_counters(
             rec.fuel_consumed,
