@@ -1,0 +1,63 @@
+{
+  "timestamp": "2026-12-22T07:30:46Z",
+  "host": {
+    "platform": "Linux-5.14.0-704.el9.x86_64-x86_64-with-glibc2.34",
+    "python": "3.12.15",
+    "cpu_count": 2
+  },
+  "songbox": {
+    "num_envs": 10000,
+    "num_workers": 2,
+    "wasm_size_kb": 120.73,
+    "cwasm_size_kb": 644.51,
+    "exported_mut_globals": 8,
+    "create_10k_ms": 8.25,
+    "idle_rss_10k_mb": 11.25,
+    "active_rss_10k_mb": 1316.23,
+    "idle_kb_per_env": 0.82,
+    "active_kb_per_env": 134.78,
+    "projected_10k_memory_gb": 1.285,
+    "max_envs_on_16gb_node": 124476,
+    "rollout_total_steps": 50000,
+    "rollout_wall_sec": 8.736,
+    "steps_per_sec": 5723.6,
+    "hot_steps_per_sec": 6260.9,
+    "step_p50_us": 294.0,
+    "step_p99_us": 545.0,
+    "fork_single_p50_us": 0.66,
+    "fork_single_p95_us": 1.17,
+    "fork_single_p99_us": 1.39,
+    "grpo_fork_8000_ms": 5.36,
+    "grpo_fork_avg_us": 0.67,
+    "state_hash_per_sec": 1322249.2,
+    "state_hash_dedup_hit_rate": 0.9998,
+    "compliance_pruned_branches": 300,
+    "compliance_candidate_branches": 800,
+    "compliance_steps_saved_pct": 31.25,
+    "verify_hot_p50_us": 144.0,
+    "verify_hot_p99_us": 202.0,
+    "verify_cold_p50_us": 167.0,
+    "verify_cold_p99_us": 259.0
+  },
+  "python_mp_baseline": {
+    "workers_measured": 16,
+    "rss_per_process_mb": 20.86,
+    "projected_10k_memory_gb": 203.7,
+    "max_envs_on_16gb_node": 785,
+    "ipc_steps_per_sec": 11633.8,
+    "pickle_ipc_fork_p50_us": 100.36,
+    "pickle_ipc_fork_p99_us": 672.63,
+    "external_verify_p50_us": 61.1,
+    "external_verify_p99_us": 91.17
+  },
+  "docker_reference": {
+    "label": "Docker Container (ref)",
+    "rss_per_container_mb": 40.0,
+    "projected_10k_memory_gb": 390.6,
+    "max_envs_on_16gb_node": 409,
+    "fork_criu_p50_us": 150000.0,
+    "fork_criu_p99_us": 350000.0,
+    "rpc_steps_per_sec": 350.0,
+    "verify_http_p50_us": 1200.0
+  }
+}

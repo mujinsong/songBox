@@ -1,0 +1,25 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "songbox/codemode/tools"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub fn get_account(String) -> AccountInfo?
+
+pub fn issue_refund(String, Int64) -> Result[String, String]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.FromJson, @json.ToJson)
+pub(all) struct AccountInfo {
+  account_id : String
+  balance_cents : Int64
+  frozen : Bool
+}
+
+// Type aliases
+
+// Traits

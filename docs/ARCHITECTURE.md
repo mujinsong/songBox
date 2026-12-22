@@ -1,0 +1,118 @@
+# SongBox 架构设计白皮书
+
+本文档详述 SongBox 的生态定位、五大技术破局设计、Core Wasm MMIO ABI 内存布局规范与分阶段演进路线。
+
+---
+
+## 1. 项目定位、生态卡位与能力边界
+
+### 1.1 一句话定义
+
+基于 **MoonBit（Guest 侧 `--target wasm` 连续线性内存）+ Rust / Wasmtime（Host 侧控制内核，暴露 Python PyO3 与 Go C-ABI SDK）** 构建的高密度、强类型 AI Agent Wasm 沙箱执行与 RLVR 评测底座。
+
+### 1.2 生态卡位
+
+- **与 MoonBit 官方工具链互补**：官方已提供 `.mbtx` 单文件脚本、`mooncakes.io/skills` 技能规范及 `moonx` 本地启动器；SongBox 不重复造单机轮子，而是聚焦服务端生产控制面与强化学习（RLVR）集群中间件——进程内常驻池化调度、微秒级三元组状态分叉、确定性虚拟总线与同内存双层判题。
+- **与 Docker / Firecracker 的边界**：明确不承接需要完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld）；专注吃掉“传统容器太重、动态 Python 太脆弱”的多轮业务状态机仿真、高并发 Rollout、受控 Code Mode 动态代码执行及多租户轻量 MCP 插件托管市场。
+
+---
+
+## 2. 五大核心痛点与底层破局机制
+
+### 2.1 高密度吞吐底座（破局算力倒挂与内存墙）
+
+- **AOT `.cwasm` 代码页共享**：`crates/songbox-core/src/aot_cache.rs` 按 `BLAKE3(engine_config_tag || instrumented_wasm)` 缓存编译产物；加载时使用 `Module::deserialize_file` 通过操作系统 `mmap` 在成千上万个逻辑实例间共享只读原生机器码页。
+- **收敛 64 位 Wasm 4 GiB 虚拟地址预留**：`crates/songbox-core/src/worker.rs` 显式配置：
+  - `memory_reservation(max_memory_bytes)`（默认 `2 MiB`）
+  - `memory_guard_size(64 * 1024)`
+  - `memory_reservation_for_growth(0)`
+  从而在 `vm.overcommit_memory = 0` 的默认 Linux 内核限制下安全运行池化分配器，避免 `ENOMEM`。
+- **热页常驻与零 `madvise` 用户态重置**：`PoolingAllocationConfig` 仅面向热执行工作槽位（`num_workers * 2 + 4`）预分配槽位并设置 `linear_memory_keep_resident(256 * 1024)`；万级逻辑环境以 `TripletSnapshot` 形式复用这些热槽位，通过脏区高水位（`dirty_high_water`）用户态清零规避高频 `madvise(MADV_DONTNEED)` 引发的 TLB Shootdown 与缺页抖动。
+- **释放 Python GIL 的多核向量化**：`crates/songbox-py/src/lib.rs` 在 `reset_batch`、`step_batch`、`fork_n`、`evaluate_batch` 与 Code Mode 路径均调用 `py.allow_threads(...)`，将批量调度交由 Rust Rayon 线程池多核并行执行。
+
+### 2.2 微秒级三元组快照与分层 CoW 分叉（破局状态不可逆）
+
+- **锁定 `--target wasm` 连续线性内存后端**：MoonBit 在该后端采用编译期 **Perceus 精确引用计数**，无后台追踪式 GC 线程，堆状态紧凑驻留在连续线性内存中，轮次边界调用栈自然归零。
+- **自动导出全部未导出可变 Globals**：编译器通常将影子栈指针与分配器游标存放在未导出的可变 Wasm `Global` 中；`instrument_mutable_globals()` 在编译前利用 `wasmparser` + `wasm-encoder` 扫描 `ImportSection`、`GlobalSection` 与 `ExportSection`，将缺失导出的可变全局变量自动补充为 `__songbox_mut_global_{idx}`，确保快照与恢复 **100% 一致**（`finrisk_env.wasm` 共自动捕获 8 个可变 Globals）。
+- **原子“三元组快照”契约 (`TripletSnapshot`)**：
+  1. `MemorySnapshot`（自适应双层存储）：
+     - `SmallTrimmed`（`<= 256 KiB`）：以 8 字节字对齐裁剪尾部零区域，保存紧凑 `Arc<[u8]>` 与精确 `wasm_page_count`。
+     - `LargeCowPages`（`> 256 KiB`）：按 **64 KiB Wasm 页**切片，与父快照比对后复用未修改页的 `Arc<[u8; 65536]>` 指针实现零拷贝写时复制。
+  2. `globals`：全部可变 Wasm Globals 镜像值（`I32` / `I64` / `F32` / `F64`）。
+  3. `HostCtx`：宿主侧逻辑时钟、`ChaCha8Rng` 随机流内部状态、`Arc<BTreeMap>` CoW 虚拟文件系统、语义 HTTP 桩及事务 Outbox 游标。
+- **$O(1)$ 状态去重与事务回滚**：每轮执行后提取规范化业务状态 JSON 并与 `HostCtx` 一起计算 **BLAKE3** 摘要（`state_hash()`），剥离读操作顺序与分配器空闲链表历史噪声，供图结构 RL（MCTS / GiGPO）精确去重；同时提供 `step_transactional()` 在 Trap 或协议错误时微秒级原子回滚至步前快照。
+
+### 2.3 确定性虚拟宿主总线与同内存双层判题
+
+- **确定性总线 (`crates/songbox-core/src/host_bus.rs`)**：Core Wasm 默认无文件、网络、时钟或随机源权限，宿主显式注入：
+  - `host_clock_now_ms()`：单调递增逻辑时钟（杜绝物理时钟抖动干扰 `pass^k`）。
+  - `host_random_u64()`：可锁死种子、可随分支 `reseed_branch()` 的 `ChaCha8Rng`。
+  - `host_fs_read` / `host_fs_write`：基于 `Arc::make_mut` 的 CoWMemFS（随分叉/回滚同步）。
+  - `host_http_call`：语义 HTTP 录制桩，对请求 JSON 递归排序键名并自动剥离 `request_id`、`trace_id`、`timestamp`、`nonce` 等瞬态字段。
+  - `host_emit_effect`：带 `committed_outbox_cursor` 提交游标的事务 Outbox 缓冲，未提交步骤回滚时自动截断。
+- **同内存判题底座 (`moonbit/guest-sdk/src/sdk/`)**：
+  - 将 `ComplianceDFA` 过程合规有限状态自动机与 `finrisk_core` 业务状态机编译进同一模块线性内存；分叉时自动同步合规里程碑与违规记录，违规（如跳过 `verify_kyc` 或高风险账户未升级却试图解冻）当场置位 `prune_branch = true` 短路剪枝。
+  - 终态判题 (`guest_verify`) 依次校验：过程合规门禁 (`R1`–`R3`)、目标达成、旁观账户零附带误伤（Collateral Damage）与反幻觉门禁（`R4`：声称结果必须与真实账本状态完全一致）。仅当全部硬门禁通过后才填充 `soft_judge_slice` 供按需软性评分。
+
+### 2.4 Code Mode 四步静态自愈流水线
+
+实现位于 `crates/songbox-core/src/codemode.rs` 与 `sdk/python/songbox/codemode.py`：
+
+1. **契约高密度注入**：`schema_to_mbti()` 将冗长 JSON Schema / MCP Tool 列表转换为极简 `.mbti` 签名与强类型桩函数，大幅压缩上下文 Token。
+2. **常驻热检与报错蒸馏**：基于预热的 `moonbit/codemode-workspace/` 调用 `moon check --target wasm --output-json`，解析 NDJSON 结构化诊断并用 Levenshtein 编辑距离在已知符号表中模糊匹配拼写错误（如 `balnce_cents` → `did you mean balance_cents?`），压缩为几十 Token 的纠错提示。
+3. **快照兜底的原子执行**：`run_atomic_workflow()` 在静态检查通过后先对环境拍下 `TripletSnapshot`，再执行 JIT 模块与工具调用序列；任一环节失败或触发违规即刻无损回滚。
+4. **动态脚本 JIT 晋升**：验证通过的脚本按源码 BLAKE3 哈希编译为 `.cwasm` 并缓存在进程内 `skill_cache` 中，后续同类请求直接命中缓存以微秒级延迟调用。
+
+### 2.5 多租户 MCP 插件细粒度隔离与可观测性
+
+- **权限最小化**：`CapabilityPolicy` 显式控制时钟、随机源、MemFS 配额、允许访问的 HTTP 前缀及 Outbox 上限。
+- **三重算力熔断**：
+  1. `consume_fuel(true)`：每步精确指令步数计费，死循环在 `OutOfFuel` 时安全 Trap。
+  2. `epoch_interruption(true)`：后台 1 ms 定时器线程驱动墙钟超时 `EpochTimeout`。
+  3. `StoreLimitsBuilder::new().memory_size(...)`：线性内存页硬上限拦截内存炸弹。
+- **OpenTelemetry 与轨迹导出**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（Trace + Metrics：steps、fuel、traps、compliance pruned、latency histogram），并维护环形 `TrajectoryRecord` 缓冲区导出 JSONL。
+
+---
+
+## 3. Core Wasm 64 KiB MMIO 线性内存 ABI 规范
+
+在 `moonbit/guest-sdk/src/finrisk_env/moon.pkg` 中配置 `"heap-start-address": 65536`（`0x10000`），`"memory-limits": { "min": 2, "max": 16 }`（初始 128 KiB，上限 1 MiB）。第 0 页（`0x0000..0x10000`）专供 ABI 通信，宿主在每轮读取结果及 `guest_canonical_state` 后立即清零该区，避免瞬态请求/响应污染快照：
+
+| 地址区间 | 长度 | 用途说明 |
+| --- | ---: | --- |
+| `0x0000 .. 0x0040` | 64 B | 控制头寄存器：`0x00` Magic (`0x53424F58` `"SBOX"`)、`0x04` Version (`1`)、`0x08` Alloc Cursor、`0x10` Out Ptr、`0x14` Out Len、`0x18` Last Status (`0`=Ok, `1`=DomainErr, `2`=ComplianceViolation, `3`=ProtocolErr)、`0x1C` Prune Flag |
+| `0x0040 .. 0x4000` | 16,320 B | Guest 输入 Scratch 缓冲区（JSON / MessagePack 载荷） |
+| `0x4000 .. 0x6000` | 8,192 B | 宿主总线请求 / 路径 / Key 缓冲区 |
+| `0x6000 .. 0x8000` | 8,192 B | 宿主总线响应缓冲区 |
+| `0x8000 .. 0x10000` | 32,768 B | Guest 输出 Scratch 缓冲区 |
+| `0x10000 ..` | 动态 | MoonBit 静态数据段与 Perceus 托管堆 |
+
+### 导出函数签名
+
+- `guest_alloc(size: i32) -> i32`
+- `guest_free(ptr: i32, size: i32) -> ()`
+- `guest_init(ptr: i32, len: i32) -> i32`
+- `guest_step(ptr: i32, len: i32) -> i32`
+- `guest_verify(ptr: i32, len: i32) -> i32`
+- `guest_canonical_state() -> i32`
+
+### 宿主导入签名（module: `"songbox"`）
+
+- `host_clock_now_ms() -> i64`
+- `host_random_u64() -> i64`
+- `host_fs_read(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32`
+- `host_fs_write(path_ptr: i32, path_len: i32, data_ptr: i32, data_len: i32) -> i32`
+- `host_http_call(req_ptr: i32, req_len: i32, out_ptr: i32, out_cap: i32) -> i32`
+- `host_emit_effect(topic_ptr: i32, topic_len: i32, data_ptr: i32, data_len: i32) -> i32`
+
+---
+
+## 4. 分阶段路线图与后续演进
+
+- **Phase 1（已完成）**：宿主池化内核、可变 Globals 插桩、分层 CoW 三元组快照、`state_hash`、Fuel/Epoch/内存熔断、Python PyO3 与 Go C-ABI 绑定、MoonBit Guest SDK 与同内存双层 Verifier。
+- **Phase 2（已完成）**：对标 `tau-bench` 的 `finrisk_env` 金融风控环境、10,000 并发环境实测脚本、干净 `spawn` Python 多进程基线对比、SVG 图表与 Markdown 基准报告。
+- **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server 以及 OpenTelemetry SDK + JSONL 轨迹导出。
+- **后续性能优化方向**：
+  - 将 `guest_canonical_state()` 改为按需惰性计算（仅在显式调用 `state_hash()` 或树搜索节点去重时触发），减少热路径二次 Wasm 调用与 JSON 序列化开销。
+  - 引入基于写时保护或 Guest 脏页位图的增量快照，将万级轮转吞吐从 128 KiB 整块拷贝提升至 KB 级增量拷贝。
+  - 按需扩展标准 Wasm Component Model / WIT 适配器以对接更多生态组件。

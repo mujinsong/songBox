@@ -1,0 +1,15 @@
+[package]
+name = "songbox-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "songbox_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+songbox-core = { path = "../songbox-core" }

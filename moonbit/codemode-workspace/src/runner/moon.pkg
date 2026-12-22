@@ -1,0 +1,15 @@
+import {
+  "songbox/codemode/tools",
+}
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: {
+    "wasm": {
+      "export-memory-name": "memory",
+      "heap-start-address": 65536,
+      "memory-limits": { "min": 2, "max": 8 },
+    },
+  },
+)

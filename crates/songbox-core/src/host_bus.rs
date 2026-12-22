@@ -1,0 +1,255 @@
+use rand::RngCore;
+use rand::SeedableRng;
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityPolicy {
+    pub allow_clock: bool,
+    pub allow_rng: bool,
+    pub allow_memfs: bool,
+    pub allowed_http_prefixes: Vec<String>,
+    pub allow_outbox: bool,
+    pub max_memfs_bytes: usize,
+    pub max_outbox_entries: usize,
+}
+
+impl Default for CapabilityPolicy {
+    fn default() -> Self {
+        Self {
+            allow_clock: true,
+            allow_rng: true,
+            allow_memfs: true,
+            allowed_http_prefixes: vec!["/".to_string()],
+            allow_outbox: true,
+            max_memfs_bytes: 512 * 1024,
+            max_outbox_entries: 128,
+        }
+    }
+}
+
+impl CapabilityPolicy {
+    pub fn deny_all() -> Self {
+        Self {
+            allow_clock: false,
+            allow_rng: false,
+            allow_memfs: false,
+            allowed_http_prefixes: Vec::new(),
+            allow_outbox: false,
+            max_memfs_bytes: 0,
+            max_outbox_entries: 0,
+        }
+    }
+
+    pub fn is_http_allowed(&self, endpoint: &str) -> bool {
+        self.allowed_http_prefixes
+            .iter()
+            .any(|p| endpoint.starts_with(p))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEvent {
+    pub topic: String,
+    pub payload_json: String,
+    pub logical_ts_ms: u64,
+}
+
+/// Canonicalize JSON by recursively sorting object keys and dropping ephemeral metadata keys
+/// (`request_id`, `trace_id`, `timestamp`, `nonce`) so semantic HTTP stub lookups remain
+/// resilient across minor policy shifts.
+pub fn canonicalize_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                if matches!(k.as_str(), "request_id" | "trace_id" | "timestamp" | "nonce") {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let out: serde_json::Map<String, Value> = sorted.into_iter().collect();
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn semantic_stub_key(endpoint: &str, query: &Value) -> String {
+    let canon = canonicalize_json(query);
+    format!(
+        "{}::{}",
+        endpoint,
+        serde_json::to_string(&canon).unwrap_or_default()
+    )
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SemanticStubRegistry {
+    stubs: BTreeMap<String, String>,
+}
+
+impl SemanticStubRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, endpoint: &str, query_json: &str, response_json: &str) {
+        let query_val: Value =
+            serde_json::from_str(query_json).unwrap_or_else(|_| Value::String(query_json.into()));
+        let key = semantic_stub_key(endpoint, &query_val);
+        self.stubs.insert(key, response_json.to_string());
+    }
+
+    pub fn lookup(&self, endpoint: &str, query: &Value) -> Option<&str> {
+        let key = semantic_stub_key(endpoint, query);
+        self.stubs.get(&key).map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.stubs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.stubs.is_empty()
+    }
+}
+
+/// Persistent Copy-on-Write Host virtual peripheral context captured as part of every
+/// TripletSnapshot (`memory`, `globals`, `HostCtx`).
+#[derive(Debug, Clone)]
+pub struct HostCtx {
+    pub logical_clock_ms: u64,
+    pub clock_step_delta_ms: u64,
+    pub rng_seed: u64,
+    pub rng: ChaCha8Rng,
+    pub memfs: Arc<BTreeMap<String, Arc<[u8]>>>,
+    pub http_stubs: Arc<SemanticStubRegistry>,
+    pub outbox: Vec<OutboxEvent>,
+    pub committed_outbox_cursor: usize,
+    pub policy: Arc<CapabilityPolicy>,
+}
+
+impl HostCtx {
+    pub fn new(
+        rng_seed: u64,
+        base_clock_ms: u64,
+        clock_step_delta_ms: u64,
+        http_stubs: Arc<SemanticStubRegistry>,
+        policy: Arc<CapabilityPolicy>,
+    ) -> Self {
+        Self {
+            logical_clock_ms: base_clock_ms,
+            clock_step_delta_ms,
+            rng_seed,
+            rng: ChaCha8Rng::seed_from_u64(rng_seed),
+            memfs: Arc::new(BTreeMap::new()),
+            http_stubs,
+            outbox: Vec::new(),
+            committed_outbox_cursor: 0,
+            policy,
+        }
+    }
+
+    pub fn advance_clock(&mut self) {
+        self.logical_clock_ms = self.logical_clock_ms.saturating_add(self.clock_step_delta_ms);
+    }
+
+    pub fn next_random_u64(&mut self) -> u64 {
+        self.rng.next_u64()
+    }
+
+    pub fn reseed_branch(&mut self, branch_idx: u64) {
+        let derived = self
+            .rng_seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(branch_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        self.rng_seed = derived;
+        self.rng = ChaCha8Rng::seed_from_u64(derived);
+    }
+
+    pub fn fs_read(&self, path: &str) -> Option<&[u8]> {
+        if !self.policy.allow_memfs {
+            return None;
+        }
+        self.memfs.get(path).map(|b| b.as_ref())
+    }
+
+    pub fn fs_write(&mut self, path: String, data: Vec<u8>) -> bool {
+        if !self.policy.allow_memfs {
+            return false;
+        }
+        let existing_bytes: usize = self.memfs.values().map(|v| v.len()).sum();
+        let replaced = self.memfs.get(&path).map(|v| v.len()).unwrap_or(0);
+        if existing_bytes - replaced + data.len() > self.policy.max_memfs_bytes {
+            return false;
+        }
+        let map = Arc::make_mut(&mut self.memfs);
+        map.insert(path, Arc::from(data));
+        true
+    }
+
+    pub fn http_call(&self, req_json: &str) -> Option<String> {
+        let parsed: Value = serde_json::from_str(req_json).ok()?;
+        let endpoint = parsed.get("endpoint")?.as_str()?;
+        if !self.policy.is_http_allowed(endpoint) {
+            return None;
+        }
+        let query = parsed.get("query").cloned().unwrap_or(Value::Null);
+        self.http_stubs
+            .lookup(endpoint, &query)
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn emit_effect(&mut self, topic: String, payload_json: String) -> bool {
+        if !self.policy.allow_outbox {
+            return false;
+        }
+        if self.outbox.len() >= self.policy.max_outbox_entries {
+            return false;
+        }
+        self.outbox.push(OutboxEvent {
+            topic,
+            payload_json,
+            logical_ts_ms: self.logical_clock_ms,
+        });
+        true
+    }
+
+    pub fn commit_outbox(&mut self) {
+        self.committed_outbox_cursor = self.outbox.len();
+    }
+
+    pub fn rollback_uncommitted_outbox(&mut self) {
+        self.outbox.truncate(self.committed_outbox_cursor);
+    }
+
+    pub fn drain_outbox(&mut self) -> Vec<OutboxEvent> {
+        self.committed_outbox_cursor = 0;
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn update_canonical_hash(&self, hasher: &mut blake3::Hasher) {
+        // Note: logical_clock_ms and read-only stub cache do not perturb Markovian business
+        // equivalence if callers compare two histories; we hash committed MemFS + Outbox
+        // ledger state + OTP-driving RNG seed state cleanly.
+        hasher.update(&(self.memfs.len() as u64).to_le_bytes());
+        for (k, v) in self.memfs.iter() {
+            hasher.update(&(k.len() as u64).to_le_bytes());
+            hasher.update(k.as_bytes());
+            hasher.update(&(v.len() as u64).to_le_bytes());
+            hasher.update(v.as_ref());
+        }
+        hasher.update(&(self.outbox.len() as u64).to_le_bytes());
+        for ev in &self.outbox {
+            hasher.update(ev.topic.as_bytes());
+            hasher.update(b"|");
+            hasher.update(ev.payload_json.as_bytes());
+            hasher.update(b"\n");
+        }
+    }
+}

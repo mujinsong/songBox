@@ -1,0 +1,277 @@
+use crate::error::{Result, SongBoxError};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use wasm_encoder::{ExportKind, ExportSection, Module as EncodedModule, RawSection};
+use wasmparser::{ExternalKind, Parser, Payload};
+use wasmtime::{Engine, Module};
+
+pub const MUT_GLOBAL_EXPORT_PREFIX: &str = "__songbox_mut_global_";
+
+#[derive(Debug, Clone)]
+pub struct AotArtifactInfo {
+    pub cache_key_hex: String,
+    pub cwasm_path: PathBuf,
+    pub wasm_bytes_len: usize,
+    pub cwasm_bytes_len: usize,
+    pub cache_hit: bool,
+    pub exported_mut_globals: Vec<String>,
+}
+
+/// Automatically exports every unexported mutable Wasm global as `__songbox_mut_global_{idx}`
+/// so `TripletSnapshot` captures 100% of Wasm mutable globals (including MoonBit's internal
+/// shadow stack pointer and Perceus allocator globals).
+pub fn instrument_mutable_globals(wasm_bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>)> {
+    let mut num_imported_globals: u32 = 0;
+    let mut mutable_global_indices: Vec<u32> = Vec::new();
+    let mut already_exported_globals: HashSet<u32> = HashSet::new();
+    let mut existing_export_names: HashSet<String> = HashSet::new();
+
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let payload = payload.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+        match payload {
+            Payload::ImportSection(reader) => {
+                for imp in reader {
+                    let imp =
+                        imp.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                    if matches!(imp.ty, wasmparser::TypeRef::Global(_)) {
+                        num_imported_globals += 1;
+                    }
+                }
+            }
+            Payload::GlobalSection(reader) => {
+                for (i, g) in reader.into_iter().enumerate() {
+                    let g = g.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                    if g.ty.mutable {
+                        mutable_global_indices.push(num_imported_globals + i as u32);
+                    }
+                }
+            }
+            Payload::ExportSection(reader) => {
+                for exp in reader {
+                    let exp =
+                        exp.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                    existing_export_names.insert(exp.name.to_string());
+                    if exp.kind == ExternalKind::Global {
+                        already_exported_globals.insert(exp.index);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let missing: Vec<u32> = mutable_global_indices
+        .iter()
+        .copied()
+        .filter(|idx| !already_exported_globals.contains(idx))
+        .collect();
+
+    if missing.is_empty() {
+        let names = collect_mutable_export_names(wasm_bytes)?;
+        return Ok((wasm_bytes.to_vec(), names));
+    }
+
+    // Rewrite module preserving all sections verbatim and appending missing mutable global exports.
+    let mut out = EncodedModule::new();
+    let mut wrote_export_section = false;
+    let mut added_names: Vec<String> = Vec::with_capacity(missing.len());
+
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let payload = payload.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+        if let Some((id, range)) = payload.as_section() {
+            if id == wasm_encoder::SectionId::Export as u8 {
+                let mut exports = ExportSection::new();
+                if let Payload::ExportSection(reader) = payload {
+                    for exp in reader {
+                        let exp =
+                            exp.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                        let kind = match exp.kind {
+                            ExternalKind::Func => ExportKind::Func,
+                            ExternalKind::Table => ExportKind::Table,
+                            ExternalKind::Memory => ExportKind::Memory,
+                            ExternalKind::Global => ExportKind::Global,
+                            ExternalKind::Tag => ExportKind::Tag,
+                        };
+                        exports.export(exp.name, kind, exp.index);
+                    }
+                }
+                for idx in &missing {
+                    let name = unique_export_name(*idx, &existing_export_names);
+                    existing_export_names.insert(name.clone());
+                    exports.export(&name, ExportKind::Global, *idx);
+                    added_names.push(name);
+                }
+                out.section(&exports);
+                wrote_export_section = true;
+            } else {
+                // If module had no ExportSection, emit one before Start/Element/Code/Data sections.
+                if !wrote_export_section && id > wasm_encoder::SectionId::Export as u8 {
+                    let mut exports = ExportSection::new();
+                    for idx in &missing {
+                        let name = unique_export_name(*idx, &existing_export_names);
+                        existing_export_names.insert(name.clone());
+                        exports.export(&name, ExportKind::Global, *idx);
+                        added_names.push(name);
+                    }
+                    out.section(&exports);
+                    wrote_export_section = true;
+                }
+                out.section(&RawSection {
+                    id,
+                    data: &wasm_bytes[range],
+                });
+            }
+        }
+    }
+
+    if !wrote_export_section {
+        let mut exports = ExportSection::new();
+        for idx in &missing {
+            let name = unique_export_name(*idx, &existing_export_names);
+            existing_export_names.insert(name.clone());
+            exports.export(&name, ExportKind::Global, *idx);
+            added_names.push(name);
+        }
+        out.section(&exports);
+    }
+
+    let instrumented = out.finish();
+    let all_mut_names = collect_mutable_export_names(&instrumented)?;
+    Ok((instrumented, all_mut_names))
+}
+
+fn unique_export_name(idx: u32, existing: &HashSet<String>) -> String {
+    let base = format!("{MUT_GLOBAL_EXPORT_PREFIX}{idx}");
+    if !existing.contains(&base) {
+        return base;
+    }
+    let mut suffix = 1u32;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+pub fn collect_mutable_export_names(wasm_bytes: &[u8]) -> Result<Vec<String>> {
+    let mut num_imported_globals: u32 = 0;
+    let mut mutable_set: HashSet<u32> = HashSet::new();
+    let mut exports: Vec<(u32, String)> = Vec::new();
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let payload = payload.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+        match payload {
+            Payload::ImportSection(reader) => {
+                for imp in reader {
+                    let imp =
+                        imp.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                    if matches!(imp.ty, wasmparser::TypeRef::Global(_)) {
+                        num_imported_globals += 1;
+                    }
+                }
+            }
+            Payload::GlobalSection(reader) => {
+                for (i, g) in reader.into_iter().enumerate() {
+                    let g = g.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                    if g.ty.mutable {
+                        mutable_set.insert(num_imported_globals + i as u32);
+                    }
+                }
+            }
+            Payload::ExportSection(reader) => {
+                for exp in reader {
+                    let exp =
+                        exp.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
+                    if exp.kind == ExternalKind::Global && mutable_set.contains(&exp.index) {
+                        exports.push((exp.index, exp.name.to_string()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    exports.sort_by_key(|(idx, _)| *idx);
+    // Deduplicate by global index so each mutable global is captured/restored exactly once.
+    exports.dedup_by_key(|(idx, _)| *idx);
+    Ok(exports.into_iter().map(|(_, name)| name).collect())
+}
+
+pub struct AotCacheManager {
+    cache_dir: PathBuf,
+    engine_config_tag: String,
+}
+
+impl AotCacheManager {
+    pub fn new(cache_dir: impl AsRef<Path>, engine_config_tag: impl Into<String>) -> Result<Self> {
+        let dir = cache_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+        Ok(Self {
+            cache_dir: dir,
+            engine_config_tag: engine_config_tag.into(),
+        })
+    }
+
+    pub fn load_or_compile(
+        &self,
+        engine: &Engine,
+        wasm_bytes: &[u8],
+    ) -> Result<(Module, AotArtifactInfo)> {
+        let (instrumented, mut_global_names) = instrument_mutable_globals(wasm_bytes)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"songbox:cwasm:v1:");
+        hasher.update(self.engine_config_tag.as_bytes());
+        hasher.update(b":");
+        hasher.update(&instrumented);
+        let key_hex = hasher.finalize().to_hex().to_string();
+        let cwasm_path = self.cache_dir.join(format!("{key_hex}.cwasm"));
+
+        if cwasm_path.exists() {
+            let cwasm_len = fs::metadata(&cwasm_path)?.len() as usize;
+            // SAFETY: Cache file is keyed by BLAKE3 of engine config tag and instrumented wasm
+            // produced atomically by this exact process/version.
+            match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
+                Ok(module) => {
+                    return Ok((
+                        module,
+                        AotArtifactInfo {
+                            cache_key_hex: key_hex,
+                            cwasm_path,
+                            wasm_bytes_len: wasm_bytes.len(),
+                            cwasm_bytes_len: cwasm_len,
+                            cache_hit: true,
+                            exported_mut_globals: mut_global_names,
+                        },
+                    ));
+                }
+                Err(_) => {
+                    let _ = fs::remove_file(&cwasm_path);
+                }
+            }
+        }
+
+        let module = Module::new(engine, &instrumented)?;
+        let cwasm_bytes = module.serialize()?;
+        let tmp_path = self
+            .cache_dir
+            .join(format!("{key_hex}.{}.tmp", std::process::id()));
+        fs::write(&tmp_path, &cwasm_bytes)?;
+        fs::rename(&tmp_path, &cwasm_path)?;
+
+        // Reload via deserialize_file so OS mmap shares read-only native code pages.
+        let mmap_module = unsafe { Module::deserialize_file(engine, &cwasm_path) }?;
+
+        Ok((
+            mmap_module,
+            AotArtifactInfo {
+                cache_key_hex: key_hex,
+                cwasm_path,
+                wasm_bytes_len: wasm_bytes.len(),
+                cwasm_bytes_len: cwasm_bytes.len(),
+                cache_hit: false,
+                exported_mut_globals: mut_global_names,
+            },
+        ))
+    }
+}

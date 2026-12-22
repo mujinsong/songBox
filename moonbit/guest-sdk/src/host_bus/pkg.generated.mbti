@@ -1,0 +1,25 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "songbox/sdk/host_bus"
+
+// Values
+pub fn emit_outbox(String, String) -> Bool
+
+pub fn fs_read_string(String) -> String?
+
+pub fn fs_write_string(String, String) -> Bool
+
+pub fn http_call_semantic(String, String) -> Result[String, String]
+
+pub fn now_ms() -> Int64
+
+pub fn random_range(Int32) -> Int32
+
+pub fn random_u64() -> UInt64
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

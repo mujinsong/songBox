@@ -1,0 +1,23 @@
+pub mod abi;
+pub mod aot_cache;
+pub mod codemode;
+pub mod error;
+pub mod host_bus;
+pub mod mcp_bridge;
+pub mod pool;
+pub mod snapshot;
+pub mod telemetry;
+pub mod worker;
+
+pub use abi::AbiCodec;
+pub use aot_cache::{instrument_mutable_globals, AotArtifactInfo, AotCacheManager};
+pub use codemode::{
+    distill_moon_json_output, schema_to_mbti, CodeModeEngine, CodeModeExecResult,
+    DistilledDiagnostics, GeneratedContract, ToolContract,
+};
+pub use error::{Result, SongBoxError};
+pub use host_bus::{CapabilityPolicy, HostCtx, OutboxEvent, SemanticStubRegistry};
+pub use mcp_bridge::{SkillPackage, SkillToolSpec};
+pub use pool::{EvalOutcome, PoolConfig, PoolMetrics, SandboxPool, StepOutcome};
+pub use snapshot::{GlobalValue, MemorySnapshot, TripletSnapshot, WASM_PAGE_SIZE};
+pub use telemetry::{TelemetrySnapshot, TrajectoryRecord};

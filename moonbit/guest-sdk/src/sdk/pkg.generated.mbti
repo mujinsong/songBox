@@ -1,0 +1,144 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "songbox/sdk/sdk"
+
+import {
+  "moonbitlang/core/json",
+}
+
+// Values
+pub const BUS_REQ_BASE : Int32 = 0x4000
+
+pub const BUS_REQ_CAP : Int32 = 0x2000
+
+pub const BUS_RESP_BASE : Int32 = 0x6000
+
+pub const BUS_RESP_CAP : Int32 = 0x2000
+
+pub const HDR_ALLOC_CURSOR : Int32 = 0x0008
+
+pub const HDR_LAST_STATUS : Int32 = 0x0018
+
+pub const HDR_MAGIC : Int32 = 0x0000
+
+pub const HDR_OUT_LEN : Int32 = 0x0014
+
+pub const HDR_OUT_PTR : Int32 = 0x0010
+
+pub const HDR_PRUNE_FLAG : Int32 = 0x001C
+
+pub const HDR_VERSION : Int32 = 0x0004
+
+pub const IN_BUF_BASE : Int32 = 0x0040
+
+pub const IN_BUF_CAP : Int32 = 0x3FC0
+
+pub const MMIO_MAGIC : Int32 = 0x53424F58
+
+pub const MMIO_VERSION : Int32 = 1
+
+pub const OUT_BUF_BASE : Int32 = 0x8000
+
+pub const OUT_BUF_CAP : Int32 = 0x8000
+
+pub const STATUS_COMPLIANCE_VIOLATION : Int32 = 2
+
+pub const STATUS_DOMAIN_ERR : Int32 = 1
+
+pub const STATUS_OK : Int32 = 0
+
+pub const STATUS_PROTOCOL_ERR : Int32 = 3
+
+pub fn abi_alloc(Int32) -> Int32
+
+pub fn abi_free(Int32, Int32) -> Unit
+
+pub fn abi_reset_header() -> Unit
+
+pub fn assert_eq_bool(String, Bool, Bool) -> AssertionResult
+
+pub fn assert_eq_int64(String, Int64, Int64) -> AssertionResult
+
+pub fn assert_eq_str(String, String, String) -> AssertionResult
+
+pub fn build_verification_report(ComplianceDFA, Array[AssertionResult], Array[AssertionResult], Array[AssertionResult], @json.Json) -> VerificationReport
+
+pub fn format_compact_error(String, String, String) -> @json.Json
+
+pub fn mem_load32(Int32) -> Int32
+
+pub fn mem_load8_u(Int32) -> Int32
+
+pub fn mem_store32(Int32, Int32) -> Unit
+
+pub fn mem_store8(Int32, Int32) -> Unit
+
+pub fn read_bytes_from_mem(Int32, Int32) -> Bytes
+
+pub fn read_utf8(Int32, Int32) -> String
+
+pub fn wasm_memory_pages() -> Int32
+
+pub fn write_bytes_to_mem(Int32, Bytes) -> Int32
+
+pub fn write_output_utf8(Int32, String, prune_branch? : Bool) -> Int32
+
+// Errors
+
+// Types and methods
+#derive(Eq, @json.FromJson, @json.ToJson)
+pub(all) struct AssertionResult {
+  name : String
+  passed : Bool
+  expected : String
+  actual : String
+}
+
+#derive(Eq, @json.FromJson, @json.ToJson)
+pub(all) struct ComplianceDFA {
+  mut step_idx : Int32
+  mut milestones : Array[String]
+  mut transitions : Array[String]
+  mut violations : Array[Violation]
+  mut poisoned : Bool
+  short_circuit_on_violation : Bool
+}
+pub fn ComplianceDFA::canonical_json(Self) -> @json.Json
+pub fn ComplianceDFA::has_milestone(Self, String) -> Bool
+pub fn ComplianceDFA::is_clean(Self) -> Bool
+pub fn ComplianceDFA::mark_milestone(Self, String) -> Unit
+pub fn ComplianceDFA::new(short_circuit_on_violation? : Bool) -> Self
+pub fn ComplianceDFA::record_transition(Self, String) -> Unit
+pub fn ComplianceDFA::record_violation(Self, String, String, String, severity? : String) -> Violation
+pub fn ComplianceDFA::should_prune(Self) -> Bool
+
+pub(all) enum GuardDecision {
+  Pass
+  Violate(rule_id~ : String, reason~ : String)
+}
+
+#derive(@json.FromJson, @json.ToJson)
+pub(all) struct VerificationReport {
+  hard_gate_passed : Bool
+  score : Double
+  compliance_passed : Bool
+  goal_passed : Bool
+  no_collateral_damage : Bool
+  anti_hallucination_passed : Bool
+  prune_branch : Bool
+  violations : Array[Violation]
+  assertions : Array[AssertionResult]
+  soft_judge_slice : @json.Json?
+}
+
+#derive(Eq, @json.FromJson, @json.ToJson)
+pub(all) struct Violation {
+  rule_id : String
+  severity : String
+  step_idx : Int32
+  action : String
+  reason : String
+}
+
+// Type aliases
+
+// Traits

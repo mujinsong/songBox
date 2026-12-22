@@ -1,0 +1,785 @@
+use crate::abi::{
+    AbiCodec, HDR_LAST_STATUS, HDR_OUT_LEN, HDR_OUT_PTR, HDR_PRUNE_FLAG, MMIO_SCRATCH_END,
+};
+use crate::error::{Result, SongBoxError};
+use crate::host_bus::HostCtx;
+use crate::snapshot::{GlobalValue, MemorySnapshot, TripletSnapshot};
+use smallvec::SmallVec;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use wasmtime::{
+    Caller, Config, Engine, Global, Instance, InstanceAllocationStrategy, Linker, Memory, Module,
+    PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
+};
+
+pub struct StoreData {
+    pub host_ctx: HostCtx,
+    pub limits: StoreLimits,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerExecResult {
+    pub status: i32,
+    pub response_json: String,
+    pub prune_branch: bool,
+    pub fuel_consumed: u64,
+    pub memory_bytes: usize,
+    pub trap_kind: Option<String>,
+    pub canonical_guest_json: Vec<u8>,
+}
+
+pub struct EpochTicker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EpochTicker {
+    pub fn start(engine: Engine, tick_ms: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("songbox-epoch-ticker".to_string())
+            .spawn(move || {
+                let interval = Duration::from_millis(tick_ms.max(1));
+                while !stop_flag.load(Ordering::Relaxed) {
+                    thread::sleep(interval);
+                    engine.increment_epoch();
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+}
+
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+pub fn build_engine(
+    worker_slots: u32,
+    max_memory_bytes: usize,
+    keep_resident_bytes: usize,
+) -> Result<(Engine, String)> {
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true);
+    cfg.epoch_interruption(true);
+    cfg.memory_init_cow(true);
+    // Converge default 4 GiB 64-bit virtual address reservation so high-density pooling
+    // runs cleanly under strict `vm.overcommit_memory = 0` limits.
+    cfg.memory_reservation(max_memory_bytes as u64);
+    cfg.memory_guard_size(64 * 1024);
+    cfg.memory_reservation_for_growth(0);
+
+    let mut pooling = PoolingAllocationConfig::default();
+    let slots = worker_slots.max(1);
+    pooling
+        .total_core_instances(slots)
+        .total_memories(slots)
+        .total_tables(slots)
+        .max_memory_size(max_memory_bytes)
+        .linear_memory_keep_resident(keep_resident_bytes.min(max_memory_bytes))
+        .table_keep_resident(16 * 1024);
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pooling));
+
+    let tag = format!(
+        "wasmtime29:fuel=1:epoch=1:res={max_memory_bytes}:guard=65536:slots={slots}"
+    );
+    let engine = Engine::new(&cfg)?;
+    Ok((engine, tag))
+}
+
+pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
+    let mut linker: Linker<StoreData> = Linker::new(engine);
+
+    linker.func_wrap(
+        "songbox",
+        "host_clock_now_ms",
+        |caller: Caller<'_, StoreData>| -> i64 {
+            let ctx = &caller.data().host_ctx;
+            if !ctx.policy.allow_clock {
+                return -1;
+            }
+            ctx.logical_clock_ms as i64
+        },
+    )?;
+
+    linker.func_wrap(
+        "songbox",
+        "host_random_u64",
+        |mut caller: Caller<'_, StoreData>| -> i64 {
+            let ctx = &mut caller.data_mut().host_ctx;
+            if !ctx.policy.allow_rng {
+                return 0;
+            }
+            ctx.next_random_u64() as i64
+        },
+    )?;
+
+    linker.func_wrap(
+        "songbox",
+        "host_fs_read",
+        |mut caller: Caller<'_, StoreData>,
+         path_ptr: i32,
+         path_len: i32,
+         out_ptr: i32,
+         out_cap: i32|
+         -> i32 {
+            let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                return -1;
+            };
+            if path_ptr < 0 || path_len < 0 || out_ptr < 0 || out_cap < 0 {
+                return -1;
+            }
+            let path = {
+                let data = memory.data(&caller);
+                let pstart = path_ptr as usize;
+                let pend = match pstart.checked_add(path_len as usize) {
+                    Some(e) if e <= data.len() => e,
+                    _ => return -1,
+                };
+                match std::str::from_utf8(&data[pstart..pend]) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => return -1,
+                }
+            };
+            let bytes = match caller.data().host_ctx.fs_read(&path) {
+                Some(b) => b.to_vec(),
+                None => return -1,
+            };
+            if bytes.len() > out_cap as usize {
+                return -2;
+            }
+            let ostart = out_ptr as usize;
+            let oend = match ostart.checked_add(bytes.len()) {
+                Some(e) if e <= memory.data_size(&caller) => e,
+                _ => return -1,
+            };
+            memory.data_mut(&mut caller)[ostart..oend].copy_from_slice(&bytes);
+            bytes.len() as i32
+        },
+    )?;
+
+    linker.func_wrap(
+        "songbox",
+        "host_fs_write",
+        |mut caller: Caller<'_, StoreData>,
+         path_ptr: i32,
+         path_len: i32,
+         data_ptr: i32,
+         data_len: i32|
+         -> i32 {
+            let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                return -1;
+            };
+            if path_ptr < 0 || path_len < 0 || data_ptr < 0 || data_len < 0 {
+                return -1;
+            }
+            let (path, payload) = {
+                let data = memory.data(&caller);
+                let pstart = path_ptr as usize;
+                let pend = match pstart.checked_add(path_len as usize) {
+                    Some(e) if e <= data.len() => e,
+                    _ => return -1,
+                };
+                let dstart = data_ptr as usize;
+                let dend = match dstart.checked_add(data_len as usize) {
+                    Some(e) if e <= data.len() => e,
+                    _ => return -1,
+                };
+                let p = match std::str::from_utf8(&data[pstart..pend]) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => return -1,
+                };
+                (p, data[dstart..dend].to_vec())
+            };
+            if caller.data_mut().host_ctx.fs_write(path, payload) {
+                0
+            } else {
+                -1
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        "songbox",
+        "host_http_call",
+        |mut caller: Caller<'_, StoreData>,
+         req_ptr: i32,
+         req_len: i32,
+         out_ptr: i32,
+         out_cap: i32|
+         -> i32 {
+            let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                return -1;
+            };
+            if req_ptr < 0 || req_len < 0 || out_ptr < 0 || out_cap < 0 {
+                return -1;
+            }
+            let req_json = {
+                let data = memory.data(&caller);
+                let start = req_ptr as usize;
+                let end = match start.checked_add(req_len as usize) {
+                    Some(e) if e <= data.len() => e,
+                    _ => return -1,
+                };
+                match std::str::from_utf8(&data[start..end]) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => return -1,
+                }
+            };
+            let Some(resp) = caller.data().host_ctx.http_call(&req_json) else {
+                return -1;
+            };
+            let bytes = resp.as_bytes();
+            if bytes.len() > out_cap as usize {
+                return -2;
+            }
+            let ostart = out_ptr as usize;
+            let oend = match ostart.checked_add(bytes.len()) {
+                Some(e) if e <= memory.data_size(&caller) => e,
+                _ => return -1,
+            };
+            memory.data_mut(&mut caller)[ostart..oend].copy_from_slice(bytes);
+            bytes.len() as i32
+        },
+    )?;
+
+    linker.func_wrap(
+        "songbox",
+        "host_emit_effect",
+        |mut caller: Caller<'_, StoreData>,
+         topic_ptr: i32,
+         topic_len: i32,
+         data_ptr: i32,
+         data_len: i32|
+         -> i32 {
+            let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                return -1;
+            };
+            if topic_ptr < 0 || topic_len < 0 || data_ptr < 0 || data_len < 0 {
+                return -1;
+            }
+            let (topic, payload) = {
+                let data = memory.data(&caller);
+                let tstart = topic_ptr as usize;
+                let tend = match tstart.checked_add(topic_len as usize) {
+                    Some(e) if e <= data.len() => e,
+                    _ => return -1,
+                };
+                let dstart = data_ptr as usize;
+                let dend = match dstart.checked_add(data_len as usize) {
+                    Some(e) if e <= data.len() => e,
+                    _ => return -1,
+                };
+                let t = match std::str::from_utf8(&data[tstart..tend]) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => return -1,
+                };
+                let p = match std::str::from_utf8(&data[dstart..dend]) {
+                    Ok(s) => s.to_owned(),
+                    Err(_) => return -1,
+                };
+                (t, p)
+            };
+            if caller.data_mut().host_ctx.emit_effect(topic, payload) {
+                0
+            } else {
+                -1
+            }
+        },
+    )?;
+
+    Ok(linker)
+}
+
+/// Pre-warmed resident Wasm execution slot multiplexed across thousands of logical envs.
+/// Uses userspace dirty-watermark zeroing instead of per-reset `madvise(MADV_DONTNEED)`.
+pub struct HotWorker {
+    engine: Engine,
+    module: Module,
+    linker: Arc<Linker<StoreData>>,
+    mut_global_names: Arc<Vec<String>>,
+    max_memory_bytes: usize,
+    codec: AbiCodec,
+    store: Store<StoreData>,
+    _instance: Instance,
+    memory: Memory,
+    mut_globals: SmallVec<[Global; 8]>,
+    fn_alloc: TypedFunc<i32, i32>,
+    fn_free: TypedFunc<(i32, i32), ()>,
+    fn_init: TypedFunc<(i32, i32), i32>,
+    fn_step: TypedFunc<(i32, i32), i32>,
+    fn_verify: TypedFunc<(i32, i32), i32>,
+    fn_canonical: Option<TypedFunc<(), i32>>,
+    pub pinned_env_id: Option<u64>,
+    pub pinned_generation: u64,
+    dirty_high_water: usize,
+    loaded_page_ptrs: Vec<usize>,
+}
+
+impl HotWorker {
+    pub fn new(
+        engine: Engine,
+        module: Module,
+        linker: Arc<Linker<StoreData>>,
+        mut_global_names: Arc<Vec<String>>,
+        max_memory_bytes: usize,
+        codec: AbiCodec,
+        default_host_ctx: HostCtx,
+    ) -> Result<Self> {
+        let (store, instance, memory, mut_globals, fn_alloc, fn_free, fn_init, fn_step, fn_verify, fn_canonical) =
+            instantiate_slot(
+                &engine,
+                &module,
+                &linker,
+                &mut_global_names,
+                max_memory_bytes,
+                default_host_ctx,
+            )?;
+        let initial_len = memory.data_size(&store);
+        Ok(Self {
+            engine,
+            module,
+            linker,
+            mut_global_names,
+            max_memory_bytes,
+            codec,
+            store,
+            _instance: instance,
+            memory,
+            mut_globals,
+            fn_alloc,
+            fn_free,
+            fn_init,
+            fn_step,
+            fn_verify,
+            fn_canonical,
+            pinned_env_id: None,
+            pinned_generation: 0,
+            dirty_high_water: initial_len,
+            loaded_page_ptrs: Vec::new(),
+        })
+    }
+
+    fn reinstantiate(&mut self, host_ctx: HostCtx) -> Result<()> {
+        // Drop the old Store implicitly by replacing it after creating a fresh one?
+        // With a tightly-sized pooling allocator, replace with a lightweight dummy is tricky,
+        // so we drop old resources first only when a guest grew linear memory past snapshot size.
+        // We ensure pool has `worker_slots + 1` headroom or temporarily replace via fresh store.
+        let (store, instance, memory, mut_globals, fn_alloc, fn_free, fn_init, fn_step, fn_verify, fn_canonical) =
+            instantiate_slot(
+                &self.engine,
+                &self.module,
+                &self.linker,
+                &self.mut_global_names,
+                self.max_memory_bytes,
+                host_ctx,
+            )?;
+        self.store = store;
+        self._instance = instance;
+        self.memory = memory;
+        self.mut_globals = mut_globals;
+        self.fn_alloc = fn_alloc;
+        self.fn_free = fn_free;
+        self.fn_init = fn_init;
+        self.fn_step = fn_step;
+        self.fn_verify = fn_verify;
+        self.fn_canonical = fn_canonical;
+        self.dirty_high_water = self.memory.data_size(&self.store);
+        self.loaded_page_ptrs.clear();
+        self.pinned_env_id = None;
+        self.pinned_generation = 0;
+        Ok(())
+    }
+
+    pub fn restore_triplet(&mut self, env_id: u64, generation: u64, snap: &TripletSnapshot) -> Result<()> {
+        let target_bytes = snap.memory.total_logical_bytes();
+        let cur_bytes = self.memory.data_size(&self.store);
+        if cur_bytes > target_bytes {
+            // Only triggered if a previous tenant grew memory pages above this snapshot's page count.
+            self.reinstantiate(snap.host_ctx.clone())?;
+        }
+        let cur_bytes_after = self.memory.data_size(&self.store);
+        if cur_bytes_after < target_bytes {
+            let delta_pages = ((target_bytes - cur_bytes_after) / 65_536) as u64;
+            self.memory.grow(&mut self.store, delta_pages)?;
+        }
+
+        let dst = self.memory.data_mut(&mut self.store);
+        let written_high = snap.memory.restore_into(
+            dst,
+            self.dirty_high_water,
+            &mut self.loaded_page_ptrs,
+        );
+        self.dirty_high_water = written_high;
+
+        for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
+            let _ = g_handle.set(&mut self.store, g_val.to_val());
+        }
+        self.store.data_mut().host_ctx = snap.host_ctx.clone();
+        self.pinned_env_id = Some(env_id);
+        self.pinned_generation = generation;
+        Ok(())
+    }
+
+    pub fn capture_triplet(&mut self, parent: Option<&TripletSnapshot>) -> TripletSnapshot {
+        let parent_mem = parent.map(|p| &p.memory);
+        let mem_bytes = self.memory.data(&self.store);
+        let memory = MemorySnapshot::capture(mem_bytes, parent_mem);
+        let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::new();
+        for g in &self.mut_globals {
+            let val = g.get(&mut self.store);
+            if let Some(gv) = GlobalValue::from_val(&val) {
+                globals.push(gv);
+            }
+        }
+        let host_ctx = self.store.data().host_ctx.clone();
+        let canonical_guest_json = self.read_canonical_guest_state();
+        let canonical_state_hash =
+            TripletSnapshot::compute_canonical_state_hash(&canonical_guest_json, &host_ctx);
+        let raw_memory_hash =
+            TripletSnapshot::compute_raw_memory_hash(&memory, &globals, &host_ctx);
+        TripletSnapshot {
+            memory,
+            globals,
+            host_ctx,
+            canonical_state_hash,
+            raw_memory_hash,
+        }
+    }
+
+    pub fn capture_clean_triplet_from_last(
+        &mut self,
+        parent: Option<&TripletSnapshot>,
+        canonical_guest_json: &[u8],
+    ) -> TripletSnapshot {
+        let parent_mem = parent.map(|p| &p.memory);
+        let mem_bytes = self.memory.data(&self.store);
+        let memory = MemorySnapshot::capture(mem_bytes, parent_mem);
+        let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::new();
+        for g in &self.mut_globals {
+            let val = g.get(&mut self.store);
+            if let Some(gv) = GlobalValue::from_val(&val) {
+                globals.push(gv);
+            }
+        }
+        let host_ctx = self.store.data().host_ctx.clone();
+        let canonical_state_hash =
+            TripletSnapshot::compute_canonical_state_hash(canonical_guest_json, &host_ctx);
+        let raw_memory_hash =
+            TripletSnapshot::compute_raw_memory_hash(&memory, &globals, &host_ctx);
+        TripletSnapshot {
+            memory,
+            globals,
+            host_ctx,
+            canonical_state_hash,
+            raw_memory_hash,
+        }
+    }
+
+    pub fn zero_mmio_scratch(&mut self) {
+        let data = self.memory.data_mut(&mut self.store);
+        let end = MMIO_SCRATCH_END.min(data.len());
+        data[..end].fill(0);
+    }
+
+    pub fn invalidate_pin(&mut self) {
+        self.pinned_env_id = None;
+        self.pinned_generation = 0;
+        self.loaded_page_ptrs.clear();
+        self.dirty_high_water = self.memory.data_size(&self.store);
+    }
+
+    fn read_mmio_output(&self) -> (i32, String, bool) {
+        let data = self.memory.data(&self.store);
+        if data.len() < 0x40 {
+            return (3, r#"{"ok":false,"err":"MMIO_TRUNCATED"}"#.to_string(), false);
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
+        };
+        let out_ptr = read_u32(HDR_OUT_PTR) as usize;
+        let out_len = read_u32(HDR_OUT_LEN) as usize;
+        let last_status = read_u32(HDR_LAST_STATUS) as i32;
+        let prune = read_u32(HDR_PRUNE_FLAG) != 0;
+        if let Some(end) = out_ptr.checked_add(out_len) {
+            if end <= data.len() {
+                let s = self.codec.decode_to_json_str(&data[out_ptr..end]);
+                return (last_status, s, prune);
+            }
+        }
+        (3, r#"{"ok":false,"err":"MMIO_BOUNDS"}"#.to_string(), false)
+    }
+
+    fn read_canonical_guest_state(&mut self) -> Vec<u8> {
+        let Some(ref fn_canon) = self.fn_canonical else {
+            return Vec::new();
+        };
+        let _ = self.store.set_fuel(1_000_000);
+        self.store.set_epoch_deadline(50);
+        if fn_canon.call(&mut self.store, ()).is_err() {
+            return Vec::new();
+        }
+        let data = self.memory.data(&self.store);
+        if data.len() < 0x40 {
+            return Vec::new();
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
+        };
+        let out_ptr = read_u32(HDR_OUT_PTR) as usize;
+        let out_len = read_u32(HDR_OUT_LEN) as usize;
+        let bytes = match out_ptr.checked_add(out_len) {
+            Some(end) if end <= data.len() => data[out_ptr..end].to_vec(),
+            _ => Vec::new(),
+        };
+        self.zero_mmio_scratch();
+        bytes
+    }
+
+    pub fn init_fresh(
+        &mut self,
+        host_ctx: HostCtx,
+        config_json: &str,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+    ) -> Result<WorkerExecResult> {
+        self.reinstantiate(host_ctx)?;
+        self.exec_with_payload(
+            CallKind::Init,
+            config_json,
+            fuel_budget,
+            epoch_deadline_ticks,
+            false,
+        )
+    }
+
+    pub fn call_step(
+        &mut self,
+        action_json: &str,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+    ) -> Result<WorkerExecResult> {
+        self.store.data_mut().host_ctx.advance_clock();
+        self.exec_with_payload(
+            CallKind::Step,
+            action_json,
+            fuel_budget,
+            epoch_deadline_ticks,
+            true,
+        )
+    }
+
+    pub fn call_verify(
+        &mut self,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+    ) -> Result<WorkerExecResult> {
+        self.exec_with_payload(CallKind::Verify, "", fuel_budget, epoch_deadline_ticks, false)
+    }
+
+    fn exec_with_payload(
+        &mut self,
+        kind: CallKind,
+        payload_json: &str,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+        commit_outbox_on_ok: bool,
+    ) -> Result<WorkerExecResult> {
+        let encoded = self.codec.encode_json_str(payload_json);
+        let len = encoded.len() as i32;
+
+        self.store.set_fuel(fuel_budget.max(10_000))?;
+        self.store.set_epoch_deadline(epoch_deadline_ticks.max(1));
+
+        let ptr = if len > 0 {
+            match self.fn_alloc.call(&mut self.store, len) {
+                Ok(p) if p >= 0 => p,
+                Ok(_) => {
+                    return Ok(WorkerExecResult {
+                        status: 3,
+                        response_json: r#"{"ok":false,"err":"INPUT_TOO_LARGE"}"#.to_string(),
+                        prune_branch: false,
+                        fuel_consumed: 0,
+                        memory_bytes: self.memory.data_size(&self.store),
+                        trap_kind: None,
+                        canonical_guest_json: Vec::new(),
+                    });
+                }
+                Err(e) => {
+                    let trap_kind = classify_trap(&e);
+                    self.invalidate_pin();
+                    return Ok(WorkerExecResult {
+                        status: 3,
+                        response_json: format!(r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}"}}"#),
+                        prune_branch: false,
+                        fuel_consumed: fuel_budget,
+                        memory_bytes: self.memory.data_size(&self.store),
+                        trap_kind: Some(trap_kind),
+                        canonical_guest_json: Vec::new(),
+                    });
+                }
+            }
+        } else {
+            0
+        };
+
+        if len > 0 {
+            let start = ptr as usize;
+            let end = start + encoded.len();
+            if end > self.memory.data_size(&self.store) {
+                return Err(SongBoxError::ProtocolError("guest_alloc out of bounds".into()));
+            }
+            self.memory.data_mut(&mut self.store)[start..end].copy_from_slice(&encoded);
+        }
+
+        let start_fuel = self.store.get_fuel().unwrap_or(fuel_budget);
+        let call_res = match kind {
+            CallKind::Init => self.fn_init.call(&mut self.store, (ptr, len)),
+            CallKind::Step => self.fn_step.call(&mut self.store, (ptr, len)),
+            CallKind::Verify => self.fn_verify.call(&mut self.store, (ptr, len)),
+        };
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
+        let mem_bytes = self.memory.data_size(&self.store);
+        self.dirty_high_water = self.dirty_high_water.max(mem_bytes);
+
+        if let Err(err) = call_res {
+            let trap_kind = classify_trap(&err);
+            self.invalidate_pin();
+            return Ok(WorkerExecResult {
+                status: 3,
+                response_json: format!(
+                    r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
+                    serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"trap\"".into())
+                ),
+                prune_branch: false,
+                fuel_consumed,
+                memory_bytes: mem_bytes,
+                trap_kind: Some(trap_kind),
+                canonical_guest_json: Vec::new(),
+            });
+        }
+
+        if len > 0 {
+            let _ = self.fn_free.call(&mut self.store, (ptr, len));
+        }
+        let (status, response_json, prune_branch) = self.read_mmio_output();
+        if commit_outbox_on_ok && status == 0 {
+            self.store.data_mut().host_ctx.commit_outbox();
+        }
+        let canonical_guest_json = self.read_canonical_guest_state();
+        self.zero_mmio_scratch();
+
+        Ok(WorkerExecResult {
+            status,
+            response_json,
+            prune_branch,
+            fuel_consumed,
+            memory_bytes: mem_bytes,
+            trap_kind: None,
+            canonical_guest_json,
+        })
+    }
+}
+
+enum CallKind {
+    Init,
+    Step,
+    Verify,
+}
+
+fn classify_trap(err: &anyhow::Error) -> String {
+    if let Some(trap) = err.downcast_ref::<Trap>() {
+        return match trap {
+            Trap::OutOfFuel => "OutOfFuel".to_string(),
+            Trap::Interrupt => "EpochTimeout".to_string(),
+            Trap::MemoryOutOfBounds => "MemoryOutOfBounds".to_string(),
+            Trap::StackOverflow => "StackOverflow".to_string(),
+            Trap::UnreachableCodeReached => "UnreachableCodeReached".to_string(),
+            other => format!("{other:?}"),
+        };
+    }
+    let msg = err.to_string();
+    if msg.contains("fuel") {
+        "OutOfFuel".to_string()
+    } else if msg.contains("epoch") || msg.contains("interrupt") {
+        "EpochTimeout".to_string()
+    } else if msg.contains("memory") || msg.contains("out of bounds") || msg.contains("grow") {
+        "MemoryLimitExceeded".to_string()
+    } else {
+        format!("Trap:{msg}")
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn instantiate_slot(
+    engine: &Engine,
+    module: &Module,
+    linker: &Linker<StoreData>,
+    mut_global_names: &[String],
+    max_memory_bytes: usize,
+    host_ctx: HostCtx,
+) -> Result<(
+    Store<StoreData>,
+    Instance,
+    Memory,
+    SmallVec<[Global; 8]>,
+    TypedFunc<i32, i32>,
+    TypedFunc<(i32, i32), ()>,
+    TypedFunc<(i32, i32), i32>,
+    TypedFunc<(i32, i32), i32>,
+    TypedFunc<(i32, i32), i32>,
+    Option<TypedFunc<(), i32>>,
+)> {
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(max_memory_bytes)
+        .instances(1)
+        .tables(4)
+        .build();
+    let mut store = Store::new(engine, StoreData { host_ctx, limits });
+    store.limiter(|data| &mut data.limits);
+    store.set_fuel(10_000_000)?;
+    store.set_epoch_deadline(1_000);
+
+    let instance = linker.instantiate(&mut store, module)?;
+    let memory = instance
+        .get_memory(&mut store, "memory")
+        .ok_or_else(|| SongBoxError::ProtocolError("missing exported linear memory 'memory'".into()))?;
+
+    let mut mut_globals: SmallVec<[Global; 8]> = SmallVec::new();
+    for name in mut_global_names {
+        if let Some(g) = instance.get_global(&mut store, name) {
+            mut_globals.push(g);
+        }
+    }
+
+    let fn_alloc = instance.get_typed_func::<i32, i32>(&mut store, "guest_alloc")?;
+    let fn_free = instance.get_typed_func::<(i32, i32), ()>(&mut store, "guest_free")?;
+    let fn_init = instance.get_typed_func::<(i32, i32), i32>(&mut store, "guest_init")?;
+    let fn_step = instance.get_typed_func::<(i32, i32), i32>(&mut store, "guest_step")?;
+    let fn_verify = instance.get_typed_func::<(i32, i32), i32>(&mut store, "guest_verify")?;
+    let fn_canonical = instance
+        .get_typed_func::<(), i32>(&mut store, "guest_canonical_state")
+        .ok();
+
+    Ok((
+        store,
+        instance,
+        memory,
+        mut_globals,
+        fn_alloc,
+        fn_free,
+        fn_init,
+        fn_step,
+        fn_verify,
+        fn_canonical,
+    ))
+}
