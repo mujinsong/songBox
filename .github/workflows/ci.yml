@@ -65,10 +65,13 @@ jobs:
       - name: Build Python wheel & run pytest
         run: |
           cp target/release/lib_native.so sdk/python/songbox/_native.abi3.so
-          python -m pip install --upgrade pip build wheel pytest
-          python -m build --no-isolation --wheel sdk/python
-          python -m pip install --force-reinstall sdk/python/dist/*.whl
+          python -m pip install --upgrade pip "setuptools>=77.0" build wheel pytest
+          rm -rf dist
+          python -m build --no-isolation --wheel --outdir dist sdk/python
+          python -m pip install --force-reinstall dist/songbox-*.whl
           pytest -v sdk/python/tests
+          python examples/grpo_mcts_demo.py
+          python examples/verl_grpo_pipeline.py
 
       - name: Test Go SDK (CGO)
         working-directory: sdk/go

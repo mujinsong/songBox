@@ -8,6 +8,7 @@ import multiprocessing as mp
 import os
 import pickle
 import platform
+import shutil
 import statistics
 import time
 from pathlib import Path
@@ -354,16 +355,27 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     # 7. Code Mode pooled `.cwasm` JIT cached invocation latency
     codemode_cold_compile_ms = 0.0
     codemode_jit_us: List[float] = []
-    moon_bin = ROOT / ".toolchains/moon/bin/moon"
+    local_moon_bin = ROOT / ".toolchains/moon/bin/moon"
+    local_moon_home = ROOT / ".toolchains/moon"
+    moon_bin = (
+        str(local_moon_bin)
+        if local_moon_bin.exists()
+        else shutil.which("moon")
+    )
+    moon_home = (
+        str(local_moon_home)
+        if local_moon_home.exists()
+        else os.environ.get("MOON_HOME")
+    )
     codemode_ws = ROOT / "moonbit/codemode-workspace"
-    if moon_bin.exists() and codemode_ws.exists():
+    if moon_bin is not None and codemode_ws.exists():
         from songbox import CodeModeEngine
 
         cm = CodeModeEngine(
             codemode_ws,
             cache_dir=cache_dir / "codemode",
-            moon_bin=str(moon_bin),
-            moon_home=str(ROOT / ".toolchains/moon"),
+            moon_bin=moon_bin,
+            moon_home=moon_home,
         )
         script = """///|
 #export_name("skill_run")

@@ -1,3 +1,5 @@
+import os
+import shutil
 from pathlib import Path
 from songbox import CodeModeEngine, McpSandboxServer, SandboxPool, SkillPackage
 
@@ -5,7 +7,18 @@ ROOT = Path(__file__).resolve().parents[3]
 WASM_PATH = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
 SKILL_DIR = ROOT / "moonbit/guest-sdk/src/finrisk_env"
 CODEMODE_WS = ROOT / "moonbit/codemode-workspace"
-MOON_BIN = ROOT / ".toolchains/moon/bin/moon"
+_LOCAL_MOON_BIN = ROOT / ".toolchains/moon/bin/moon"
+_LOCAL_MOON_HOME = ROOT / ".toolchains/moon"
+MOON_BIN = (
+    str(_LOCAL_MOON_BIN)
+    if _LOCAL_MOON_BIN.exists()
+    else (shutil.which("moon") or "moon")
+)
+MOON_HOME = (
+    str(_LOCAL_MOON_HOME)
+    if _LOCAL_MOON_HOME.exists()
+    else os.environ.get("MOON_HOME")
+)
 
 
 def test_schema_to_mbti_token_compression():
@@ -44,11 +57,16 @@ def test_schema_to_mbti_token_compression():
 
 
 def test_codemode_warm_check_distill_self_heal_and_jit_cache(tmp_path):
+    rel_moon_bin = (
+        os.path.relpath(MOON_BIN, Path.cwd())
+        if Path(MOON_BIN).exists()
+        else MOON_BIN
+    )
     cm = CodeModeEngine(
         CODEMODE_WS,
         cache_dir=tmp_path / "cm_cache",
-        moon_bin=".toolchains/moon/bin/moon",
-        moon_home=".toolchains/moon",
+        moon_bin=rel_moon_bin,
+        moon_home=MOON_HOME,
     )
     buggy_script = """///|
 #export_name("skill_run")
@@ -135,8 +153,8 @@ def test_codemode_atomic_workflow_rollback_on_mid_failure(tmp_path):
     cm = CodeModeEngine(
         CODEMODE_WS,
         cache_dir=tmp_path / "cm_atomic",
-        moon_bin=str(MOON_BIN),
-        moon_home=str(ROOT / ".toolchains/moon"),
+        moon_bin=MOON_BIN,
+        moon_home=MOON_HOME,
     )
     script = """///|
 #export_name("skill_run")
@@ -175,8 +193,8 @@ def test_codemode_cross_process_disk_cache_without_moon_binary(tmp_path):
     cm1 = CodeModeEngine(
         CODEMODE_WS,
         cache_dir=cache_dir,
-        moon_bin=str(MOON_BIN),
-        moon_home=str(ROOT / ".toolchains/moon"),
+        moon_bin=MOON_BIN,
+        moon_home=MOON_HOME,
     )
     script = """///|
 #export_name("skill_run")

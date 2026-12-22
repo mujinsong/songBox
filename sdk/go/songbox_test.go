@@ -293,6 +293,10 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	wsSrc, _ := filepath.Abs("../../moonbit/codemode-workspace")
 	moonBin, _ := filepath.Abs("../../.toolchains/moon/bin/moon")
 	moonHome, _ := filepath.Abs("../../.toolchains/moon")
+	if _, err := os.Stat(moonBin); err != nil {
+		moonBin = "moon"
+		moonHome = os.Getenv("MOON_HOME")
+	}
 
 	// ExportOpenAITools, ExportSkillMBTI, SchemaToMBTI parity.
 	openaiTools, err := ExportOpenAITools(skillDir)

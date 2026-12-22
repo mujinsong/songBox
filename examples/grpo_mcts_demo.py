@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -11,8 +13,18 @@ from songbox import CodeModeEngine, GRPOGroupRunner, SandboxPool, VectorSandboxE
 ROOT = Path(__file__).resolve().parents[1]
 WASM_PATH = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
 CODEMODE_WS = ROOT / "moonbit/codemode-workspace"
-MOON_BIN = ROOT / ".toolchains/moon/bin/moon"
-MOON_HOME = ROOT / ".toolchains/moon"
+_LOCAL_MOON_BIN = ROOT / ".toolchains/moon/bin/moon"
+_LOCAL_MOON_HOME = ROOT / ".toolchains/moon"
+MOON_BIN = (
+    str(_LOCAL_MOON_BIN)
+    if _LOCAL_MOON_BIN.exists()
+    else shutil.which("moon")
+)
+MOON_HOME = (
+    str(_LOCAL_MOON_HOME)
+    if _LOCAL_MOON_HOME.exists()
+    else os.environ.get("MOON_HOME")
+)
 
 
 def main() -> None:
@@ -120,12 +132,12 @@ def main() -> None:
         )
 
         # 3. Code Mode 4-step static self-healing + pooled `.cwasm` JIT skill promotion.
-        if MOON_BIN.exists():
+        if MOON_BIN is not None:
             cm = CodeModeEngine(
                 CODEMODE_WS,
                 cache_dir=Path(tmp) / "cm_cache",
-                moon_bin=str(MOON_BIN),
-                moon_home=str(MOON_HOME),
+                moon_bin=MOON_BIN,
+                moon_home=MOON_HOME,
             )
             buggy = """///|
 #export_name("skill_run")
