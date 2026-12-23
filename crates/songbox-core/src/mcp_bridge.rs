@@ -254,6 +254,15 @@ impl SkillPackage {
             }));
         }
         let has_id = req.get("id").is_some();
+        if let Some(raw_id) = req.get("id") {
+            if !(raw_id.is_string() || raw_id.is_number() || raw_id.is_null()) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: id must be string, number, or null" }
+                }));
+            }
+        }
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
             return Some(json!({
@@ -436,13 +445,29 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
         ("{}", after_name.to_string())
     };
 
+    if let Ok(mut schema_val) = serde_json::from_str::<Value>(schema_str) {
+        if let Some(obj) = schema_val.as_object_mut() {
+            if obj.get("type").and_then(Value::as_str) == Some("object")
+                && obj.get("properties").is_some_and(Value::is_object)
+            {
+                obj.entry("required".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                return Some(SkillToolSpec {
+                    name,
+                    description: desc,
+                    input_schema: schema_val,
+                });
+            }
+        }
+    }
+
     let mut properties = Map::new();
     let mut required = Vec::new();
     let inner = schema_str
         .trim()
         .trim_start_matches('{')
         .trim_end_matches('}');
-    for pair in inner.split(',') {
+    for pair in split_top_level_commas(inner) {
         let p = pair.trim();
         if p.is_empty() {
             continue;
@@ -462,7 +487,11 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
             let json_ty = match val_clean {
                 "string" | "integer" | "number" | "boolean" | "array" | "object" => val_clean,
                 "int" | "i64" | "i32" => "integer",
+                "float" | "f64" | "f32" | "double" => "number",
                 "bool" => "boolean",
+                "list" => "array",
+                s if s.starts_with('[') => "array",
+                s if s.starts_with('{') => "object",
                 _ => "string",
             };
             properties.insert(key.clone(), json!({ "type": json_ty }));
@@ -481,4 +510,38 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
             "required": required,
         }),
     })
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' | '[' | '(' => depth += 1,
+            '}' | ']' | ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
 }

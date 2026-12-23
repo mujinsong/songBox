@@ -64,6 +64,36 @@ pub fn commit_mmio_output(
 }
 
 ///|
+let overflow_out_pin : Ref[Bytes] = Ref(b"")
+
+///|
+/// Commit an oversized read-only scratch response (`guest_verify` / `guest_canonical_state`)
+/// whose payload reaches or exceeds `OUT_BUF_CAP`. Zeroes the reserved `OUT_BUF` scratch area
+/// so the `[0x0000 .. 0x10000)` zero-prefix MMIO invariant holds, and pins `bytes` until the
+/// host repairs linear memory back to the snapshot.
+pub fn commit_overflow_bytes(
+  status : Int32,
+  bytes : Bytes,
+  prune_branch? : Bool = false,
+) -> Int32 {
+  let mut p = OUT_BUF_BASE
+  let end = OUT_BUF_BASE + OUT_BUF_CAP
+  while p < end {
+    mem_store32(p, 0)
+    p = p + 4
+  }
+  overflow_out_pin.val = bytes
+  mem_store32(HDR_MAGIC, MMIO_MAGIC)
+  mem_store32(HDR_VERSION, MMIO_VERSION)
+  mem_store32(HDR_OUT_PTR, bytes_raw_ptr(bytes))
+  mem_store32(HDR_OUT_LEN, bytes.length())
+  mem_store32(HDR_LAST_STATUS, status)
+  mem_store32(HDR_PRUNE_FLAG, if prune_branch { 1 } else { 0 })
+  mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE)
+  status
+}
+
+///|
 /// Write raw bytes into the reserved MMIO output buffer and update header fields.
 /// Returns `status` code (0=Ok, 1=DomainError, 2=ComplianceViolation, 3=ProtocolError).
 pub fn write_output_bytes(

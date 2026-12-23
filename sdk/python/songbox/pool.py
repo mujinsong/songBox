@@ -10,6 +10,11 @@ StepOutcome = _native.StepOutcome
 EvalOutcome = _native.EvalOutcome
 
 
+def _ensure_seq(val: Any, name: str) -> None:
+    if isinstance(val, (str, bytes, bytearray, dict)):
+        raise TypeError(f"{name} must be a sequence, not {type(val).__name__}")
+
+
 class SandboxPool:
     """Gymnasium-style high-concurrency vectorized Wasm sandbox pool backed by Rust + Wasmtime."""
 
@@ -92,6 +97,11 @@ class SandboxPool:
         seeds: Optional[Sequence[int]] = None,
         configs: Optional[Sequence[str | Dict[str, Any]]] = None,
     ) -> List[StepOutcome]:
+        _ensure_seq(env_ids, "env_ids")
+        if seeds is not None:
+            _ensure_seq(seeds, "seeds")
+        if configs is not None:
+            _ensure_seq(configs, "configs")
         id_list = [int(i) for i in env_ids]
         seed_list = [int(s) for s in seeds] if seeds is not None else list(range(len(id_list)))
         cfg_list = (
@@ -144,6 +154,8 @@ class SandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> List[StepOutcome]:
+        _ensure_seq(env_ids, "env_ids")
+        _ensure_seq(actions, "actions")
         id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return self._inner.step_batch(
             id_list, actions, transactional, fuel_budget, epoch_deadline_ms
@@ -158,6 +170,7 @@ class SandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> List[StepOutcome]:
+        _ensure_seq(env_ids, "env_ids")
         id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return self._inner.step_batch_same_action(
             id_list,
@@ -189,6 +202,7 @@ class SandboxPool:
         return str(self._inner.state_hash(int(env_id)))
 
     def state_hash_batch(self, env_ids: Sequence[int]) -> List[str]:
+        _ensure_seq(env_ids, "env_ids")
         id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return list(self._inner.state_hash_batch(id_list))
 
@@ -199,6 +213,7 @@ class SandboxPool:
         return self._inner.evaluate(int(env_id))
 
     def evaluate_batch(self, env_ids: Sequence[int]) -> List[EvalOutcome]:
+        _ensure_seq(env_ids, "env_ids")
         id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return self._inner.evaluate_batch(id_list)
 
@@ -246,6 +261,7 @@ class SandboxPool:
         return bool(self._inner.remove_env(int(env_id)))
 
     def remove_envs(self, env_ids: Sequence[int]) -> int:
+        _ensure_seq(env_ids, "env_ids")
         id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return int(self._inner.remove_envs(id_list))
 

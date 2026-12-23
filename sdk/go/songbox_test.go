@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -478,6 +479,44 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	}
 	if defMBTI, err := ExportSkillMBTI(skillDir, ""); err != nil || !strings.Contains(defMBTI.MBTI, `package "songbox/skill"`) {
 		t.Fatalf("expected default package songbox/skill for empty pkgName, got %+v err=%v", defMBTI, err)
+	}
+	if defSchema, err := SchemaToMBTI("", `[]`); err != nil || !strings.Contains(defSchema.MBTI, `package "songbox/skill"`) {
+		t.Fatalf("expected default package songbox/skill for empty SchemaToMBTI pkgName, got %+v err=%v", defSchema, err)
+	}
+	zero := uint64(0)
+	zPool, err := NewPool(PoolConfig{
+		WasmPath:             wasmPath,
+		CacheDir:             t.TempDir(),
+		NumWorkers:           2,
+		MaxTrajectoryRecords: &zero,
+	})
+	if err != nil {
+		t.Fatalf("NewPool with MaxTrajectoryRecords=0 failed: %v", err)
+	}
+	defer zPool.Close()
+	if _, err := zPool.ResetBatch(nil, []uint64{1}, nil); err == nil {
+		t.Fatalf("expected error for ResetBatch(nil, [1], nil)")
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan string, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, e := zPool.Snapshot(999999)
+			if e == nil {
+				errCh <- "missing error"
+				return
+			}
+			if !strings.Contains(e.Error(), "999999") {
+				errCh <- e.Error()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatalf("concurrent lastError mismatch: %s", msg)
 	}
 	mpPool.Close()
 	if _, err := mpPool.CreateEnvs(1, 1, "{}"); err == nil {

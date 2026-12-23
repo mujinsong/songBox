@@ -50,14 +50,12 @@ impl AbiCodec {
         match self {
             Self::Json => std::borrow::Cow::Borrowed(json_str.as_bytes()),
             Self::Msgpack => {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    std::borrow::Cow::Owned(
-                        rmp_serde::to_vec_named(&val)
-                            .unwrap_or_else(|_| json_str.as_bytes().to_vec()),
-                    )
-                } else {
-                    std::borrow::Cow::Owned(json_str.as_bytes().to_vec())
+                if let Ok(val) = serde_json::from_str::<StrictJson>(json_str) {
+                    if let Ok(encoded) = rmp_serde::to_vec_named(&val) {
+                        return std::borrow::Cow::Owned(encoded);
+                    }
                 }
+                std::borrow::Cow::Borrowed(json_str.as_bytes())
             }
         }
     }
@@ -66,19 +64,143 @@ impl AbiCodec {
         match self {
             Self::Json => String::from_utf8_lossy(bytes).into_owned(),
             Self::Msgpack => {
-                if matches!(bytes.first(), Some(b'{' | b'[' | b' ' | b'\t' | b'\r' | b'\n')) {
+                // In MessagePack, bytes < 0x80 are strictly 1-byte positive fixints;
+                // no multi-byte MessagePack value starts with < 0x80.
+                if bytes.len() > 1 && bytes[0] < 0x80 {
                     if let Ok(s) = std::str::from_utf8(bytes) {
                         if serde_json::from_str::<serde_json::Value>(s).is_ok() {
                             return s.to_owned();
                         }
                     }
                 }
-                if let Ok(val) = rmp_serde::from_slice::<serde_json::Value>(bytes) {
-                    serde_json::to_string(&val).unwrap_or_default()
-                } else {
-                    String::from_utf8_lossy(bytes).into_owned()
+                let mut cur = std::io::Cursor::new(bytes);
+                let mut de = rmp_serde::Deserializer::new(&mut cur);
+                if let Ok(val) = serde::Deserialize::deserialize(&mut de) {
+                    let val: serde_json::Value = val;
+                    if (cur.position() as usize) == bytes.len() {
+                        return serde_json::to_string(&val).unwrap_or_default();
+                    }
                 }
+                String::from_utf8_lossy(bytes).into_owned()
             }
         }
+    }
+}
+
+enum StrictJson {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    Str(String),
+    Arr(Vec<StrictJson>),
+    Map(Vec<(String, StrictJson)>),
+}
+
+impl serde::Serialize for StrictJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::I64(v) => serializer.serialize_i64(*v),
+            Self::U64(v) => serializer.serialize_u64(*v),
+            Self::F64(v) => serializer.serialize_f64(*v),
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Arr(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Self::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StrictJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(StrictJson::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictJson::I64(v))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(StrictJson::U64(v))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(StrictJson::F64(v))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrictJson::Str(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(StrictJson::Str(v))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJson::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictJson::Null)
+            }
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(elem) = seq.next_element()? {
+                    items.push(elem);
+                }
+                Ok(StrictJson::Arr(items))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                while let Some((k, v)) = map.next_entry::<String, StrictJson>()? {
+                    if !seen.insert(k.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate key `{k}`")));
+                    }
+                    entries.push((k, v));
+                }
+                Ok(StrictJson::Map(entries))
+            }
+        }
+        deserializer.deserialize_any(StrictVisitor)
     }
 }

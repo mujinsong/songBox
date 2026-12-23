@@ -195,14 +195,17 @@ pub fn mem_write_i64_le(pos : Int32, limit : Int32, v : Int64) -> Int32 {
 
 ///|
 pub fn mem_write_str_framed(pos : Int32, limit : Int32, s : String) -> Int32 {
-  let p1 = mem_write_i32_le(pos, limit, s.length())
-  let byte_len = s.length() * 2
+  let slen = s.length()
+  let p1 = mem_write_i32_le(pos, limit, slen)
   let rem = limit - p1
-  if rem <= 0 || byte_len <= 0 {
+  if rem <= 0 || slen <= 0 {
     return p1
   }
+  let byte_len = if slen > 1073741823 { rem } else { slen * 2 }
   let n = if byte_len <= rem { byte_len } else { rem }
-  mem_copy_from_string_utf16le(p1, s, n)
+  if n > 0 {
+    mem_copy_from_string_utf16le(p1, s, n)
+  }
   p1 + n
 }
 

@@ -369,5 +369,42 @@ def test_num_workers_zero_dict_broadcast_and_generator_aba(tmp_path):
     ]
 
 
+def test_round4_bare_str_rejection_zero_budget_and_empty_reset_mismatch(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r4_cache", num_workers=2)
+    ids = pool.create_envs(2, base_seed=11)
+
+    with pytest.raises(TypeError, match="actions"):
+        pool.step_batch(ids, '{"action":"lookup_customer"}')  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="actions"):
+        pool.step_batch(ids, {"action": "lookup_customer"})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="actions"):
+        pool._inner.step_batch(ids, '{"action":"lookup_customer"}')
+    with pytest.raises(TypeError, match="env_ids"):
+        pool.state_hash_batch("12")  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="fuel_budget"):
+        pool.step_transactional(
+            ids[0],
+            {"action": "lookup_customer", "args": {"user_id": "USR-1001"}},
+            fuel_budget=0,
+        )
+    with pytest.raises(RuntimeError, match="epoch_deadline_ms"):
+        pool.step_batch_same_action(
+            ids,
+            {"action": "lookup_customer", "args": {"user_id": "USR-1001"}},
+            epoch_deadline_ms=0,
+        )
+    with pytest.raises(RuntimeError, match="seeds length"):
+        pool.reset_batch([], seeds=[1])
+    with pytest.raises(RuntimeError, match="config_jsons length"):
+        pool.reset_batch([], configs=[{}])
+
+    # Pre-built JSON string rejected if invalid scenario or duplicate key.
+    with pytest.raises(RuntimeError, match="guest_init failed"):
+        pool.create_envs(1, base_seed=1, init_config='{"scenario":"bogus"}')
+    with pytest.raises(RuntimeError, match="guest_init failed"):
+        pool.create_envs(1, base_seed=1, init_config='{"scenario":"high_risk_aml","scenario":"false_positive_refund"}')
+
+
 
 

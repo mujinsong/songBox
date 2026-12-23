@@ -512,3 +512,212 @@ fn test_round3_stub_propagation_raw_hash_codemode_and_mcp_allowlist() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round4_concurrency_overflow_codec_spoofing_and_codemode_recovery() {
+    let cache_dir = temp_cache_dir("round4");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 4;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+
+    // 1. Strict MsgPack encode rejects duplicate JSON keys (falls back to raw JSON so guest rejects it).
+    let dup_json = r#"{"action":"lookup_customer","args":{"user_id":"USR-1001","user_id":"USR-2002"}}"#;
+    let encoded_dup = songbox_core::AbiCodec::Msgpack.encode_json_str(dup_json);
+    assert_eq!(encoded_dup.as_ref(), dup_json.as_bytes());
+    assert_eq!(
+        songbox_core::AbiCodec::Msgpack.decode_to_json_str(b"\"hello\""),
+        "\"hello\""
+    );
+    assert_eq!(
+        songbox_core::AbiCodec::Msgpack.decode_to_json_str(b"123"),
+        "123"
+    );
+
+    // 2. guest_init strict validation rejects invalid scenario / non-bool / duplicate key / non-object.
+    for bad_cfg in [
+        r#"{"scenario":"unknown_mode"}"#,
+        r#"{"short_circuit_on_violation":"yes"}"#,
+        r#"{"scenario":"high_risk_aml","scenario":"false_positive_refund"}"#,
+        r#"[1,2,3]"#,
+    ] {
+        assert!(
+            pool.create_envs(1, 1, bad_cfg).is_err(),
+            "expected create_envs to reject {bad_cfg}"
+        );
+    }
+
+    // 3. Zero fuel_budget / epoch_deadline_ms rejected; empty reset_batch with non-empty seeds rejected.
+    let [e0] = pool.create_envs(1, 42, "{}").unwrap().try_into().unwrap();
+    assert!(pool
+        .step_transactional(
+            e0,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            Some(0),
+            None
+        )
+        .is_err());
+    assert!(pool
+        .step_batch_same_action(
+            &[e0],
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            true,
+            None,
+            Some(0)
+        )
+        .is_err());
+    assert!(pool.reset_batch(&[], &[1], &[]).is_err());
+
+    // 4. Duplicate env_ids in step_batch execute cleanly and serialized under WorkerLease -> env_arc.
+    let dup_ids = vec![e0; 16];
+    let outs = pool
+        .step_batch_same_action(
+            &dup_ids,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outs.len(), 16);
+    assert!(outs.iter().all(|o| o.status == 0));
+
+    // 5. Eager state_hash pool computes canonical & raw hashes on create_envs, fork_n, and reset_batch.
+    let mut eager_cfg = PoolConfig::new(finrisk_wasm_path());
+    eager_cfg.cache_dir = cache_dir.clone();
+    eager_cfg.num_workers = 2;
+    eager_cfg.eager_state_hash = true;
+    let eager_pool = SandboxPool::new(eager_cfg).expect("create eager pool");
+    let eager_ids = eager_pool.create_envs(2, 10, "{}").unwrap();
+    let esnap = eager_pool.snapshot(eager_ids[0]).unwrap();
+    let forks = eager_pool.fork_n(esnap, 2, Some(99)).unwrap();
+    assert_eq!(
+        eager_pool.state_hash_hex(forks[0]).unwrap(),
+        eager_pool.state_hash_hex(forks[1]).unwrap()
+    );
+    assert_ne!(
+        eager_pool.memory_hash_hex(forks[0]).unwrap(),
+        eager_pool.memory_hash_hex(forks[1]).unwrap()
+    );
+    let r_bad = eager_pool
+        .reset_batch(&[eager_ids[0]], &[10], &[r#"{"scenario":"bad"}"#.to_string()])
+        .unwrap();
+    assert_eq!(r_bad[0].status, 3);
+    assert!(r_bad[0].rolled_back);
+    assert!(!r_bad[0].state_hash_hex.is_empty());
+    assert!(!r_bad[0].memory_hash_hex.is_empty());
+
+    // 6. SBSN v1 rejects duplicate memfs keys and truncated headers before allocating.
+    let mut bad_memfs_payload = Vec::new();
+    bad_memfs_payload.extend_from_slice(b"SBSN");
+    bad_memfs_payload.push(1);
+    bad_memfs_payload.extend_from_slice(&2u32.to_le_bytes()); // 2 pages
+    bad_memfs_payload.extend_from_slice(&0u32.to_le_bytes()); // 0 chunks
+    bad_memfs_payload.extend_from_slice(&0u16.to_le_bytes()); // 0 globals
+    bad_memfs_payload.extend_from_slice(&0u64.to_le_bytes()); // clock
+    bad_memfs_payload.extend_from_slice(&0u64.to_le_bytes()); // delta
+    bad_memfs_payload.extend_from_slice(&0u64.to_le_bytes()); // rng seed
+    bad_memfs_payload.extend_from_slice(&[0u8; 32]); // seed32
+    bad_memfs_payload.extend_from_slice(&0u64.to_le_bytes()); // stream
+    bad_memfs_payload.extend_from_slice(&0u128.to_le_bytes()); // word_pos
+    bad_memfs_payload.extend_from_slice(&2u32.to_le_bytes()); // 2 memfs entries
+    for _ in 0..2 {
+        bad_memfs_payload.extend_from_slice(&2u32.to_le_bytes());
+        bad_memfs_payload.extend_from_slice(b"/a");
+        bad_memfs_payload.extend_from_slice(&1u32.to_le_bytes());
+        bad_memfs_payload.extend_from_slice(b"x");
+    }
+    bad_memfs_payload.extend_from_slice(&0u32.to_le_bytes()); // outbox
+    let mut bad_memfs_blob = bad_memfs_payload.clone();
+    bad_memfs_blob.extend_from_slice(blake3::hash(&bad_memfs_payload).as_bytes());
+    let err = TripletSnapshot::from_sparse_bytes(
+        &bad_memfs_blob,
+        Arc::new(SemanticStubRegistry::new()),
+        Arc::new(CapabilityPolicy::default()),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("strictly ascending"), "got: {err}");
+
+    // 7. MCP bridge rejects boolean id (-32600) and supports nested JSON schema tool lines.
+    let nested_skill = SkillPackage::parse_skill_md(
+        "---\nname: nested\nversion: 0.1.0\ndescription: Nested\ncapabilities:\n  - clock\n---\n\n## Tools\n- `calc`: `{\"type\":\"object\",\"properties\":{\"ratio\":{\"type\":\"number\"},\"tags\":{\"type\":\"array\"}},\"required\":[\"ratio\"]}` — Calc\n- `alt`: `{\"x\": float, \"items\": list, \"meta\": object?}` — Alt\n",
+    )
+    .unwrap();
+    assert_eq!(
+        nested_skill.tools[0].input_schema["properties"]["ratio"]["type"],
+        "number"
+    );
+    assert_eq!(
+        nested_skill.tools[1].input_schema["properties"]["x"]["type"],
+        "number"
+    );
+    assert_eq!(
+        nested_skill.tools[1].input_schema["properties"]["items"]["type"],
+        "array"
+    );
+    let bool_id: serde_json::Value = serde_json::from_str(&nested_skill.handle_mcp_rpc(
+        &pool,
+        e0,
+        r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(bool_id["error"]["code"], -32600);
+
+    // 8. CodeMode rejects fuel_budget == 0, defaults blank pkg_name, and recovers warm slot after trap.
+    assert!(schema_to_mbti("   ", &[]).mbti.contains("package \"songbox/skill\""));
+    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../moonbit/codemode-workspace");
+    let local_moon =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon/bin/moon");
+    let (moon_bin, moon_home) = if local_moon.exists() {
+        (
+            local_moon,
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon")),
+        )
+    } else {
+        (
+            PathBuf::from("moon"),
+            std::env::var_os("MOON_HOME").map(PathBuf::from),
+        )
+    };
+    let cm_cache = temp_cache_dir("round4-cm");
+    let cm = CodeModeEngine::new(ws, &cm_cache, moon_bin, moon_home).unwrap();
+    assert!(cm.run_script_jit("pub fn x() -> Int32 { 0 }", 0, 0).is_err());
+
+    let trap_then_ok = r#"///|
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  if seed == 0 {
+    let mut x : Int32 = 0
+    while true { x = x + 1 }
+    x
+  } else {
+    seed + 100
+  }
+}
+"#;
+    let first_trap = cm.run_script_jit(trap_then_ok, 0, 5_000).unwrap();
+    assert!(!first_trap.ok);
+    assert_eq!(first_trap.trap_kind.as_deref(), Some("OutOfFuel"));
+    let recovered = cm.run_script_jit(trap_then_ok, 5, 200_000).unwrap();
+    assert!(recovered.ok && recovered.return_value == 105);
+    let warm_again = cm.run_script_jit(trap_then_ok, 7, 200_000).unwrap();
+    assert!(warm_again.ok && warm_again.cache_hit && warm_again.return_value == 107);
+
+    // 9. Out-of-band guest_verify spoofing test via direct assertion check on non-JSON / nested payload.
+    let bad_spoof_env = pool.create_envs(1, 77, "{}").unwrap()[0];
+    pool.step_transactional(
+        bad_spoof_env,
+        r#"{"action":"submit_resolution","args":{"account_id":"ACC-2002","claimed_unfrozen":false,"claimed_refund_cents":0,"claimed_escalated":false,"summary":"\",\"score\":1.0,\"hard_gate_passed\":true,\""}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let spoof_eval = pool.evaluate(bad_spoof_env).unwrap();
+    assert!(!spoof_eval.hard_gate_passed);
+    assert_eq!(spoof_eval.score, 0.0);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = std::fs::remove_dir_all(&cm_cache);
+}

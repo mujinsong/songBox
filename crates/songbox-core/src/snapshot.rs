@@ -67,6 +67,7 @@ pub enum GlobalValue {
     I64(i64),
     F32(u32),
     F64(u64),
+    V128(u128),
 }
 
 impl GlobalValue {
@@ -76,6 +77,7 @@ impl GlobalValue {
             Val::I64(x) => Some(Self::I64(*x)),
             Val::F32(x) => Some(Self::F32(*x)),
             Val::F64(x) => Some(Self::F64(*x)),
+            Val::V128(x) => Some(Self::V128(x.as_u128())),
             _ => None,
         }
     }
@@ -86,6 +88,7 @@ impl GlobalValue {
             Self::I64(x) => Val::I64(x),
             Self::F32(x) => Val::F32(x),
             Self::F64(x) => Val::F64(x),
+            Self::V128(x) => Val::V128(wasmtime::V128::from(x)),
         }
     }
 
@@ -105,6 +108,10 @@ impl GlobalValue {
             }
             Self::F64(x) => {
                 hasher.update(&[4]);
+                hasher.update(&x.to_le_bytes());
+            }
+            Self::V128(x) => {
+                hasher.update(&[5]);
                 hasher.update(&x.to_le_bytes());
             }
         }
@@ -731,6 +738,10 @@ impl TripletSnapshot {
                     buf.push(4);
                     buf.extend_from_slice(&x.to_le_bytes());
                 }
+                GlobalValue::V128(x) => {
+                    buf.push(5);
+                    buf.extend_from_slice(&x.to_le_bytes());
+                }
             }
         }
 
@@ -882,6 +893,11 @@ impl TripletSnapshot {
         };
 
         let global_count = cur.read_u16()? as usize;
+        if global_count.saturating_mul(5) > cur.remaining() {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot globals truncated".into(),
+            ));
+        }
         let mut globals: SmallVec<[GlobalValue; 8]> = SmallVec::with_capacity(global_count);
         for _ in 0..global_count {
             let tag = cur.read_u8()?;
@@ -890,6 +906,7 @@ impl TripletSnapshot {
                 2 => GlobalValue::I64(cur.read_u64()? as i64),
                 3 => GlobalValue::F32(cur.read_u32()?),
                 4 => GlobalValue::F64(cur.read_u64()?),
+                5 => GlobalValue::V128(cur.read_u128()?),
                 _ => {
                     return Err(SongBoxError::ProtocolError(format!(
                         "invalid global tag in snapshot: {tag}"
@@ -916,14 +933,26 @@ impl TripletSnapshot {
                 "snapshot contains memfs entries disallowed by policy".into(),
             ));
         }
+        if memfs_count.saturating_mul(8) > cur.remaining() {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot memfs truncated".into(),
+            ));
+        }
         let mut memfs_map: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
         let mut memfs_bytes = 0usize;
+        let mut prev_key: Option<String> = None;
         for _ in 0..memfs_count {
             let k_len = cur.read_u32()? as usize;
             let k_bytes = cur.read_bytes(k_len)?;
             let key = std::str::from_utf8(k_bytes)
                 .map_err(|e| SongBoxError::ProtocolError(format!("invalid memfs key utf8: {e}")))?
                 .to_string();
+            if prev_key.as_deref().is_some_and(|p| key.as_str() <= p) {
+                return Err(SongBoxError::ProtocolError(
+                    "snapshot memfs keys must be strictly ascending".into(),
+                ));
+            }
+            prev_key = Some(key.clone());
             let v_len = cur.read_u32()? as usize;
             let v_bytes = cur.read_bytes(v_len)?;
             memfs_bytes = memfs_bytes.saturating_add(v_len);
@@ -944,6 +973,11 @@ impl TripletSnapshot {
         if outbox_count > policy.max_outbox_entries {
             return Err(SongBoxError::ProtocolError(
                 "snapshot outbox exceeds policy max_outbox_entries".into(),
+            ));
+        }
+        if outbox_count.saturating_mul(16) > cur.remaining() {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot outbox truncated".into(),
             ));
         }
         let mut outbox = Vec::with_capacity(outbox_count);

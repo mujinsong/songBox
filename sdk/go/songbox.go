@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"unsafe"
 )
@@ -22,8 +23,10 @@ type PoolConfig struct {
 	WasmPath               string `json:"wasm_path"`
 	CacheDir               string `json:"cache_dir,omitempty"`
 	NumWorkers             int    `json:"num_workers,omitempty"`
-	MaxMemoryBytes         int    `json:"max_memory_bytes,omitempty"`
-	DefaultFuelBudget      uint64 `json:"default_fuel_budget,omitempty"`
+	MaxMemoryBytes         int     `json:"max_memory_bytes,omitempty"`
+	KeepResidentBytes      *uint64 `json:"keep_resident_bytes,omitempty"`
+	MaxTrajectoryRecords   *uint64 `json:"max_trajectory_records,omitempty"`
+	DefaultFuelBudget      uint64  `json:"default_fuel_budget,omitempty"`
 	DefaultEpochDeadlineMs uint64 `json:"default_epoch_deadline_ms,omitempty"`
 	BaseClockMs            uint64 `json:"base_clock_ms,omitempty"`
 	ClockStepDeltaMs       uint64 `json:"clock_step_delta_ms,omitempty"`
@@ -155,6 +158,8 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 	}
 	cs := C.CString(string(b))
 	defer C.free(unsafe.Pointer(cs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ptr := C.songbox_pool_create(cs)
 	if ptr == nil {
 		return nil, lastError()
@@ -195,6 +200,8 @@ func (p *Pool) CreateEnvs(count uint64, baseSeed uint64, initConfigJSON string) 
 	}
 	cs := C.CString(initConfigJSON)
 	defer C.free(unsafe.Pointer(cs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_create_envs(p.ptr, C.uint64_t(count), C.uint64_t(baseSeed), cs)
 	if raw == nil {
 		return nil, lastError()
@@ -211,8 +218,11 @@ func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]
 	if err := p.checkOpen(); err != nil {
 		return nil, err
 	}
-	if len(envIDs) == 0 {
+	if len(envIDs) == 0 && len(seeds) == 0 && len(configs) == 0 {
 		return []StepOutcome{}, nil
+	}
+	if envIDs == nil {
+		envIDs = []uint64{}
 	}
 	if seeds == nil {
 		seeds = []uint64{}
@@ -230,6 +240,8 @@ func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]
 	defer C.free(unsafe.Pointer(cSeeds))
 	defer C.free(unsafe.Pointer(cCfgs))
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_reset_batch(p.ptr, cIDs, cSeeds, cCfgs)
 	if raw == nil {
 		return nil, lastError()
@@ -266,6 +278,8 @@ func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, 
 	if transactional {
 		tx = 1
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_step_batch(p.ptr, cIDs, cActs, tx, C.uint64_t(fuelBudget))
 	if raw == nil {
 		return nil, lastError()
@@ -291,6 +305,8 @@ func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transacti
 	if transactional {
 		tx = 1
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_step_batch_same_action(
 		p.ptr,
 		(*C.uint64_t)(unsafe.Pointer(&envIDs[0])),
@@ -316,6 +332,8 @@ func (p *Pool) StepTransactional(envID uint64, actionJSON string, fuelBudget uin
 	}
 	cAct := C.CString(actionJSON)
 	defer C.free(unsafe.Pointer(cAct))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_step_transactional(p.ptr, C.uint64_t(envID), cAct, C.uint64_t(fuelBudget))
 	if raw == nil {
 		return StepOutcome{}, lastError()
@@ -332,6 +350,8 @@ func (p *Pool) Snapshot(envID uint64) (uint64, error) {
 	if err := p.checkOpen(); err != nil {
 		return 0, err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	id := uint64(C.songbox_snapshot(p.ptr, C.uint64_t(envID)))
 	if id == 0 {
 		return 0, lastError()
@@ -350,6 +370,8 @@ func (p *Pool) Fork(snapshotID uint64, seedOffset *uint64) (uint64, error) {
 		hasOffset = 1
 		offset = C.uint64_t(*seedOffset)
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	id := uint64(C.songbox_fork(p.ptr, C.uint64_t(snapshotID), hasOffset, offset))
 	if id == 0 {
 		return 0, lastError()
@@ -368,6 +390,8 @@ func (p *Pool) ForkN(snapshotID uint64, count uint64, seedOffset *uint64) ([]uin
 		hasOffset = 1
 		offset = C.uint64_t(*seedOffset)
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_fork_n(p.ptr, C.uint64_t(snapshotID), C.uint64_t(count), hasOffset, offset)
 	if raw == nil {
 		return nil, lastError()
@@ -384,6 +408,8 @@ func (p *Pool) Rollback(envID uint64, snapshotID uint64) error {
 	if err := p.checkOpen(); err != nil {
 		return err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rc := C.songbox_rollback(p.ptr, C.uint64_t(envID), C.uint64_t(snapshotID))
 	if rc != 0 {
 		return lastError()
@@ -396,6 +422,8 @@ func (p *Pool) StateHash(envID uint64) (string, error) {
 	if err := p.checkOpen(); err != nil {
 		return "", err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_state_hash(p.ptr, C.uint64_t(envID))
 	if raw == nil {
 		return "", lastError()
@@ -414,6 +442,8 @@ func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
 	idsB, _ := json.Marshal(envIDs)
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_state_hash_batch(p.ptr, cIDs)
 	if raw == nil {
 		return nil, lastError()
@@ -430,6 +460,8 @@ func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
 	if err := p.checkOpen(); err != nil {
 		return EvalOutcome{}, err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_evaluate(p.ptr, C.uint64_t(envID))
 	if raw == nil {
 		return EvalOutcome{}, lastError()
@@ -452,6 +484,8 @@ func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
 	idsB, _ := json.Marshal(envIDs)
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_evaluate_batch(p.ptr, cIDs)
 	if raw == nil {
 		return nil, lastError()
@@ -474,6 +508,8 @@ func (p *Pool) RegisterHTTPStub(endpoint string, queryJSON string, responseJSON 
 	defer C.free(unsafe.Pointer(cEp))
 	defer C.free(unsafe.Pointer(cQuery))
 	defer C.free(unsafe.Pointer(cResp))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rc := C.songbox_register_http_stub(p.ptr, cEp, cQuery, cResp)
 	if rc != 0 {
 		return lastError()
@@ -486,6 +522,8 @@ func (p *Pool) SnapshotStats(snapshotID uint64) (SnapshotStats, error) {
 	if err := p.checkOpen(); err != nil {
 		return SnapshotStats{}, err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_snapshot_stats(p.ptr, C.uint64_t(snapshotID))
 	if raw == nil {
 		return SnapshotStats{}, lastError()
@@ -502,6 +540,8 @@ func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
 	if err := p.checkOpen(); err != nil {
 		return false, err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rc := C.songbox_remove_env(p.ptr, C.uint64_t(envID))
 	if rc < 0 {
 		return false, lastError()
@@ -520,6 +560,8 @@ func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
 	idsB, _ := json.Marshal(envIDs)
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	n := int64(C.songbox_remove_envs(p.ptr, cIDs))
 	if n < 0 {
 		return 0, lastError()
@@ -532,6 +574,8 @@ func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
 	if err := p.checkOpen(); err != nil {
 		return false, err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rc := C.songbox_remove_snapshot(p.ptr, C.uint64_t(snapshotID))
 	if rc < 0 {
 		return false, lastError()
@@ -545,6 +589,8 @@ func (p *Pool) ExportSnapshot(snapshotID uint64) ([]byte, error) {
 		return nil, err
 	}
 	var outLen C.size_t
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_export_snapshot(p.ptr, C.uint64_t(snapshotID), &outLen)
 	if raw == nil {
 		return nil, lastError()
@@ -564,6 +610,8 @@ func (p *Pool) ImportSnapshot(blob []byte) (uint64, error) {
 	if len(blob) == 0 {
 		return 0, errors.New("songbox: empty snapshot blob")
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	id := uint64(C.songbox_import_snapshot(p.ptr, (*C.uint8_t)(unsafe.Pointer(&blob[0])), C.size_t(len(blob))))
 	if id == 0 {
 		return 0, lastError()
@@ -575,6 +623,8 @@ func (p *Pool) ImportSnapshot(blob []byte) (uint64, error) {
 func ExportOpenAITools(skillDir string) (string, error) {
 	cDir := C.CString(skillDir)
 	defer C.free(unsafe.Pointer(cDir))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_export_openai_tools(cDir)
 	if raw == nil {
 		return "", lastError()
@@ -586,6 +636,8 @@ func ExportOpenAITools(skillDir string) (string, error) {
 func ExportMCPTools(skillDir string) (string, error) {
 	cDir := C.CString(skillDir)
 	defer C.free(unsafe.Pointer(cDir))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_export_mcp_tools(cDir)
 	if raw == nil {
 		return "", lastError()
@@ -602,6 +654,8 @@ func ExportSkillMBTI(skillDir string, pkgName string) (GeneratedContract, error)
 	cPkg := C.CString(pkgName)
 	defer C.free(unsafe.Pointer(cDir))
 	defer C.free(unsafe.Pointer(cPkg))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_skill_to_mbti(cDir, cPkg)
 	if raw == nil {
 		return GeneratedContract{}, lastError()
@@ -615,10 +669,15 @@ func ExportSkillMBTI(skillDir string, pkgName string) (GeneratedContract, error)
 
 // SchemaToMBTI converts JSON Schema tool definitions into compact MoonBit .mbti signatures.
 func SchemaToMBTI(pkgName string, toolsJSON string) (GeneratedContract, error) {
+	if strings.TrimSpace(pkgName) == "" {
+		pkgName = "songbox/skill"
+	}
 	cPkg := C.CString(pkgName)
 	cTools := C.CString(toolsJSON)
 	defer C.free(unsafe.Pointer(cPkg))
 	defer C.free(unsafe.Pointer(cTools))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_schema_to_mbti(cPkg, cTools)
 	if raw == nil {
 		return GeneratedContract{}, lastError()
@@ -638,6 +697,8 @@ func NewCodeModeEngine(cfg CodeModeConfig) (*CodeModeEngine, error) {
 	}
 	cs := C.CString(string(b))
 	defer C.free(unsafe.Pointer(cs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	ptr := C.songbox_codemode_create(cs)
 	if ptr == nil {
 		return nil, lastError()
@@ -668,6 +729,8 @@ func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
 	}
 	cs := C.CString(string(b))
 	defer C.free(unsafe.Pointer(cs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if rc := C.songbox_codemode_register_symbols(c.ptr, cs); rc != 0 {
 		return lastError()
 	}
@@ -681,6 +744,8 @@ func (c *CodeModeEngine) CheckAndDistill(scriptSrc string) (DistilledDiagnostics
 	}
 	cs := C.CString(scriptSrc)
 	defer C.free(unsafe.Pointer(cs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_codemode_check_and_distill(c.ptr, cs)
 	if raw == nil {
 		return DistilledDiagnostics{}, lastError()
@@ -699,6 +764,8 @@ func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget 
 	}
 	cs := C.CString(scriptSrc)
 	defer C.free(unsafe.Pointer(cs))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_codemode_run_jit(c.ptr, cs, C.int32_t(param), C.uint64_t(fuelBudget))
 	if raw == nil {
 		return CodeModeExecResult{}, lastError()
@@ -727,6 +794,8 @@ func (p *Pool) HandleMCPRPC(skillDir string, envID uint64, requestJSON string, f
 	cReq := C.CString(requestJSON)
 	defer C.free(unsafe.Pointer(cDir))
 	defer C.free(unsafe.Pointer(cReq))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_handle_mcp_rpc(p.ptr, cDir, C.uint64_t(envID), cReq, C.uint64_t(fuelBudget))
 	if raw == nil {
 		return "", lastError()
@@ -739,6 +808,8 @@ func (p *Pool) MetricsJSON() (string, error) {
 	if err := p.checkOpen(); err != nil {
 		return "", err
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	raw := C.songbox_pool_metrics(p.ptr)
 	if raw == nil {
 		return "", lastError()

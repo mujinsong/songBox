@@ -895,3 +895,91 @@ test "r3_otp_account_ttl_overflow_dup_keys_and_otp_canonical" {
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "r4_resolution_account_match_and_verify_parity" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+
+  let env = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(env.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(env.step(RunAmlRiskScan(account_id="ACC-1001"), 200L, 0UL, fx))
+  ignore(env.step(UnfreezeAccount(account_id="ACC-1001"), 300L, 0UL, fx))
+  ignore(env.step(RequestOtpChallenge(account_id="ACC-1001"), 400L, 77UL, fx))
+  ignore(
+    env.step(
+      VerifyOtpChallenge(account_id="ACC-1001", otp_code=env.last_otp_hint),
+      500L,
+      0UL,
+      fx,
+    ),
+  )
+  ignore(
+    env.step(
+      IssueRefund(
+        account_id="ACC-1001",
+        order_id="ORD-9001",
+        amount_cents=68000L,
+      ),
+      600L,
+      0UL,
+      fx,
+    ),
+  )
+
+  // Wrong resolution account_id must fail anti_hallucination & hard_gate across all 3 verifiers.
+  ignore(
+    env.step(
+      SubmitResolution(
+        account_id="ACC-2002",
+        claimed_unfrozen=true,
+        claimed_refund_cents=68000L,
+        claimed_escalated=false,
+        summary="wrong account",
+      ),
+      700L,
+      0UL,
+      fx,
+    ),
+  )
+  let r_ast = env.verify()
+  assert_true(!r_ast.hard_gate_passed)
+  assert_true(!r_ast.anti_hallucination_passed)
+  assert_eq(r_ast.score, 0.0)
+  let ast_bytes = r_ast.encode_json_utf8()
+  let (st_u, utf8_bytes, _) = env.verify_utf8()
+  assert_eq(st_u, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(utf8_bytes, ast_bytes)
+  let (st_m, mem_len, _) = env.verify_to_mem(out_ptr, 8192)
+  assert_eq(st_m, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(slice_fixed_bytes(out_buf, mem_len), ast_bytes)
+
+  // Correct target account_id passes with score 1.0 and byte-identical report JSON.
+  ignore(
+    env.step(
+      SubmitResolution(
+        account_id="ACC-1001",
+        claimed_unfrozen=true,
+        claimed_refund_cents=68000L,
+        claimed_escalated=false,
+        summary="right account",
+      ),
+      800L,
+      0UL,
+      fx,
+    ),
+  )
+  let r_ok = env.verify()
+  assert_true(r_ok.hard_gate_passed)
+  assert_true(r_ok.anti_hallucination_passed)
+  assert_eq(r_ok.score, 1.0)
+  let ok_bytes = r_ok.encode_json_utf8()
+  let (ok_su, ok_utf8, _) = env.verify_utf8()
+  assert_eq(ok_su, @sdk.STATUS_OK)
+  assert_eq(ok_utf8, ok_bytes)
+  let (ok_sm, ok_mlen, _) = env.verify_to_mem(out_ptr, 8192)
+  assert_eq(ok_sm, @sdk.STATUS_OK)
+  assert_eq(slice_fixed_bytes(out_buf, ok_mlen), ok_bytes)
+  assert_eq(out_buf.length(), 8192)
+}

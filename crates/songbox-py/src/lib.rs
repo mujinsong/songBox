@@ -1,6 +1,6 @@
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use songbox_core::{
     schema_to_mbti, AbiCodec, CapabilityPolicy, CodeModeEngine, EvalOutcome, PoolConfig,
     SandboxPool, SkillPackage, StepOutcome, ToolContract,
@@ -291,6 +291,15 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
+        if actions.is_instance_of::<PyString>()
+            || actions.is_instance_of::<PyBytes>()
+            || actions.is_instance_of::<PyByteArray>()
+            || actions.is_instance_of::<PyDict>()
+        {
+            return Err(PyTypeError::new_err(
+                "actions must be a sequence of action dicts or JSON strings, not a bare str/bytes/dict",
+            ));
+        }
         // Fast path for homogeneous `[act] * N` / `(act,) * N` broadcasts (str or dict):
         // scan pointer identity only and serialize once without per-element arena copies.
         let homogeneous_first: Option<Bound<'_, PyAny>> = if let Ok(py_list) =

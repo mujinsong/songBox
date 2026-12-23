@@ -15,6 +15,18 @@ def _default_reward_fn(ev: EvalOutcome) -> float:
     return float(ev.score)
 
 
+def _compute_grpo_advantages(rewards: Sequence[float]) -> List[float]:
+    if not rewards:
+        return []
+    first = rewards[0]
+    if all(r == first for r in rewards):
+        return [0.0] * len(rewards)
+    mean_r = sum(rewards) / len(rewards)
+    var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
+    std_r = math.sqrt(var_r)
+    return [(r - mean_r) / (std_r + 1e-8) for r in rewards]
+
+
 @dataclass
 class GRPOGroupResult:
     """Summary of one GRPO / MCTS group rollout forked from a shared `TripletSnapshot`."""
@@ -145,10 +157,7 @@ class GRPOGroupRunner:
                     eval_outcomes[idx] = ev
                     rewards[idx] = float(self.reward_fn(ev))
 
-            mean_r = sum(rewards) / len(rewards)
-            var_r = sum((r - mean_r) ** 2 for r in rewards) / len(rewards)
-            std_r = math.sqrt(var_r)
-            advantages = [(r - mean_r) / (std_r + 1e-8) for r in rewards]
+            advantages = _compute_grpo_advantages(rewards)
 
             terminal_hashes = self.pool.state_hash_batch(branch_ids)
             unique_terminal_states = len(set(terminal_hashes))
@@ -173,11 +182,11 @@ class GRPOGroupRunner:
 
     def rollout_batch_groups(
         self,
-        init_configs: Sequence[Dict[str, Any]],
+        init_configs: Sequence[str | Dict[str, Any]],
         group_size: int,
         policy_fn: Callable[[int, int, int, Optional[StepOutcome]], PolicyAction],
         *,
-        prefix_actions_fn: Optional[Callable[[int, Dict[str, Any]], Sequence[str | Dict[str, Any]]]] = None,
+        prefix_actions_fn: Optional[Callable[[int, str | Dict[str, Any]], Sequence[str | Dict[str, Any]]]] = None,
         max_turns: int = 8,
         base_seed: int = 42,
         branch_seed_offset: Optional[int] = 1_000,
@@ -197,8 +206,10 @@ class GRPOGroupRunner:
         parent_snaps: List[int] = []
         all_branch_ids: List[int] = []
         try:
-            root_ids = self.pool.create_envs(num_prompts, base_seed=base_seed)
-            if any(init_configs):
+            root_ids = self.pool.create_envs(
+                num_prompts, base_seed=base_seed, init_config=init_configs[0]
+            )
+            if any(c != init_configs[0] for c in init_configs[1:]):
                 self.pool.reset_batch(
                     root_ids,
                     seeds=[base_seed + i for i in range(num_prompts)],
@@ -301,10 +312,7 @@ class GRPOGroupRunner:
                 lo = p_idx * group_size
                 hi = lo + group_size
                 g_rewards = rewards[lo:hi]
-                mean_r = sum(g_rewards) / group_size
-                var_r = sum((r - mean_r) ** 2 for r in g_rewards) / group_size
-                std_r = math.sqrt(var_r)
-                g_adv = [(r - mean_r) / (std_r + 1e-8) for r in g_rewards]
+                g_adv = _compute_grpo_advantages(g_rewards)
                 g_hashes = all_hashes[lo:hi]
                 results.append(
                     GRPOGroupResult(
@@ -374,7 +382,9 @@ class VectorSandboxEnv:
         self.pool = pool
         self.num_envs = int(num_envs)
         self.base_seed = int(base_seed)
-        self.init_config = init_config or {}
+        self.init_config: str | Dict[str, Any] = (
+            init_config if init_config is not None else {}
+        )
         self.max_turns = int(max_turns)
         self.terminal_actions = set(terminal_actions)
         self.reward_fn: RewardFn = reward_fn or _default_reward_fn
@@ -383,6 +393,7 @@ class VectorSandboxEnv:
         self.fuel_budget = fuel_budget
         self.autoreset = bool(autoreset)
         self._next_seed = self.base_seed + self.num_envs
+        self._closed: bool = False
         self.env_ids: List[int] = self.pool.create_envs(
             self.num_envs, base_seed=self.base_seed, init_config=self.init_config
         )
@@ -395,8 +406,10 @@ class VectorSandboxEnv:
         self,
         *,
         seeds: Optional[Sequence[int]] = None,
-        configs: Optional[Sequence[Dict[str, Any]]] = None,
+        configs: Optional[Sequence[str | Dict[str, Any]]] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        if self._closed:
+            raise RuntimeError("VectorSandboxEnv is closed")
         seed_list = (
             list(seeds)
             if seeds is not None
@@ -419,6 +432,8 @@ class VectorSandboxEnv:
         self,
         actions: Sequence[str | Dict[str, Any]],
     ) -> Tuple[List[Dict[str, Any]], List[float], List[bool], List[bool], Dict[str, Any]]:
+        if self._closed:
+            raise RuntimeError("VectorSandboxEnv is closed")
         if len(actions) != self.num_envs:
             raise ValueError(
                 f"expected {self.num_envs} actions, got {len(actions)}"
@@ -526,9 +541,11 @@ class VectorSandboxEnv:
         self.close()
 
     def close(self) -> int:
-        if not self.env_ids:
+        if self._closed or not self.env_ids:
+            self._closed = True
             return 0
         removed = self.pool.remove_envs(self.env_ids)
+        self._closed = True
         self.env_ids = []
         self._turns = []
         self._terminated = []

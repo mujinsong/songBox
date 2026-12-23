@@ -381,3 +381,50 @@ def test_vector_env_context_manager_and_failed_terminal_action(tmp_path):
         assert info2["outcomes"][0].status == 0
         assert term2 == [True] and trunc2 == [False]
     assert pool.pool_metrics()["live_envs"] == 0
+
+
+def test_round4_equal_reward_zero_advantage_and_closed_vector_env(tmp_path):
+    import pytest
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r4_rl", num_workers=2)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+    [root_env] = pool.create_envs(1, base_seed=7)
+
+    # All branches pruned with identical reward (-1.0) -> advantages are exact 0.0.
+    res = runner.rollout_group(
+        root_env,
+        group_size=4,
+        policy_fn=lambda _i, _t, _o: {
+            "action": "unfreeze_account",
+            "args": {"account_id": "ACC-1001"},
+        },
+        max_turns=2,
+        cleanup_branches=True,
+    )
+    assert res.rewards == [-1.0, -1.0, -1.0, -1.0]
+    assert res.advantages == [0.0, 0.0, 0.0, 0.0]
+
+    # Pre-serialized identical JSON init_configs in rollout_batch_groups apply directly.
+    groups = runner.rollout_batch_groups(
+        ['{"scenario":"high_risk_aml"}', '{"scenario":"high_risk_aml"}'],
+        group_size=2,
+        policy_fn=lambda _p, _b, _t, _o: {
+            "action": "unfreeze_account",
+            "args": {"account_id": "ACC-1001"},
+        },
+        max_turns=2,
+        cleanup_branches=True,
+    )
+    assert len(groups) == 2
+    assert all(g.advantages == [0.0, 0.0] for g in groups)
+
+    # Closed VectorSandboxEnv raises RuntimeError on reset() / step() and double-close returns 0.
+    vec = VectorSandboxEnv(pool, num_envs=1, max_turns=2, init_config='{"scenario":"high_risk_aml"}')
+    obs, _ = vec.reset()
+    assert obs[0]["scenario"] == "high_risk_aml"
+    assert vec.close() == 1
+    assert vec.close() == 0
+    with pytest.raises(RuntimeError, match="closed"):
+        vec.reset()
+    with pytest.raises(RuntimeError, match="closed"):
+        vec.step([{"action": "lookup_customer", "args": {"user_id": "USR-1001"}}])

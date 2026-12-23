@@ -38,19 +38,72 @@ pub fn guest_init(ptr : Int32, len : Int32) -> Int32 {
       (len == 1 && @sdk.mem_load8_u(ptr) == 0x80)
     if !is_empty_obj {
       let raw = @sdk.read_payload_utf8(ptr, len)
-      let parsed = @json.parse(raw) catch { _ => Json::null() }
+      let parsed = @json.parse(raw, reject_duplicate_keys=true) catch {
+        _ => {
+          let err_len = @sdk.write_compact_error_to_mem(
+            @sdk.OUT_BUF_BASE,
+            @sdk.OUT_BUF_CAP,
+            "PROTOCOL_ERROR",
+            "guest_init",
+            "invalid_json",
+          )
+          return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
+        }
+      }
       match parsed {
         Json::Object(m) => {
-          match @finrisk_core.get_str(m, "scenario") {
-            Some(s) => scenario = s
-            None => ()
+          match m.get("scenario") {
+            Some(Json::Null) | None => ()
+            Some(Json::String(s)) =>
+              if s == "false_positive_refund" || s == "high_risk_aml" {
+                scenario = s
+              } else {
+                let err_len = @sdk.write_compact_error_to_mem(
+                  @sdk.OUT_BUF_BASE,
+                  @sdk.OUT_BUF_CAP,
+                  "PROTOCOL_ERROR",
+                  "guest_init",
+                  "invalid_scenario",
+                )
+                return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
+              }
+            Some(_) => {
+              let err_len = @sdk.write_compact_error_to_mem(
+                @sdk.OUT_BUF_BASE,
+                @sdk.OUT_BUF_CAP,
+                "PROTOCOL_ERROR",
+                "guest_init",
+                "invalid_scenario",
+              )
+              return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
+            }
           }
-          match @finrisk_core.get_bool(m, "short_circuit_on_violation") {
-            Some(b) => short_circuit = b
-            None => ()
+          match m.get("short_circuit_on_violation") {
+            Some(Json::Null) | None => ()
+            Some(Json::True) => short_circuit = true
+            Some(Json::False) => short_circuit = false
+            Some(_) => {
+              let err_len = @sdk.write_compact_error_to_mem(
+                @sdk.OUT_BUF_BASE,
+                @sdk.OUT_BUF_CAP,
+                "PROTOCOL_ERROR",
+                "guest_init",
+                "invalid_short_circuit_on_violation",
+              )
+              return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
+            }
           }
         }
-        _ => ()
+        _ => {
+          let err_len = @sdk.write_compact_error_to_mem(
+            @sdk.OUT_BUF_BASE,
+            @sdk.OUT_BUF_CAP,
+            "PROTOCOL_ERROR",
+            "guest_init",
+            "init_config_must_be_object",
+          )
+          return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
+        }
       }
     }
   }
@@ -128,6 +181,10 @@ pub fn guest_verify(_ptr : Int32, _len : Int32) -> Int32 {
     @sdk.OUT_BUF_BASE,
     @sdk.OUT_BUF_CAP,
   )
+  if out_len >= @sdk.OUT_BUF_CAP {
+    let (_, full_bytes, _) = state.verify_utf8()
+    return @sdk.commit_overflow_bytes(status, full_bytes, prune_branch=prune)
+  }
   @sdk.commit_mmio_output(status, out_len, prune_branch=prune)
 }
 
@@ -140,6 +197,12 @@ pub fn guest_canonical_state() -> Int32 {
         @sdk.OUT_BUF_BASE,
         @sdk.OUT_BUF_CAP,
       )
+      if out_len >= @sdk.OUT_BUF_CAP {
+        return @sdk.commit_overflow_bytes(
+          @sdk.STATUS_OK,
+          s.encode_canonical_bytes(),
+        )
+      }
       @sdk.commit_mmio_output(@sdk.STATUS_OK, out_len)
     }
     None => @sdk.commit_mmio_output(@sdk.STATUS_OK, 0)

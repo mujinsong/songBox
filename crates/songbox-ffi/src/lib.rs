@@ -70,8 +70,13 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
             .and_then(|v| v.as_str())
             .ok_or_else(|| "missing wasm_path".to_string())?;
         let mut cfg = PoolConfig::new(wasm_path);
-        if let Some(p) = val.get("cache_dir").and_then(|v| v.as_str()) {
-            cfg.cache_dir = p.into();
+        if let Some(v) = val.get("cache_dir") {
+            if !v.is_null() {
+                let p = v
+                    .as_str()
+                    .ok_or_else(|| "cache_dir must be a string".to_string())?;
+                cfg.cache_dir = p.into();
+            }
         }
         if let Some(v) = val.get("num_workers") {
             let n = v
@@ -139,12 +144,22 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
                     .ok_or_else(|| "eager_state_hash must be a boolean".to_string())?;
             }
         }
-        if let Some(c) = val.get("codec").and_then(|v| v.as_str()) {
-            cfg.codec = AbiCodec::from_name(c).map_err(|e| e.to_string())?;
+        if let Some(v) = val.get("codec") {
+            if !v.is_null() {
+                let c = v
+                    .as_str()
+                    .ok_or_else(|| "codec must be a string".to_string())?;
+                cfg.codec = AbiCodec::from_name(c).map_err(|e| e.to_string())?;
+            }
         }
-        if let Some(skill_dir) = val.get("skill_dir").and_then(|v| v.as_str()) {
-            if !skill_dir.is_empty() {
-                cfg = cfg.with_skill_dir(skill_dir).map_err(|e| e.to_string())?;
+        if let Some(v) = val.get("skill_dir") {
+            if !v.is_null() {
+                let skill_dir = v
+                    .as_str()
+                    .ok_or_else(|| "skill_dir must be a string".to_string())?;
+                if !skill_dir.is_empty() {
+                    cfg = cfg.with_skill_dir(skill_dir).map_err(|e| e.to_string())?;
+                }
             }
         }
         if let Some(v) = val.get("allow_clock") {
@@ -989,24 +1004,40 @@ pub unsafe extern "C" fn songbox_codemode_create(
         let cfg_str = read_c_str(config_json, "config_json")?;
         let val: serde_json::Value =
             serde_json::from_str(cfg_str).map_err(|e| format!("invalid codemode config json: {e}"))?;
+        if !val.is_object() {
+            return Err("codemode config_json must be a JSON object".to_string());
+        }
         let workspace_dir = val
             .get("workspace_dir")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing workspace_dir".to_string())?;
-        let cache_dir = val
-            .get("cache_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or(".songbox_cache/codemode");
-        let moon_bin = val
-            .get("moon_bin")
-            .and_then(|v| v.as_str())
-            .unwrap_or("moon");
-        let moon_home = val
-            .get("moon_home")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("MOON_HOME").map(PathBuf::from));
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "missing or empty workspace_dir".to_string())?;
+        let cache_dir = match val.get("cache_dir") {
+            Some(v) if !v.is_null() => v
+                .as_str()
+                .ok_or_else(|| "cache_dir must be a string".to_string())?,
+            _ => ".songbox_cache/codemode",
+        };
+        let moon_bin = match val.get("moon_bin") {
+            Some(v) if !v.is_null() => v
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "moon_bin must be a non-empty string".to_string())?,
+            _ => "moon",
+        };
+        let moon_home = match val.get("moon_home") {
+            Some(v) if !v.is_null() => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "moon_home must be a string".to_string())?;
+                if s.is_empty() {
+                    std::env::var_os("MOON_HOME").map(PathBuf::from)
+                } else {
+                    Some(PathBuf::from(s))
+                }
+            }
+            _ => std::env::var_os("MOON_HOME").map(PathBuf::from),
+        };
         let engine = CodeModeEngine::new(workspace_dir, cache_dir, moon_bin, moon_home)
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(Box::into_raw(Box::new(SongBoxCodeMode(engine))))

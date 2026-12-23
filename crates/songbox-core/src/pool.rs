@@ -453,6 +453,62 @@ impl SandboxPool {
         (Arc::clone(&guard), self.stubs_version.load(Ordering::Acquire))
     }
 
+    #[inline]
+    fn sync_worker_stubs(&self, w: &mut HotWorker) {
+        let cur_stubs_ver = self.stubs_version.load(Ordering::Acquire);
+        if w.host_ctx_stubs_version() != cur_stubs_ver {
+            let (stubs, ver) = self.current_stubs_versioned();
+            w.set_http_stubs(stubs, ver);
+        }
+    }
+
+    #[inline]
+    fn validate_exec_budgets(
+        fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
+    ) -> Result<()> {
+        if fuel_budget == Some(0) {
+            return Err(SongBoxError::InvalidArgument(
+                "fuel_budget must be at least 1".into(),
+            ));
+        }
+        if epoch_deadline_ms == Some(0) {
+            return Err(SongBoxError::InvalidArgument(
+                "epoch_deadline_ms must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_eager_hashes(
+        &self,
+        w: &mut HotWorker,
+        env_id: u64,
+        gen: u64,
+        snap: &TripletSnapshot,
+    ) -> (String, String) {
+        let mh = *snap.raw_memory_hash.get_or_init(|| {
+            TripletSnapshot::compute_raw_memory_hash(&snap.memory, &snap.globals, &snap.host_ctx)
+        });
+        let sh = if let Some(h) = snap.canonical_state_hash.get() {
+            hex_hash(h)
+        } else {
+            let pinned_ok = w.pinned_env_id == Some(env_id) && w.pinned_generation == gen;
+            if pinned_ok || w.restore_triplet(env_id, gen, snap).is_ok() {
+                if let Ok(Some(canon)) = w.try_compute_canonical_and_repin(env_id, gen, snap) {
+                    let h = TripletSnapshot::compute_canonical_state_hash(&canon, &snap.host_ctx);
+                    let _ = snap.canonical_state_hash.set(h);
+                    hex_hash(&h)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        };
+        (sh, hex_hash(&mh))
+    }
+
     /// Creates `count` live environments sharing the precompiled `.cwasm` mmap and CoW chunks.
     pub fn create_envs(
         &self,
@@ -480,7 +536,6 @@ impl SandboxPool {
                 init_config_json,
                 self.config.default_fuel_budget,
                 self.config.default_epoch_deadline_ms,
-                self.config.eager_state_hash,
             )?;
             if let Some(trap) = res.trap_kind {
                 w.invalidate_pin();
@@ -488,11 +543,29 @@ impl SandboxPool {
                     "guest_init trapped during create_envs: {trap}"
                 )));
             }
-            let snap = w.capture_clean_triplet_from_last(
-                None,
-                res.canonical_guest_json.as_deref(),
-                self.config.eager_state_hash,
-            );
+            if res.status != 0 {
+                w.invalidate_pin();
+                return Err(SongBoxError::InvalidArgument(format!(
+                    "guest_init failed during create_envs (status={}): {}",
+                    res.status, res.response_json
+                )));
+            }
+            let snap = w.capture_clean_triplet_from_last(None, None, self.config.eager_state_hash);
+            if self.config.eager_state_hash {
+                match w.try_compute_canonical_guest_state() {
+                    Ok(Some(canon)) => {
+                        let h =
+                            TripletSnapshot::compute_canonical_state_hash(&canon, &snap.host_ctx);
+                        let _ = snap.canonical_state_hash.set(h);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(SongBoxError::ProtocolError(format!(
+                            "guest_canonical_state trapped during create_envs: {e}"
+                        )));
+                    }
+                }
+            }
             w.invalidate_pin();
             Arc::new(snap)
         };
@@ -511,7 +584,18 @@ impl SandboxPool {
                 host_ctx.rng_seed = base_seed.wrapping_add(i as u64);
                 host_ctx.rng = rand::SeedableRng::seed_from_u64(host_ctx.rng_seed);
                 host_ctx.rng.set_word_pos(init_rng_word_pos);
-                Arc::new(template.clone_with_host_ctx(host_ctx))
+                let next = template.clone_with_host_ctx(host_ctx);
+                if let Some(h) = template.canonical_state_hash.get() {
+                    let _ = next.canonical_state_hash.set(*h);
+                }
+                if self.config.eager_state_hash {
+                    let _ = next.raw_memory_hash.set(TripletSnapshot::compute_raw_memory_hash(
+                        &next.memory,
+                        &next.globals,
+                        &next.host_ctx,
+                    ));
+                }
+                Arc::new(next)
             };
             let shard_idx = (id as usize) & (ENV_SHARDS - 1);
             buckets[shard_idx].push((
@@ -542,9 +626,6 @@ impl SandboxPool {
         seeds: &[u64],
         config_jsons: &[String],
     ) -> Result<Vec<StepOutcome>> {
-        if env_ids.is_empty() {
-            return Ok(Vec::new());
-        }
         if !seeds.is_empty() && seeds.len() != env_ids.len() {
             return Err(SongBoxError::InvalidArgument(format!(
                 "reset_batch seeds length ({}) must match env_ids length ({})",
@@ -558,6 +639,9 @@ impl SandboxPool {
                 config_jsons.len(),
                 env_ids.len()
             )));
+        }
+        if env_ids.is_empty() {
+            return Ok(Vec::new());
         }
         self.telemetry.record_batch();
         let (stubs, stubs_ver) = self.current_stubs_versioned();
@@ -629,27 +713,29 @@ impl SandboxPool {
             Arc::clone(&self.policy),
         );
         host_ctx.http_stubs_version = stubs_ver;
+        // Lock hierarchy: strictly WorkerLease -> env_arc.
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
+        let mut env = env_arc.lock();
         self.telemetry.record_worker_miss();
         let exec = w.init_fresh(
             host_ctx,
             cfg_json,
             self.config.default_fuel_budget,
             self.config.default_epoch_deadline_ms,
-            eager,
         )?;
-        if exec.trap_kind.is_some() {
+        if exec.trap_kind.is_some() || exec.status != 0 {
             w.invalidate_pin();
             self.telemetry.record_step_counters(
                 exec.fuel_consumed,
                 exec.memory_bytes,
-                true,
+                exec.trap_kind.is_some(),
                 exec.prune_branch,
                 true,
             );
-            let (sh, mh) = {
-                let env = env_arc.lock();
+            let (sh, mh) = if eager {
+                self.ensure_eager_hashes(&mut w, env_id, env.generation, &env.state)
+            } else {
                 (
                     opt_hex_hash(env.state.canonical_state_hash.get()),
                     opt_hex_hash(env.state.raw_memory_hash.get()),
@@ -669,17 +755,26 @@ impl SandboxPool {
                 memory_hash_hex: mh,
             });
         }
-        let next_snap = Arc::new(w.capture_clean_triplet_from_last(
-            None,
-            exec.canonical_guest_json.as_deref(),
-            eager,
-        ));
-        let mut env = env_arc.lock();
+        let next_snap = Arc::new(w.capture_clean_triplet_from_last(None, None, eager));
+        let next_gen = env.generation.wrapping_add(1);
         env.state = Arc::clone(&next_snap);
-        env.generation = env.generation.wrapping_add(1);
+        env.generation = next_gen;
         env.step_idx = 0;
         w.pinned_env_id = Some(env_id);
-        w.pinned_generation = env.generation;
+        w.pinned_generation = next_gen;
+        let state_hash_hex = if eager {
+            match w.try_compute_canonical_and_repin(env_id, next_gen, &env.state) {
+                Ok(Some(canon)) => {
+                    let h =
+                        TripletSnapshot::compute_canonical_state_hash(&canon, &env.state.host_ctx);
+                    let _ = env.state.canonical_state_hash.set(h);
+                    hex_hash(&h)
+                }
+                _ => String::new(),
+            }
+        } else {
+            opt_hex_hash(next_snap.canonical_state_hash.get())
+        };
         Ok(StepOutcome {
             env_id,
             status: exec.status,
@@ -690,7 +785,7 @@ impl SandboxPool {
             latency_us: t0.elapsed().as_micros() as u64,
             trap_kind: exec.trap_kind,
             rolled_back: false,
-            state_hash_hex: opt_hex_hash(next_snap.canonical_state_hash.get()),
+            state_hash_hex,
             memory_hash_hex: opt_hex_hash(next_snap.raw_memory_hash.get()),
         })
     }
@@ -761,6 +856,7 @@ impl SandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> Result<Vec<StepOutcome>> {
+        Self::validate_exec_budgets(fuel_budget, epoch_deadline_ms)?;
         if env_ids.len() != actions.len() {
             return Err(SongBoxError::InvalidArgument(
                 "env_ids and actions lengths must match".into(),
@@ -913,6 +1009,7 @@ impl SandboxPool {
         epoch_deadline_ms: Option<u64>,
         inline_telemetry: bool,
     ) -> Result<(StepOutcome, bool)> {
+        Self::validate_exec_budgets(fuel_budget, epoch_deadline_ms)?;
         let fuel = fuel_budget.unwrap_or(self.config.default_fuel_budget);
         let epoch_ms = epoch_deadline_ms.unwrap_or(self.config.default_epoch_deadline_ms);
         let eager = self.config.eager_state_hash;
@@ -944,13 +1041,14 @@ impl SandboxPool {
     ) -> Result<(StepOutcome, bool)> {
         let t0 = Instant::now();
         let env_arc = self.get_env_arc(env_id)?;
-        let (mut prev_snap, prev_gen, prev_step_idx) = {
-            let env = env_arc.lock();
-            (Some(Arc::clone(&env.state)), env.generation, env.step_idx)
-        };
+        // Lock hierarchy: strictly WorkerLease -> env_arc. Holding `env` across the step
+        // serializes concurrent/duplicate env_ids while keeping `Arc::get_mut` unshared reuse intact.
+        let mut env = env_arc.lock();
+        let prev_gen = env.generation;
+        let prev_step_idx = env.step_idx;
         let record_traj = inline_telemetry && self.telemetry.record_trajectories_enabled();
         let prev_hash_hex = if record_traj {
-            opt_hex_hash(prev_snap.as_ref().unwrap().canonical_state_hash.get())
+            opt_hex_hash(env.state.canonical_state_hash.get())
         } else {
             String::new()
         };
@@ -964,55 +1062,95 @@ impl SandboxPool {
             if inline_telemetry {
                 self.telemetry.record_worker_miss();
             }
-            w.restore_triplet(env_id, prev_gen, prev_snap.as_ref().unwrap())?;
+            w.restore_triplet(env_id, prev_gen, &env.state)?;
         }
 
-        let cur_stubs_ver = self.stubs_version.load(Ordering::Acquire);
-        if w.host_ctx_stubs_version() != cur_stubs_ver {
-            let (stubs, ver) = self.current_stubs_versioned();
-            w.set_http_stubs(stubs, ver);
-        }
+        self.sync_worker_stubs(w);
 
-        let exec = w.call_step(action_json, fuel, epoch_ms, eager)?;
+        let mut exec = w.call_step(action_json, fuel, epoch_ms)?;
         let should_rollback = transactional && (exec.trap_kind.is_some() || exec.status == 3);
 
         let (rolled_back, next_hash_hex, mem_hash_hex) = if should_rollback {
             // Microsecond atomic rollback to pre-step TripletSnapshot (Memory + Globals + HostCtx/Outbox).
-            let snap_ref = prev_snap.as_ref().unwrap();
-            w.restore_triplet(env_id, prev_gen, snap_ref)?;
-            let h = opt_hex_hash(snap_ref.canonical_state_hash.get());
-            let mh = opt_hex_hash(snap_ref.raw_memory_hash.get());
-            drop(prev_snap);
+            w.restore_triplet(env_id, prev_gen, &env.state)?;
+            let (h, mh) = if eager {
+                self.ensure_eager_hashes(w, env_id, prev_gen, &env.state)
+            } else {
+                (
+                    opt_hex_hash(env.state.canonical_state_hash.get()),
+                    opt_hex_hash(env.state.raw_memory_hash.get()),
+                )
+            };
             (true, h, mh)
         } else if exec.trap_kind.is_some() {
             // Even non-transactional traps keep pool healthy by invalidating pin and preserving prev state.
-            let snap_ref = prev_snap.as_ref().unwrap();
-            let h = opt_hex_hash(snap_ref.canonical_state_hash.get());
-            let mh = opt_hex_hash(snap_ref.raw_memory_hash.get());
-            drop(prev_snap);
             w.invalidate_pin();
+            let (h, mh) = if eager {
+                self.ensure_eager_hashes(w, env_id, prev_gen, &env.state)
+            } else {
+                (
+                    opt_hex_hash(env.state.canonical_state_hash.get()),
+                    opt_hex_hash(env.state.raw_memory_hash.get()),
+                )
+            };
             (true, h, mh)
         } else {
-            // Drop our local Arc clone BEFORE locking `env_arc` so `Arc::get_mut(&mut env.state)`
-            // succeeds (`strong_count == 1`) on unshared envs, reusing chunk buffers in place!
-            drop(prev_snap.take());
-            let (next_gen, h, mh) = {
-                let mut env = env_arc.lock();
-                w.update_or_capture_clean_triplet(
-                    &mut env.state,
-                    exec.canonical_guest_json.as_deref(),
-                    eager,
-                );
-                env.generation = env.generation.wrapping_add(1);
-                env.step_idx = prev_step_idx + 1;
-                let h = opt_hex_hash(env.state.canonical_state_hash.get());
-                let mh = opt_hex_hash(env.state.raw_memory_hash.get());
-                (env.generation, h, mh)
+            let prev_backup = if eager {
+                Some(Arc::clone(&env.state))
+            } else {
+                None
             };
+            w.update_or_capture_clean_triplet(&mut env.state, None, eager);
+            let next_gen = prev_gen.wrapping_add(1);
+            env.generation = next_gen;
+            env.step_idx = prev_step_idx + 1;
             w.pinned_env_id = Some(env_id);
             w.pinned_generation = next_gen;
-            (false, h, mh)
+            if eager {
+                match w.try_compute_canonical_and_repin(env_id, next_gen, &env.state) {
+                    Ok(Some(canon)) => {
+                        let h = TripletSnapshot::compute_canonical_state_hash(
+                            &canon,
+                            &env.state.host_ctx,
+                        );
+                        let _ = env.state.canonical_state_hash.set(h);
+                        let mh = opt_hex_hash(env.state.raw_memory_hash.get());
+                        (false, hex_hash(&h), mh)
+                    }
+                    Ok(None) => (
+                        false,
+                        String::new(),
+                        opt_hex_hash(env.state.raw_memory_hash.get()),
+                    ),
+                    Err(err) => {
+                        let trap_kind = crate::worker::classify_trap(&err);
+                        exec.status = 3;
+                        exec.response_json = format!(
+                            r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
+                            serde_json::to_string(&err.to_string())
+                                .unwrap_or_else(|_| "\"trap\"".into())
+                        );
+                        exec.prune_branch = false;
+                        exec.trap_kind = Some(trap_kind);
+                        env.state = prev_backup.unwrap();
+                        env.generation = prev_gen;
+                        env.step_idx = prev_step_idx;
+                        if transactional {
+                            w.restore_triplet(env_id, prev_gen, &env.state)?;
+                        } else {
+                            w.invalidate_pin();
+                        }
+                        let (h, mh) = self.ensure_eager_hashes(w, env_id, prev_gen, &env.state);
+                        (true, h, mh)
+                    }
+                }
+            } else {
+                let h = opt_hex_hash(env.state.canonical_state_hash.get());
+                let mh = opt_hex_hash(env.state.raw_memory_hash.get());
+                (false, h, mh)
+            }
         };
+        drop(env);
 
         let latency_us = t0.elapsed().as_micros() as u64;
 
@@ -1094,7 +1232,18 @@ impl SandboxPool {
                 Some(offset) => {
                     let mut host_ctx = base_snap.host_ctx.clone();
                     host_ctx.reseed_branch(offset);
-                    Arc::new(base_snap.clone_with_host_ctx(host_ctx))
+                    let next = base_snap.clone_with_host_ctx(host_ctx);
+                    if let Some(h) = base_snap.canonical_state_hash.get() {
+                        let _ = next.canonical_state_hash.set(*h);
+                    }
+                    if self.config.eager_state_hash {
+                        let _ = next.raw_memory_hash.set(TripletSnapshot::compute_raw_memory_hash(
+                            &next.memory,
+                            &next.globals,
+                            &next.host_ctx,
+                        ));
+                    }
+                    Arc::new(next)
                 }
                 None => Arc::clone(&base_snap), // O(1) zero-copy Arc CoW fork!
             };
@@ -1116,7 +1265,20 @@ impl SandboxPool {
                     Some(offset) => {
                         let mut host_ctx = base_snap.host_ctx.clone();
                         host_ctx.reseed_branch(offset.wrapping_add(i as u64));
-                        Arc::new(base_snap.clone_with_host_ctx(host_ctx))
+                        let next = base_snap.clone_with_host_ctx(host_ctx);
+                        if let Some(h) = base_snap.canonical_state_hash.get() {
+                            let _ = next.canonical_state_hash.set(*h);
+                        }
+                        if self.config.eager_state_hash {
+                            let _ = next.raw_memory_hash.set(
+                                TripletSnapshot::compute_raw_memory_hash(
+                                    &next.memory,
+                                    &next.globals,
+                                    &next.host_ctx,
+                                ),
+                            );
+                        }
+                        Arc::new(next)
                     }
                     None => Arc::clone(&base_snap), // O(1) zero-copy Arc CoW fork!
                 };
@@ -1167,6 +1329,7 @@ impl SandboxPool {
         let canon_bytes = {
             let lease = self.workers.acquire(env_id);
             let mut w = lease.worker();
+            self.sync_worker_stubs(&mut w);
             if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
                 self.telemetry.record_worker_hit();
             } else {
@@ -1243,9 +1406,11 @@ impl SandboxPool {
                                 let canon_bytes = if w.pinned_env_id == Some(id)
                                     && w.pinned_generation == gen
                                 {
+                                    self.sync_worker_stubs(&mut w);
                                     self.telemetry.record_worker_hit();
                                     w.compute_canonical_and_repin(id, gen, &snap)
                                 } else {
+                                    self.sync_worker_stubs(&mut w);
                                     self.telemetry.record_worker_miss();
                                     w.restore_triplet(id, gen, &snap)?;
                                     w.compute_canonical_guest_state()
@@ -1288,6 +1453,7 @@ impl SandboxPool {
         let cached_hash = snap.canonical_state_hash.get().copied();
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
+        self.sync_worker_stubs(&mut w);
         if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
             self.telemetry.record_worker_hit();
         } else {
@@ -1302,9 +1468,6 @@ impl SandboxPool {
             self.config.default_epoch_deadline_ms,
             cached_hash.is_none(),
         )?;
-        drop(w);
-        drop(lease);
-
         let state_hash_hex = if let Some(h) = cached_hash {
             hex_hash(&h)
         } else if let Some(ref canon) = exec.canonical_guest_json {
@@ -1312,8 +1475,10 @@ impl SandboxPool {
             let _ = snap.canonical_state_hash.set(h);
             hex_hash(&h)
         } else {
-            self.state_hash_hex(env_id)?
+            String::new()
         };
+        drop(w);
+        drop(lease);
         self.telemetry.record_verify();
         let (score, hard_gate_passed) =
             extract_eval_score_and_gate(&exec.response_json, exec.status);
@@ -1366,6 +1531,7 @@ impl SandboxPool {
                             (Arc::clone(&env.state), env.generation)
                         };
                         let cached_hash = snap.canonical_state_hash.get().copied();
+                        self.sync_worker_stubs(&mut w);
                         let exec = if w.pinned_env_id == Some(env_id)
                             && w.pinned_generation == gen
                         {
@@ -1646,6 +1812,7 @@ impl SandboxPool {
                         | (ValType::I64, GlobalValue::I64(_))
                         | (ValType::F32, GlobalValue::F32(_))
                         | (ValType::F64, GlobalValue::F64(_))
+                        | (ValType::V128, GlobalValue::V128(_))
                 );
                 if !type_ok {
                     return Err(SongBoxError::ProtocolError(format!(
@@ -1655,6 +1822,13 @@ impl SandboxPool {
                     )));
                 }
             }
+        }
+        if self.config.eager_state_hash {
+            let _ = snap.raw_memory_hash.set(TripletSnapshot::compute_raw_memory_hash(
+                &snap.memory,
+                &snap.globals,
+                &snap.host_ctx,
+            ));
         }
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
         self.snap_shard(snap_id)
@@ -1726,30 +1900,113 @@ fn opt_hex_hash(opt: Option<&[u8; 32]>) -> String {
 fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
     let fallback_gate = status == 0;
     let fallback_score = if fallback_gate { 1.0 } else { 0.0 };
-    let hard_gate_passed = if let Some(pos) = report_json.find("\"hard_gate_passed\":") {
-        let rest = report_json[pos + 19..].trim_start();
-        if rest.starts_with("true") {
-            true
-        } else if rest.starts_with("false") {
-            false
-        } else {
-            fallback_gate
+    let bytes = report_json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return (fallback_score, fallback_gate);
+    }
+
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut str_start = 0usize;
+    let mut last_top_key: Option<&str> = None;
+    let mut expect_value = false;
+    let mut score_opt: Option<f64> = None;
+    let mut gate_opt: Option<bool> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+                if depth == 1 && !expect_value {
+                    last_top_key = std::str::from_utf8(&bytes[str_start..i]).ok();
+                }
+            }
+            i += 1;
+            continue;
         }
-    } else {
-        fallback_gate
-    };
-    let score = if let Some(pos) = report_json.find("\"score\":") {
-        let rest = report_json[pos + 8..].trim_start();
-        let end = rest
-            .find(|c: char| {
-                !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e' || c == 'E' || c == '+')
-            })
-            .unwrap_or(rest.len());
-        rest[..end].parse::<f64>().unwrap_or(fallback_score)
-    } else {
-        fallback_score
-    };
-    (score, hard_gate_passed)
+        if depth == 1 && expect_value && !b.is_ascii_whitespace() {
+            if let Some(key) = last_top_key.take() {
+                if key == "hard_gate_passed" {
+                    if bytes[i..].starts_with(b"true") {
+                        gate_opt = Some(true);
+                        i += 4;
+                        expect_value = false;
+                        continue;
+                    } else if bytes[i..].starts_with(b"false") {
+                        gate_opt = Some(false);
+                        i += 5;
+                        expect_value = false;
+                        continue;
+                    }
+                } else if key == "score" {
+                    let start = i;
+                    while i < bytes.len()
+                        && matches!(
+                            bytes[i],
+                            b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'
+                        )
+                    {
+                        i += 1;
+                    }
+                    if i > start {
+                        if let Ok(num_str) = std::str::from_utf8(&bytes[start..i]) {
+                            if let Ok(v) = num_str.parse::<f64>() {
+                                if v.is_finite() {
+                                    score_opt = Some(v);
+                                }
+                            }
+                        }
+                        expect_value = false;
+                        continue;
+                    }
+                }
+            }
+            expect_value = false;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                str_start = i + 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth == 1 {
+                    expect_value = false;
+                    last_top_key = None;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            b':' if depth == 1 && last_top_key.is_some() => {
+                expect_value = true;
+            }
+            b',' if depth == 1 => {
+                expect_value = false;
+                last_top_key = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (
+        score_opt.unwrap_or(fallback_score),
+        gate_opt.unwrap_or(fallback_gate),
+    )
 }
 
 fn extract_action_name(action_json: &str) -> String {

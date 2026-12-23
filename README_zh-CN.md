@@ -19,7 +19,7 @@
 - **一句话定义**：为多轮工具强化学习（RLVR / GRPO / MCTS / TreeRL）、受控 Code Mode 动态代码执行以及多租户轻量 MCP 插件托管打造的**进程内常驻池化控制面、微秒级状态分叉引擎与同内存判题底座**。
 - **不重复造轮子**：MoonBit 官方已覆盖 `.mbtx` 单文件脚本、`mooncakes.io/skills` 技能包规范和 `moonx` 本地启动器；SongBox 聚焦服务端生产控制面与高并发强化学习集群中间件。
 - **清晰能力边界**：不碰依赖完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld，交由 Docker / Firecracker）；专注“传统容器太重、动态 Python 太脆弱”的高密度业务状态机仿真与评测场景。
-- **无感接入体验**：AI 算法与平台团队无需重构现有 Python（veRL、OpenRLHF、Gymnasium）或 Go 主干架构，直接引入 Python / Go SDK 即可驱动预编译轻量 `.wasm` 环境（仓库内置 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)，经 `wasm-opt -O3` 优化为 **112.27 KB**，同时支持 JSON 与 MessagePack ABI 载荷）。
+- **无感接入体验**：AI 算法与平台团队无需重构现有 Python（veRL、OpenRLHF、Gymnasium）或 Go 主干架构，直接引入 Python / Go SDK 即可驱动预编译轻量 `.wasm` 环境（仓库内置 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)，经 `wasm-opt -O3` 优化为 **124.53 KB**，同时支持 JSON 与 MessagePack ABI 载荷）。
 
 ## 四层架构总览
 
@@ -62,43 +62,43 @@ flowchart TB
 
 ## 五大核心技术破局
 
-1. **高密度零堆吞吐底座**：将业务状态机编译为 `.cwasm`（638.36 KB）并通过 `mmap` 共享只读代码页；将 64 位 Wasm 默认 4 GiB 虚拟地址预留收敛至 `2 MiB`；采用 **64 字节缓存行对齐 `AlignedWorkerSlot`**、**64 分片** `envs` / **16 分片** `snapshots`、**3 层槽位亲和**（**99.80%** 命中率）、调优后的 **`PAR_STEP_THRESHOLD = (threads * 8).max(16)`**（避免 8 槽位热常驻与 GRPO 分组批撞上 Rayon 唤醒悬崖，实测 **`168,427.3 steps/s`**）、大批量轮转 **`> 2 * num_workers` 分块粘性租约（Chunk-Sticky Worker Leasing）**（每块仅借用一次 L1d 热槽位）、**`HostCtx::sync_from`**（跳过共享 `Arc` 原子计数抖动与空 `outbox` 拷贝）、Rust/PyO3/C-ABI/Go 全量 **`step_batch_same_action` / `StepBatchSameAction`** 零分配广播（Python 自动识别同构 `[act] * N` / `(act,) * N`），以及 MoonBit **`@sdk.json_*` 可复用零堆扫描器 + `emit_outbox_mem` + 顶层单例 `live_fx`** — `guest_step` Fuel 压至 **`6,662`**（较初版降 **15.0×+**），`guest_verify` Fuel 压缩 **56.8×** 至 **`3,673`** 条指令！
-2. **微秒级防 ABA 时间戳 CoW 与独享原地复用**：锁定 MoonBit `--target wasm`（编译期 Perceus 引用计数连续线性内存）；用单调递增 64 位时间戳 **`CowChunk<N>`** 取代裸指针比对（根绝分配器 ABA），全零块存为 `None`。当环境独享（`Arc::strong_count == 1`）时，`update_or_capture_clean_triplet()` 通过 **`Arc::get_mut` 原地复用 4 KiB 块**（零 `Vec`/`Box` 堆分配抖动），遇到 `snapshot()`/`fork()` 共享自动退回 CoW；`guest_canonical_state()` 直写二进制 `SBFK` v1（**1.07M hashes/s** 单查 / **1.91M hashes/s** 批量 / **241.6k/s** 冷批量）；支持 **BLAKE3 校验** `SBSN` v1 稀疏快照（`44.33 KB`，导出 `16.31 µs` / 导入 `18.85 µs`）。
-3. **确定性总线与只读重钉（`repin_after_readonly`）**：Core Wasm 默认零隐式权限，全部时间、随机流、`MemFS`（$O(1)$ 配额跟踪）、语义 HTTP 桩与仅哈希已提交游标的 Outbox 均由宿主显式注入（非零状态自动回滚未提交 Outbox）；`ComplianceDFA` 同内存分叉并立即短路剪枝违规分支；`evaluate()` 与 `state_hash()` 结束后仅修补脏堆块并保留热槽位绑定（**热 `4.0 µs` / 冷 `8.0 µs` `p50`**），而在轮转分块模式下自动跳过无效重钉；`EvalOutcome` 原生暴露 `score` 与 `hard_gate_passed` 字段，RL 奖励循环无需反序列化 JSON。
-4. **Code Mode 静态自愈、`wasm-opt` 与预热池化持久化 JIT 缓存**：`Schema / SKILL.md → .mbti` 极简契约直转、常驻预热 `moon check --target wasm --output-json` 报错蒸馏（模糊符号纠错、类型不匹配、`match` 漏分支与未处理 `raise` 受检错误）、快照兜底原子执行、编译后自动尝试 `wasm-opt --all-features -O3`、`<cache_dir>/skills/<hash>.wasm` 跨进程持久化（推理节点无需安装 `moon`），并复用最多 16 个预热 `WarmJitSlot` 实例（实测 **`1.0 µs` `p50` / `1.0 µs` `p99`**）。
+1. **高密度零堆吞吐底座**：将业务状态机编译为 `.cwasm`（724.13 KB）并通过 `mmap` 共享只读代码页；将 64 位 Wasm 默认 4 GiB 虚拟地址预留收敛至 `2 MiB`；采用 **64 字节缓存行对齐 `AlignedWorkerSlot`**、**64 分片** `envs` / **16 分片** `snapshots`、**3 层槽位亲和**（**99.80%** 命中率）、调优后的 **`PAR_STEP_THRESHOLD = (threads * 8).max(16)`**（避免 8 槽位热常驻与 GRPO 分组批撞上 Rayon 唤醒悬崖，实测 **`154,856.0 steps/s`**）、大批量轮转 **`> 2 * num_workers` 分块粘性租约（Chunk-Sticky Worker Leasing）**（每块仅借用一次 L1d 热槽位）、**`HostCtx::sync_from`**（跳过共享 `Arc` 原子计数抖动与空 `outbox` 拷贝）、Rust/PyO3/C-ABI/Go 全量 **`step_batch_same_action` / `StepBatchSameAction`** 零分配广播（Python 自动识别同构 `[act] * N` / `(act,) * N`），以及 MoonBit **`@sdk.json_*` 可复用零堆扫描器 + `emit_outbox_mem` + 顶层单例 `live_fx`** — `guest_step` Fuel 压至 **`6,662`**（较初版降 **15.0×+**），`guest_verify` Fuel 压缩 **56.7×** 至 **`3,680`** 条指令！
+2. **微秒级防 ABA 时间戳 CoW 与独享原地复用**：锁定 MoonBit `--target wasm`（编译期 Perceus 引用计数连续线性内存）；用单调递增 64 位时间戳 **`CowChunk<N>`** 取代裸指针比对（根绝分配器 ABA），全零块存为 `None`。当环境独享（`Arc::strong_count == 1`）时，`update_or_capture_clean_triplet()` 通过 **`Arc::get_mut` 原地复用 4 KiB 块**（零 `Vec`/`Box` 堆分配抖动），遇到 `snapshot()`/`fork()` 共享自动退回 CoW；`guest_canonical_state()` 直写二进制 `SBFK` v1（**1.26M hashes/s** 单查 / **1.84M hashes/s** 批量 / **183.0k/s** 冷批量）；支持 **BLAKE3 校验** `SBSN` v1 稀疏快照（`44.34 KB`，导出 `13.14 µs` / 导入 `14.94 µs`）。
+3. **确定性总线与只读重钉（`repin_after_readonly`）**：Core Wasm 默认零隐式权限，全部时间、随机流、`MemFS`（$O(1)$ 配额跟踪）、语义 HTTP 桩与仅哈希已提交游标的 Outbox 均由宿主显式注入（非零状态自动回滚未提交 Outbox）；`ComplianceDFA` 同内存分叉并立即短路剪枝违规分支；`evaluate()` 与 `state_hash()` 结束后仅修补脏堆块并保留热槽位绑定（**热 `6.0 µs` / 冷 `9.0 µs` `p50`**），而在轮转分块模式下自动跳过无效重钉；`EvalOutcome` 原生暴露 `score` 与 `hard_gate_passed` 字段，RL 奖励循环无需反序列化 JSON。
+4. **Code Mode 静态自愈、`wasm-opt` 与预热池化持久化 JIT 缓存**：`Schema / SKILL.md → .mbti` 极简契约直转、常驻预热 `moon check --target wasm --output-json` 报错蒸馏（模糊符号纠错、类型不匹配、`match` 漏分支与未处理 `raise` 受检错误）、快照兜底原子执行、编译后自动尝试 `wasm-opt --all-features -O3`、`<cache_dir>/skills/<hash>.wasm` 跨进程持久化（推理节点无需安装 `moon`），并复用最多 16 个预热 `WarmJitSlot` 实例（实测 **`1.0 µs` `p50` / `2.0 µs` `p99`**）。
 5. **Python / Go 全量四层对齐、最小权限 `SKILL.md` 与 RL 适配器**：Fuel + 1 ms Epoch + `StoreLimits` 三重硬熔断；`VecDeque` $O(1)$ 轨迹环 + OTel；**Python 与 Go SDK 均支持** `SkillDir` 最小权限自动绑定、完整 MCP 2024-11-05（`initialize`、`ping`、`notifications/*`、`tools/list`、`tools/call`、批数组）、`ExportOpenAITools`、`ExportSkillMBTI`、`SchemaToMBTI` 及 `CodeModeEngine`；Python 内置 `GRPOGroupRunner`（`rollout_batch_groups` + `cleanup_branches=True`）与 `VectorSandboxEnv`（`autoreset=True` + 终止动作快筛）。
 
 ## 实测基准（10,000 并发环境，2 vCPU）
 
-完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **112.27 KB** / `.cwasm` **638.36 KB**，`11` 个自动导出的可变 Globals）。
+完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **124.53 KB** / `.cwasm` **724.13 KB**，`14` 个自动导出的可变 Globals）。
 
 | 指标 | SongBox (实测, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` 进程) | Docker 容器 (参考值) |
 | --- | ---: | ---: | ---: |
-| **10,000 并发环境总内存** | **155.7 MB (0.152 GB)** | 207.5 GB (外推) | 390.6 GB |
-| **单环境物理内存** | **15.94 KB (活跃) / 0.22 KB (空闲)** | 21.25 MB / 进程 | 40.0 MB / 容器 |
-| **16 GB 节点预估并发上限** | **1,052,232** | 770 | 409 |
-| **10,000 环境创建耗时** | **7.11 ms** | N/A | N/A |
-| **5 轮 50,000 步全量 Rollout** | **0.312 s（160,069.5 steps/s，p50 10 µs）** | OOM | OOM |
-| **热常驻吞吐** | **168,427.3 steps/s（99.80% 命中率）** | 11,132.1 steps/s | 350 steps/s |
-| **单次快照分叉 (p50 / p99)** | **1.07 µs / 1.53 µs** | 94.81 µs / 244.08 µs | 150,000 / 350,000 µs |
-| **GRPO 批量分叉 (8,000 分支)** | **8.60 ms (1.074 µs/分支)** | N/A | N/A |
-| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.33 KB（`16.31 µs` / `18.85 µs` p50）** | N/A | N/A |
-| **BLAKE3 `state_hash()` 吞吐** | **1.07M/s 单查 · 1.91M/s 批量 · 241.6k/s 冷批量** | N/A | N/A |
+| **10,000 并发环境总内存** | **159.5 MB (0.156 GB)** | 207.7 GB (外推) | 390.6 GB |
+| **单环境物理内存** | **16.33 KB (活跃) / 0.80 KB (空闲)** | 21.26 MB / 进程 | 40.0 MB / 容器 |
+| **16 GB 节点预估并发上限** | **1,027,486** | 770 | 409 |
+| **10,000 环境创建耗时** | **11.79 ms** | N/A | N/A |
+| **5 轮 50,000 步全量 Rollout** | **0.421 s（118,870.1 steps/s，p50 12 µs）** | OOM | OOM |
+| **热常驻吞吐** | **154,856.0 steps/s（99.80% 命中率）** | 13,396.3 steps/s | 350 steps/s |
+| **单次快照分叉 (p50 / p99)** | **0.68 µs / 3.93 µs** | 106.34 µs / 176.52 µs | 150,000 / 350,000 µs |
+| **GRPO 批量分叉 (8,000 分支)** | **11.73 ms (1.467 µs/分支)** | N/A | N/A |
+| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.34 KB（`13.14 µs` / `14.94 µs` p50）** | N/A | N/A |
+| **BLAKE3 `state_hash()` 吞吐** | **1.26M/s 单查 · 1.84M/s 批量 · 183.0k/s 冷批量** | N/A | N/A |
 | **ComplianceDFA 早剪枝节省** | **31.25% 步数（300/800 Turn 1 剪枝）** | N/A | N/A |
-| **同内存判题耗时 (热 / 冷 p50)** | **4.0 µs / 8.0 µs**（p99 `7 / 16 µs`） | 43.13 µs (IPC p50) | 1,200 µs |
-| **Code Mode JIT 缓存执行 (p50 / p99)** | **1.0 µs / 1.0 µs**（冷编译 `202.4 ms`） | N/A | N/A |
+| **同内存判题耗时 (热 / 冷 p50)** | **6.0 µs / 9.0 µs**（p99 `17 / 25 µs`） | 88.89 µs (IPC p50) | 1,200 µs |
+| **Code Mode JIT 缓存执行 (p50 / p99)** | **1.0 µs / 2.0 µs**（冷编译 `199.5 ms`） | N/A | N/A |
 
 ### 优化演进对比（同机 2 vCPU）
 
 | 指标 | 初版基线 | Round 7 | Round 8 | **当前** | 累计提升 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 10,000 环境活跃 RSS | 1,316.2 MB | 152.7 MB | 150.3 MB | **155.7 MB (15.9 KB/env)** | **内存 ↓88.2%（8.5×）** |
-| 10k 轮转 Rollout 吞吐 | 5,723.6 steps/s | 90,325.1 steps/s | 103,768.5 steps/s | **160,069.5 steps/s** | **28.0× 提速** |
-| 热常驻吞吐 | — | — | 75,818.0 steps/s | **168,427.3 steps/s** | **较 Round 8 快 2.22×** |
+| 10,000 环境活跃 RSS | 1,316.2 MB | 152.7 MB | 150.3 MB | **159.5 MB (16.3 KB/env)** | **内存 ↓87.9%（8.3×）** |
+| 10k 轮转 Rollout 吞吐 | 5,723.6 steps/s | 90,325.1 steps/s | 103,768.5 steps/s | **118,870.1 steps/s** | **20.8× 提速** |
+| 热常驻吞吐 | — | — | 75,818.0 steps/s | **154,856.0 steps/s** | **较 Round 8 快 2.04×** |
 | 单步指令消耗（Fuel） | ~100,000+ | 19,433 | 8,583 | **6,662** | **15.0×+ 缩减** |
-| 判题指令消耗（Fuel） | ~208,573 | 3,673 | 3,673 | **3,673** | **指令数 ↓98.2%（56.8×）** |
-| 冷批量 `state_hash()` | — | — | 182.4k/s | **241.6k/s** | **较 Round 8 快 1.32×** |
-| 同内存判题 `p50`（热 / 冷） | 144.0 / 167.0 µs | 4.0 / 7.0 µs | 7.0 / 7.0 µs | **4.0 / 8.0 µs** | **36.0× / 20.9× 提速** |
+| 判题指令消耗（Fuel） | ~208,573 | 3,673 | 3,673 | **3,680** | **指令数 ↓98.2%（56.7×）** |
+| 冷批量 `state_hash()` | — | — | 182.4k/s | **183.0k/s** | **1.00× vs Round 8** |
+| 同内存判题 `p50`（热 / 冷） | 144.0 / 167.0 µs | 4.0 / 7.0 µs | 7.0 / 7.0 µs | **6.0 / 9.0 µs** | **24.0× / 18.6× 提速** |
 | Code Mode JIT 缓存 `p50` | — | 1.0 µs | 1.0 µs | **1.0 µs** | **较 Round 6 快 7.0×** |
 
 ## 仓库目录结构
@@ -148,10 +148,10 @@ source ./activate_env.sh
 # 构建 MoonBit Wasm、Rust 内核与带类型存根的 wheel（dist/songbox-0.1.0-py3-none-any.whl）
 make wheel
 
-# 运行全部四套测试（MoonBit 13/13 + Rust 5/5 + Python 34/34 + Go 2/2 PASS）
+# 运行全部四套测试（MoonBit 14/14 + Rust 6/6 + Python 36/36 + Go 2/2 PASS）
 make test
 
-# 运行端到端 Demo（768 条批量 GRPO 轨迹总耗时约 41 ms）
+# 运行端到端 Demo（768 条批量 GRPO 轨迹总耗时约 57 ms）
 python examples/grpo_mcts_demo.py
 python examples/verl_grpo_pipeline.py
 

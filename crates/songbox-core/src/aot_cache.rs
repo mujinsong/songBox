@@ -20,6 +20,19 @@ pub struct AotArtifactInfo {
     pub exported_mut_globals: Vec<String>,
 }
 
+fn check_mutable_global_valtype(vt: wasmparser::ValType) -> Result<()> {
+    match vt {
+        wasmparser::ValType::I32
+        | wasmparser::ValType::I64
+        | wasmparser::ValType::F32
+        | wasmparser::ValType::F64
+        | wasmparser::ValType::V128 => Ok(()),
+        wasmparser::ValType::Ref(_) => Err(SongBoxError::InstrumentationError(
+            "unsupported mutable reference-type global".into(),
+        )),
+    }
+}
+
 /// Automatically exports every unexported mutable Wasm global as `__songbox_mut_global_{idx}`
 /// so `TripletSnapshot` captures 100% of Wasm mutable globals (including MoonBit's internal
 /// shadow stack pointer and Perceus allocator globals).
@@ -45,6 +58,7 @@ pub fn instrument_mutable_globals(wasm_bytes: &[u8]) -> Result<(Vec<u8>, Vec<Str
                 for (i, g) in reader.into_iter().enumerate() {
                     let g = g.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
                     if g.ty.mutable {
+                        check_mutable_global_valtype(g.ty.content_type)?;
                         mutable_global_indices.push(num_imported_globals + i as u32);
                     }
                 }
@@ -178,6 +192,7 @@ pub fn collect_mutable_export_names(wasm_bytes: &[u8]) -> Result<Vec<String>> {
                 for (i, g) in reader.into_iter().enumerate() {
                     let g = g.map_err(|e| SongBoxError::InstrumentationError(e.to_string()))?;
                     if g.ty.mutable {
+                        check_mutable_global_valtype(g.ty.content_type)?;
                         mutable_set.insert(num_imported_globals + i as u32);
                     }
                 }

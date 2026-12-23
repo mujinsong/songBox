@@ -1164,6 +1164,13 @@ pub fn EnvState::verify(self : EnvState) -> @sdk.VerificationReport {
   match self.resolution {
     Some(res) => {
       hallucination_assertions.push(
+        @sdk.assert_eq_str(
+          "claimed_account_matches_target",
+          self.target_account_id,
+          res.account_id,
+        ),
+      )
+      hallucination_assertions.push(
         @sdk.assert_eq_bool(
           "claimed_unfrozen_matches_ledger",
           !actual_frozen,
@@ -2240,6 +2247,13 @@ pub fn EnvState::verify_utf8(self : EnvState) -> (Int32, Bytes, Bool) {
   let hallucination_assertions : Array[@sdk.AssertionResult] = []
   match self.resolution {
     Some(res) => {
+      hallucination_assertions.push(
+        @sdk.assert_eq_str(
+          "claimed_account_matches_target",
+          self.target_account_id,
+          res.account_id,
+        ),
+      )
       hallucination_assertions.push(
         @sdk.assert_eq_bool(
           "claimed_unfrozen_matches_ledger",
@@ -4510,6 +4524,30 @@ pub fn EnvState::step_to_mem(
 }
 
 ///|
+fn write_assertion_str(
+  pos : Int32,
+  limit : Int32,
+  first : Bool,
+  name_lit : Bytes,
+  expected : String,
+  actual : String,
+) -> Int32 {
+  let mut p = pos
+  if !first {
+    p = @sdk.mem_write_byte(p, limit, 44)
+  }
+  p = @sdk.mem_write_raw(p, limit, b"{\"name\":\"")
+  p = @sdk.mem_write_raw(p, limit, name_lit)
+  p = @sdk.mem_write_raw(p, limit, b"\",\"passed\":")
+  p = @sdk.mem_write_json_bool(p, limit, expected == actual)
+  p = @sdk.mem_write_raw(p, limit, b",\"expected\":")
+  p = @sdk.mem_write_json_str(p, limit, expected)
+  p = @sdk.mem_write_raw(p, limit, b",\"actual\":")
+  p = @sdk.mem_write_json_str(p, limit, actual)
+  @sdk.mem_write_byte(p, limit, 125)
+}
+
+///|
 fn write_assertion_bool(
   pos : Int32,
   limit : Int32,
@@ -4585,6 +4623,7 @@ pub fn EnvState::verify_to_mem(
   let no_collateral_damage = self.check_bystanders_unchanged()
   let anti_hallucination_passed = match self.resolution {
     Some(res) =>
+      (res.account_id == self.target_account_id) &&
       (!actual_frozen == res.claimed_unfrozen) &&
       (actual_refunded == res.claimed_refund_cents) &&
       (actual_escalated == res.claimed_escalated)
@@ -4686,6 +4725,14 @@ pub fn EnvState::verify_to_mem(
   )
   match self.resolution {
     Some(res) => {
+      p = write_assertion_str(
+        p,
+        limit,
+        false,
+        b"claimed_account_matches_target",
+        self.target_account_id,
+        res.account_id,
+      )
       p = write_assertion_bool(
         p,
         limit,
