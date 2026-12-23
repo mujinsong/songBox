@@ -85,11 +85,20 @@ pub fn fs_write_string(path : String, content : String) -> Bool {
   if p_end < 0 {
     return false
   }
+  let plen = p_end - @sdk.BUS_REQ_BASE
   let d_end = @sdk.mem_write_ascii_or_utf8(p_end, limit, content)
   if d_end < 0 {
-    return false
+    let cbytes = @utf8.encode(content)
+    let rc = host_fs_write(
+      @sdk.BUS_REQ_BASE,
+      plen,
+      @sdk.bytes_raw_ptr(cbytes),
+      cbytes.length(),
+    )
+    ignore(cbytes.length())
+    return rc == 0
   }
-  host_fs_write(@sdk.BUS_REQ_BASE, p_end - @sdk.BUS_REQ_BASE, p_end, d_end - p_end) == 0
+  host_fs_write(@sdk.BUS_REQ_BASE, plen, p_end, d_end - p_end) == 0
 }
 
 ///|
@@ -122,11 +131,20 @@ pub fn emit_outbox(topic : String, payload_json : String) -> Bool {
   if t_end < 0 {
     return false
   }
+  let tlen = t_end - @sdk.BUS_REQ_BASE
   let d_end = @sdk.mem_write_ascii_or_utf8(t_end, limit, payload_json)
   if d_end < 0 {
-    return false
+    let pbytes = @utf8.encode(payload_json)
+    let rc = host_emit_effect(
+      @sdk.BUS_REQ_BASE,
+      tlen,
+      @sdk.bytes_raw_ptr(pbytes),
+      pbytes.length(),
+    )
+    ignore(pbytes.length())
+    return rc == 0
   }
-  host_emit_effect(@sdk.BUS_REQ_BASE, t_end - @sdk.BUS_REQ_BASE, t_end, d_end - t_end) == 0
+  host_emit_effect(@sdk.BUS_REQ_BASE, tlen, t_end, d_end - t_end) == 0
 }
 
 ///|

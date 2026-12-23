@@ -51,7 +51,7 @@ static ZERO_BYTES_4K: [u8; SMALL_CHUNK_SIZE] = [0u8; SMALL_CHUNK_SIZE];
 static ZERO_BYTES_64K: [u8; WASM_PAGE_SIZE] = [0u8; WASM_PAGE_SIZE];
 
 #[inline]
-fn is_all_zero(slice: &[u8]) -> bool {
+pub(crate) fn is_all_zero(slice: &[u8]) -> bool {
     let mut chunks = slice.chunks_exact(8);
     for w in &mut chunks {
         if u64::from_ne_bytes(w.try_into().unwrap()) != 0 {

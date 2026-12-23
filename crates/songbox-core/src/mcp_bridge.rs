@@ -46,31 +46,51 @@ impl SkillPackage {
             std::borrow::Cow::Borrowed(text)
         };
         let body = if let Some(rest) = normalized.strip_prefix("---\n") {
-            if let Some(end_idx) = rest.find("\n---") {
+            let fm_end = rest.find("\n---\n").map(|idx| (idx, idx + 5)).or_else(|| {
+                rest.strip_suffix("\n---")
+                    .map(|prefix| (prefix.len(), rest.len()))
+            });
+            if let Some((end_idx, body_start)) = fm_end {
                 let fm = &rest[..end_idx];
                 let mut in_caps = false;
                 for line in fm.lines() {
                     let t = line.trim();
                     if let Some(v) = t.strip_prefix("name:") {
-                        name = v.trim().to_string();
+                        name = unquote_yaml_scalar(v);
                         in_caps = false;
                     } else if let Some(v) = t.strip_prefix("version:") {
-                        version = v.trim().to_string();
+                        version = unquote_yaml_scalar(v);
                         in_caps = false;
                     } else if let Some(v) = t.strip_prefix("description:") {
-                        description = v.trim().to_string();
+                        description = unquote_yaml_scalar(v);
                         in_caps = false;
-                    } else if t == "capabilities:" {
-                        in_caps = true;
+                    } else if let Some(v) = t.strip_prefix("capabilities:") {
+                        let vt = v.trim();
+                        if vt.is_empty() {
+                            in_caps = true;
+                        } else if let Some(inner) = vt.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                            for item in split_top_level_commas(inner) {
+                                let cap = unquote_yaml_scalar(item);
+                                if !cap.is_empty() {
+                                    capabilities.push(cap);
+                                }
+                            }
+                            in_caps = false;
+                        } else {
+                            in_caps = false;
+                        }
                     } else if in_caps {
                         if let Some(cap) = t.strip_prefix("- ") {
-                            capabilities.push(cap.trim().to_string());
+                            let c = unquote_yaml_scalar(cap);
+                            if !c.is_empty() {
+                                capabilities.push(c);
+                            }
                         } else if !t.is_empty() && !line.starts_with(' ') {
                             in_caps = false;
                         }
                     }
                 }
-                &rest[end_idx + 4..]
+                &rest[body_start..]
             } else {
                 normalized.as_ref()
             }
@@ -510,6 +530,19 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
             "required": required,
         }),
     })
+}
+
+fn unquote_yaml_scalar(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 {
+        if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            return inner.to_string();
+        }
+        if let Some(inner) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
+            return inner.to_string();
+        }
+    }
+    t.to_string()
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {

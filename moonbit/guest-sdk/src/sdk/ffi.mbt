@@ -352,7 +352,7 @@ pub fn mem_write_ascii_or_utf8(pos : Int32, limit : Int32, s : String) -> Int32 
 
 ///|
 #borrow(lit)
-extern "wasm" fn bytes_raw_ptr(lit : Bytes) -> Int32 =
+pub extern "wasm" fn bytes_raw_ptr(lit : Bytes) -> Int32 =
   #|(func (param i32) (result i32) local.get 0)
 
 ///|
@@ -1001,7 +1001,8 @@ pub fn read_payload_utf8(addr : Int32, len : Int32) -> String {
   }
   let cur = Ref(addr)
   let end = addr + len
-  let buf = Buffer(capacity=len * 2 + 16)
+  let cap = if len > 16384 { 32768 } else { len * 2 + 16 }
+  let buf = Buffer(capacity=cap)
   if msgpack_decode_to_buf(cur, end, buf, 0) && cur.val == end {
     @utf8.decode_lossy(buf.to_bytes()[:])
   } else {

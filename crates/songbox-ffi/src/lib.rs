@@ -68,7 +68,8 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
         let wasm_path = val
             .get("wasm_path")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "missing wasm_path".to_string())?;
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "missing or empty wasm_path".to_string())?;
         let mut cfg = PoolConfig::new(wasm_path);
         if let Some(v) = val.get("cache_dir") {
             if !v.is_null() {
@@ -79,18 +80,22 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
             }
         }
         if let Some(v) = val.get("num_workers") {
-            let n = v
-                .as_u64()
-                .filter(|&n| n > 0)
-                .ok_or_else(|| "num_workers must be a positive integer".to_string())?;
-            cfg.num_workers = n as usize;
+            if !v.is_null() {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "num_workers must be a positive integer".to_string())?;
+                cfg.num_workers = n as usize;
+            }
         }
         if let Some(v) = val.get("max_memory_bytes") {
-            let m = v
-                .as_u64()
-                .filter(|&m| m > 0)
-                .ok_or_else(|| "max_memory_bytes must be a positive integer".to_string())?;
-            cfg.max_memory_bytes = m as usize;
+            if !v.is_null() {
+                let m = v
+                    .as_u64()
+                    .filter(|&m| m > 0)
+                    .ok_or_else(|| "max_memory_bytes must be a positive integer".to_string())?;
+                cfg.max_memory_bytes = m as usize;
+            }
         }
         if let Some(v) = val.get("keep_resident_bytes") {
             if !v.is_null() {
@@ -110,18 +115,22 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
             }
         }
         if let Some(v) = val.get("default_fuel_budget") {
-            let f = v
-                .as_u64()
-                .filter(|&f| f > 0)
-                .ok_or_else(|| "default_fuel_budget must be a positive integer".to_string())?;
-            cfg.default_fuel_budget = f;
+            if !v.is_null() {
+                let f = v
+                    .as_u64()
+                    .filter(|&f| f > 0)
+                    .ok_or_else(|| "default_fuel_budget must be a positive integer".to_string())?;
+                cfg.default_fuel_budget = f;
+            }
         }
         if let Some(v) = val.get("default_epoch_deadline_ms") {
-            let e = v
-                .as_u64()
-                .filter(|&e| e > 0)
-                .ok_or_else(|| "default_epoch_deadline_ms must be a positive integer".to_string())?;
-            cfg.default_epoch_deadline_ms = e;
+            if !v.is_null() {
+                let e = v
+                    .as_u64()
+                    .filter(|&e| e > 0)
+                    .ok_or_else(|| "default_epoch_deadline_ms must be a positive integer".to_string())?;
+                cfg.default_epoch_deadline_ms = e;
+            }
         }
         if let Some(v) = val.get("base_clock_ms") {
             if !v.is_null() {

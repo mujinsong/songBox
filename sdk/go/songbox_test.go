@@ -522,4 +522,35 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if _, err := mpPool.CreateEnvs(1, 1, "{}"); err == nil {
 		t.Fatalf("expected error calling CreateEnvs on closed Pool")
 	}
+
+	// Round 5: reject unknown guest_init keys, truncated trailing-comma JSON, and inline/quoted SKILL.md caps.
+	if _, err := zPool.CreateEnvs(1, 1, `{"scenari0":"high_risk_aml"}`); err == nil {
+		t.Fatalf("expected error for unknown guest_init key")
+	}
+	zEnvs, err := zPool.CreateEnvs(1, 9, "{}")
+	if err != nil {
+		t.Fatalf("zPool CreateEnvs failed: %v", err)
+	}
+	truncOut, err := zPool.StepTransactional(zEnvs[0], `{"action":"lookup_customer","user_id":"USR-1001",`, 0)
+	if err != nil || truncOut.Status != 3 {
+		t.Fatalf("expected Status=3 for truncated trailing-comma JSON, got %+v err=%v", truncOut, err)
+	}
+	inlineDir := t.TempDir()
+	inlineSkill := "---\nname: \"inline-skill\"\nversion: '1.2.3'\ndescription: \"Desc --- still frontmatter\"\ncapabilities: [clock, \"rng\"]\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n"
+	if err := os.WriteFile(filepath.Join(inlineDir, "SKILL.md"), []byte(inlineSkill), 0644); err != nil {
+		t.Fatalf("write inline SKILL.md failed: %v", err)
+	}
+	iPool, err := NewPool(PoolConfig{
+		WasmPath:   wasmPath,
+		CacheDir:   t.TempDir(),
+		NumWorkers: 2,
+		SkillDir:   inlineDir,
+	})
+	if err != nil {
+		t.Fatalf("NewPool with inline SKILL.md failed: %v", err)
+	}
+	defer iPool.Close()
+	if _, err := ExportMCPTools(inlineDir); err != nil {
+		t.Fatalf("ExportMCPTools inline failed: %v", err)
+	}
 }

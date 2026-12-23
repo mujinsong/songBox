@@ -103,12 +103,22 @@ class SandboxPool:
         if configs is not None:
             _ensure_seq(configs, "configs")
         id_list = [int(i) for i in env_ids]
-        seed_list = [int(s) for s in seeds] if seeds is not None else list(range(len(id_list)))
-        cfg_list = (
-            [self._encode_action(c) for c in configs]
-            if configs is not None
-            else ["{}" for _ in id_list]
-        )
+        if seeds is not None:
+            seed_list = [int(s) for s in seeds]
+            if len(seed_list) != len(id_list):
+                raise RuntimeError(
+                    f"reset_batch seeds length ({len(seed_list)}) must match env_ids length ({len(id_list)})"
+                )
+        else:
+            seed_list = list(range(len(id_list)))
+        if configs is not None:
+            cfg_list = [self._encode_action(c) for c in configs]
+            if len(cfg_list) != len(id_list):
+                raise RuntimeError(
+                    f"reset_batch config_jsons length ({len(cfg_list)}) must match env_ids length ({len(id_list)})"
+                )
+        else:
+            cfg_list = ["{}" for _ in id_list]
         return self._inner.reset_batch(id_list, seed_list, cfg_list)
 
     @staticmethod

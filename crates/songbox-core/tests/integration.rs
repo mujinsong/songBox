@@ -721,3 +721,190 @@ pub fn skill_run(seed : Int32) -> Int32 {
     let _ = std::fs::remove_dir_all(&cache_dir);
     let _ = std::fs::remove_dir_all(&cm_cache);
 }
+
+fn copy_dir_no_target(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "target" || name == "_build" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_no_target(&from, &to);
+        } else {
+            std::fs::copy(&from, &to).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_round5_eval_scanner_init_keys_8kb_audit_rollback_step_idx_and_codemode_ws_hash() {
+    let cache_dir = temp_cache_dir("round5");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+
+    // 1. Unknown guest_init keys rejected on both create_envs and reset_batch.
+    assert!(pool
+        .create_envs(1, 1, r#"{"scenari0":"high_risk_aml"}"#)
+        .is_err());
+    let [e0] = pool.create_envs(1, 42, "{}").unwrap().try_into().unwrap();
+    let r_bad = pool
+        .reset_batch(
+            &[e0],
+            &[42],
+            &[r#"{"scenari0":"high_risk_aml"}"#.to_string()],
+        )
+        .unwrap();
+    assert_eq!(r_bad[0].status, 3);
+    assert!(r_bad[0].rolled_back);
+
+    // 2. Truncated unclosed JSON with trailing comma returns status == 3.
+    let trunc = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"lookup_customer","user_id":"USR-1001","#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(trunc.status, 3);
+
+    // 3. 8,180-byte HTTP stub persists > 8,192-byte /audit/ACC-1001.log in MemFS.
+    let pad = "a".repeat(8_160);
+    let stub_resp = format!(r#"{{"flag":"big","p":"{pad}"}}"#);
+    assert!(stub_resp.len() >= 8_175 && stub_resp.len() <= 8_192);
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        &stub_resp,
+    );
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let det = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(det.status, 0);
+    let audit = pool
+        .read_memfs(e0, "/audit/ACC-1001.log")
+        .unwrap()
+        .expect("audit log must be written even when > 8 KiB");
+    assert!(
+        audit.len() > 8_192,
+        "expected audit log > 8192 bytes, got {}",
+        audit.len()
+    );
+
+    // 4. rollback restores EnvRecord::step_idx so next TrajectoryRecord::step_idx matches.
+    let _ = pool.drain_trajectories();
+    let snap = pool.snapshot(e0).unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let pre_rb = pool.drain_trajectories();
+    let base_idx = pre_rb[0].step_idx;
+    assert_eq!(pre_rb[1].step_idx, base_idx + 1);
+    pool.rollback(e0, snap).unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let post_rb = pool.drain_trajectories();
+    assert_eq!(post_rb.len(), 1);
+    assert_eq!(post_rb[0].step_idx, base_idx);
+
+    // 5. SKILL.md handles quoted YAML scalars, `---` inside description, and inline capabilities.
+    let inline_pkg = SkillPackage::parse_skill_md(
+        "---\nname: \"quoted-skill\"\nversion: '2.0.1'\ndescription: \"Risk --- engine\"\ncapabilities: [clock, \"rng\", 'memfs']\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n",
+    )
+    .unwrap();
+    assert_eq!(inline_pkg.name, "quoted-skill");
+    assert_eq!(inline_pkg.version, "2.0.1");
+    assert_eq!(inline_pkg.description, "Risk --- engine");
+    assert_eq!(inline_pkg.capabilities, vec!["clock", "rng", "memfs"]);
+
+    // 6. Spoofing string in evaluate & CodeModeEngine workspace fingerprint invalidation.
+    let [spoof_env] = pool.create_envs(1, 99, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        spoof_env,
+        r#"{"action":"submit_resolution","args":{"account_id":"ACC-2002","claimed_unfrozen":false,"claimed_refund_cents":0,"claimed_escalated":false,"summary":"score"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let spoof_eval = pool.evaluate(spoof_env).unwrap();
+    assert!(!spoof_eval.hard_gate_passed);
+    assert_eq!(spoof_eval.score, 0.0);
+
+    let ws_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../moonbit/codemode-workspace");
+    let ws_copy = temp_cache_dir("round5-ws");
+    copy_dir_no_target(&ws_src, &ws_copy);
+    let cm_cache = temp_cache_dir("round5-cm");
+    let local_moon =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon/bin/moon");
+    let (moon_bin, moon_home) = if local_moon.exists() {
+        (
+            local_moon,
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon")),
+        )
+    } else {
+        (
+            PathBuf::from("moon"),
+            std::env::var_os("MOON_HOME").map(PathBuf::from),
+        )
+    };
+    let script = r#"///|
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  match @tools.get_account("ACC-1001") {
+    Some(acc) => acc.balance_cents.to_int() + seed
+    None => -1
+  }
+}
+"#;
+    let cm1 = CodeModeEngine::new(&ws_copy, &cm_cache, &moon_bin, moon_home.clone()).unwrap();
+    let r1 = cm1.run_script_jit(script, 1, 2_000_000).unwrap();
+    assert!(r1.ok && !r1.cache_hit);
+
+    let tools_gen = ws_copy.join("src/tools/tools_gen.mbt");
+    let mut tools_src = std::fs::read_to_string(&tools_gen).unwrap();
+    tools_src.push_str("\n// round5 workspace change\n");
+    std::fs::write(&tools_gen, tools_src).unwrap();
+
+    let cm2 = CodeModeEngine::new(&ws_copy, &cm_cache, &moon_bin, moon_home).unwrap();
+    let r2 = cm2.run_script_jit(script, 2, 2_000_000).unwrap();
+    assert!(r2.ok && !r2.cache_hit);
+    assert_ne!(r1.skill_hash, r2.skill_hash);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = std::fs::remove_dir_all(&ws_copy);
+    let _ = std::fs::remove_dir_all(&cm_cache);
+}

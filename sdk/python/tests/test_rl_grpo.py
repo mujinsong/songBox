@@ -428,3 +428,25 @@ def test_round4_equal_reward_zero_advantage_and_closed_vector_env(tmp_path):
         vec.reset()
     with pytest.raises(RuntimeError, match="closed"):
         vec.step([{"action": "lookup_customer", "args": {"user_id": "USR-1001"}}])
+
+
+def test_round5_reset_batch_failure_raises_in_rl_helpers(tmp_path):
+    import pytest
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r5_rl", num_workers=2)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+
+    with pytest.raises(RuntimeError, match="reset_batch failed"):
+        runner.rollout_batch_groups(
+            [{"scenario": "false_positive_refund"}, {"scenari0": "high_risk_aml"}],
+            group_size=2,
+            policy_fn=lambda _p, _b, _t, _o: None,
+            max_turns=1,
+            cleanup_branches=True,
+        )
+    assert pool.pool_metrics()["live_envs"] == 0
+
+    with VectorSandboxEnv(pool, num_envs=1, max_turns=2) as vec:
+        with pytest.raises(RuntimeError, match="reset_batch failed"):
+            vec.reset(configs=[{"scenari0": "high_risk_aml"}])
+

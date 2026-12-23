@@ -210,11 +210,17 @@ class GRPOGroupRunner:
                 num_prompts, base_seed=base_seed, init_config=init_configs[0]
             )
             if any(c != init_configs[0] for c in init_configs[1:]):
-                self.pool.reset_batch(
+                reset_outs = self.pool.reset_batch(
                     root_ids,
                     seeds=[base_seed + i for i in range(num_prompts)],
                     configs=list(init_configs),
                 )
+                for o in reset_outs:
+                    if o.status != 0 or o.trap_kind is not None:
+                        raise RuntimeError(
+                            f"reset_batch failed for env {o.env_id} "
+                            f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
+                        )
 
             if prefix_actions_fn is not None:
                 per_prompt_prefixes = [
@@ -421,6 +427,12 @@ class VectorSandboxEnv:
             else [self.init_config for _ in range(self.num_envs)]
         )
         outcomes = self.pool.reset_batch(self.env_ids, seeds=seed_list, configs=cfg_list)
+        for o in outcomes:
+            if o.status != 0 or o.trap_kind is not None:
+                raise RuntimeError(
+                    f"reset_batch failed for env {o.env_id} "
+                    f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
+                )
         self._turns = [0] * self.num_envs
         self._terminated = [False] * self.num_envs
         self._truncated = [False] * self.num_envs
@@ -523,6 +535,12 @@ class VectorSandboxEnv:
                     seeds=reset_seeds,
                     configs=[self.init_config] * len(done_indices),
                 )
+                for o in reset_outs:
+                    if o.status != 0 or o.trap_kind is not None:
+                        raise RuntimeError(
+                            f"reset_batch failed for env {o.env_id} "
+                            f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
+                        )
                 for idx, ro in zip(done_indices, reset_outs):
                     ro_resp = ro.response
                     obs[idx] = ro_resp

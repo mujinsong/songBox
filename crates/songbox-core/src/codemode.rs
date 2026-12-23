@@ -479,10 +479,101 @@ pub fn distill_moon_json_output(
     }
 }
 
+fn ensure_failed_diagnostics(
+    diag: DistilledDiagnostics,
+    stdout: &str,
+    stderr: &str,
+    status: std::process::ExitStatus,
+    elapsed_ms: f64,
+) -> DistilledDiagnostics {
+    if !diag.ok {
+        return diag;
+    }
+    let raw = stderr
+        .trim()
+        .lines()
+        .chain(stdout.trim().lines())
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().chars().take(160).collect::<String>())
+        .unwrap_or_else(|| format!("moon command failed with {status}"));
+    let compact_prompt = format!("[EXIT] {raw}");
+    let estimated_tokens = (compact_prompt.len() / 4).max(1);
+    DistilledDiagnostics {
+        ok: false,
+        check_latency_ms: elapsed_ms,
+        error_count: 1,
+        compact_prompt,
+        estimated_tokens,
+        items: vec![DistilledItem {
+            error_code: status.code().unwrap_or(-1) as i64,
+            loc: "?".to_string(),
+            raw_message: raw,
+            suggestion: None,
+        }],
+    }
+}
+
+fn collect_workspace_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str == "target"
+            || rel_str.starts_with("target/")
+            || rel_str == "src/runner/script.mbt"
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_workspace_files(&path, root, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn compute_workspace_fingerprint(workspace_dir: &Path) -> String {
+    if !workspace_dir.exists() {
+        return "missing".to_string();
+    }
+    let mut files = Vec::new();
+    let mod_json = workspace_dir.join("moon.mod.json");
+    if mod_json.is_file() {
+        files.push(mod_json);
+    }
+    let src_dir = workspace_dir.join("src");
+    if src_dir.is_dir() {
+        collect_workspace_files(&src_dir, workspace_dir, &mut files);
+    }
+    files.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"songbox:cm-ws:v1:");
+    for path in files {
+        let rel = path
+            .strip_prefix(workspace_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        hasher.update(&(rel.len() as u32).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        if let Ok(bytes) = fs::read(&path) {
+            hasher.update(&(bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Manages a warm MoonBit workspace for fast `moon check --output-json` error distillation
 /// and JIT promotion of verified scripts into cached `.cwasm` artifacts.
 pub struct CodeModeEngine {
     workspace_dir: PathBuf,
+    workspace_fingerprint: String,
     moon_bin: PathBuf,
     moon_home: Option<PathBuf>,
     aot_cache: AotCacheManager,
@@ -552,8 +643,10 @@ impl CodeModeEngine {
             "AccountInfo".to_string(),
         ];
 
+        let workspace_fingerprint = compute_workspace_fingerprint(&workspace_dir);
         Ok(Self {
             workspace_dir,
+            workspace_fingerprint,
             moon_bin,
             moon_home,
             aot_cache,
@@ -617,7 +710,14 @@ impl CodeModeEngine {
                 items: Vec::new(),
             });
         }
-        Ok(distill_moon_json_output(&stdout, &stderr, &symbols, elapsed_ms))
+        let diag = distill_moon_json_output(&stdout, &stderr, &symbols, elapsed_ms);
+        Ok(ensure_failed_diagnostics(
+            diag,
+            &stdout,
+            &stderr,
+            output.status,
+            elapsed_ms,
+        ))
     }
 
     /// Runs warm check -> compiles to `.wasm` -> promotes to `.cwasm` cache -> executes
@@ -634,7 +734,12 @@ impl CodeModeEngine {
                 "fuel_budget must be at least 1".into(),
             ));
         }
-        let skill_hash = blake3::hash(script_src.as_bytes()).to_hex().to_string();
+        let mut skill_hasher = blake3::Hasher::new();
+        skill_hasher.update(b"songbox:jit:v2:");
+        skill_hasher.update(self.workspace_fingerprint.as_bytes());
+        skill_hasher.update(b":");
+        skill_hasher.update(script_src.as_bytes());
+        let skill_hash = skill_hasher.finalize().to_hex().to_string();
 
         if let Some(skill) = self.skill_cache.lock().get(&skill_hash).cloned() {
             let (ret, trap_kind, fuel_used, exec_us) =
@@ -753,7 +858,13 @@ impl CodeModeEngine {
 
         if !output.status.success() {
             let symbols = self.known_symbols.lock().clone();
-            let diag = distill_moon_json_output(&stdout, &stderr, &symbols, compile_ms);
+            let diag = ensure_failed_diagnostics(
+                distill_moon_json_output(&stdout, &stderr, &symbols, compile_ms),
+                &stdout,
+                &stderr,
+                output.status,
+                compile_ms,
+            );
             return Ok(CodeModeExecResult {
                 ok: false,
                 cache_hit: false,

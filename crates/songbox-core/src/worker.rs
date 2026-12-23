@@ -318,6 +318,8 @@ pub struct HotWorker {
     linker: Arc<Linker<StoreData>>,
     mut_global_names: Arc<Vec<String>>,
     max_memory_bytes: usize,
+    default_fuel_budget: u64,
+    default_epoch_deadline_ms: u64,
     codec: AbiCodec,
     store: Store<StoreData>,
     _instance: Instance,
@@ -344,6 +346,8 @@ impl HotWorker {
         linker: Arc<Linker<StoreData>>,
         mut_global_names: Arc<Vec<String>>,
         max_memory_bytes: usize,
+        default_fuel_budget: u64,
+        default_epoch_deadline_ms: u64,
         codec: AbiCodec,
         default_host_ctx: HostCtx,
     ) -> Result<Self> {
@@ -374,6 +378,8 @@ impl HotWorker {
             linker,
             mut_global_names,
             max_memory_bytes,
+            default_fuel_budget: default_fuel_budget.max(1),
+            default_epoch_deadline_ms: default_epoch_deadline_ms.max(1),
             codec,
             store,
             _instance: instance,
@@ -494,6 +500,14 @@ impl HotWorker {
         );
         self.dirty_high_water = written_high;
 
+        if self.mut_globals.len() != snap.globals.len() {
+            self.invalidate_pin();
+            return Err(SongBoxError::ProtocolError(format!(
+                "snapshot global count {} does not match worker global count {}",
+                snap.globals.len(),
+                self.mut_globals.len()
+            )));
+        }
         for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
             if let Err(e) = g_handle.set(&mut self.store, g_val.to_val()) {
                 self.invalidate_pin();
@@ -675,14 +689,22 @@ impl HotWorker {
     /// Invalidates heap pinning after a non-trapping read-only scratch call (`guest_verify` /
     /// `guest_canonical_state`) while preserving the known-zero `0x0000..0x10000` MMIO prefix
     /// sentinel (`ZERO_STAMP_SENTINEL`) so the next restore skips copying the zero MMIO page.
+    fn ensure_zero_prefix(&mut self, prefix_bytes: usize) {
+        let data = self.memory.data_mut(&mut self.store);
+        let end = prefix_bytes.min(data.len());
+        for chunk in data[..end].chunks_mut(crate::snapshot::SMALL_CHUNK_SIZE) {
+            if !crate::snapshot::is_all_zero(chunk) {
+                chunk.fill(0);
+            }
+        }
+    }
+
     pub fn invalidate_heap_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
         let mem_len = self.memory.data_size(&self.store);
         if self.uses_static_mmio_in_buf && mem_len >= MMIO_SCRATCH_END {
-            debug_assert!(self.memory.data(&self.store)[..MMIO_SCRATCH_END]
-                .iter()
-                .all(|&b| b == 0));
+            self.ensure_zero_prefix(MMIO_SCRATCH_END);
             if mem_len <= crate::snapshot::SMALL_SNAPSHOT_THRESHOLD_BYTES {
                 let total_chunks = mem_len / crate::snapshot::SMALL_CHUNK_SIZE;
                 let zero_chunks =
@@ -724,9 +746,7 @@ impl HotWorker {
             0
         };
         if clean_prefix > 0 {
-            debug_assert!(self.memory.data(&self.store)[..clean_prefix]
-                .iter()
-                .all(|&b| b == 0));
+            self.ensure_zero_prefix(clean_prefix);
         }
         snap.memory
             .repair_dirty_tail(self.memory.data_mut(&mut self.store), clean_prefix);
@@ -800,8 +820,11 @@ impl HotWorker {
             return Ok(Some(Vec::new()));
         }
         self.clear_loaded_stamps();
-        let _ = self.store.set_fuel(1_000_000);
-        self.store.set_epoch_deadline(50);
+        let _ = self
+            .store
+            .set_fuel(self.default_fuel_budget.max(1_000_000));
+        self.store
+            .set_epoch_deadline(self.default_epoch_deadline_ms.max(50));
         let Some(ref fn_canon) = self.fn_canonical else {
             return Ok(Some(Vec::new()));
         };
@@ -931,7 +954,7 @@ impl HotWorker {
             config_json,
             fuel_budget,
             epoch_deadline_ticks,
-            false,
+            true,
         )
     }
 
@@ -970,11 +993,14 @@ impl HotWorker {
         match res {
             Ok(mut exec) if exec.trap_kind.is_none() => {
                 if need_canonical_state {
-                    if let Some(bytes) = self.read_canonical_guest_state() {
-                        exec.canonical_guest_json = Some(bytes);
-                    } else {
-                        self.invalidate_pin();
-                        return Ok(exec);
+                    match self.try_read_canonical_guest_state() {
+                        Ok(Some(bytes)) => {
+                            exec.canonical_guest_json = Some(bytes);
+                        }
+                        Ok(None) | Err(_) => {
+                            self.invalidate_pin();
+                            return Ok(exec);
+                        }
                     }
                 }
                 self.repin_after_readonly(env_id, generation, snap);
@@ -1005,11 +1031,14 @@ impl HotWorker {
         match res {
             Ok(mut exec) if exec.trap_kind.is_none() => {
                 if need_canonical_state {
-                    if let Some(bytes) = self.read_canonical_guest_state() {
-                        exec.canonical_guest_json = Some(bytes);
-                    } else {
-                        self.invalidate_pin();
-                        return Ok(exec);
+                    match self.try_read_canonical_guest_state() {
+                        Ok(Some(bytes)) => {
+                            exec.canonical_guest_json = Some(bytes);
+                        }
+                        Ok(None) | Err(_) => {
+                            self.invalidate_pin();
+                            return Ok(exec);
+                        }
                     }
                 }
                 self.invalidate_heap_pin();
@@ -1302,7 +1331,7 @@ fn instantiate_slot(
                 let data = memory.data_mut(&mut store);
                 let hdr_end = HDR_END.min(data.len());
                 data[..hdr_end].fill(0);
-                true
+                crate::snapshot::is_all_zero(&data[..MMIO_SCRATCH_END])
             }
             _ => false,
         }

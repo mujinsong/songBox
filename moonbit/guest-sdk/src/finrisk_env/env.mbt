@@ -52,6 +52,18 @@ pub fn guest_init(ptr : Int32, len : Int32) -> Int32 {
       }
       match parsed {
         Json::Object(m) => {
+          for k, _ in m {
+            if k != "scenario" && k != "short_circuit_on_violation" {
+              let err_len = @sdk.write_compact_error_to_mem(
+                @sdk.OUT_BUF_BASE,
+                @sdk.OUT_BUF_CAP,
+                "PROTOCOL_ERROR",
+                "guest_init",
+                "unknown_init_config_key",
+              )
+              return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
+            }
+          }
           match m.get("scenario") {
             Some(Json::Null) | None => ()
             Some(Json::String(s)) =>

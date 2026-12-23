@@ -328,7 +328,7 @@ pub struct SandboxPool {
     workers: WorkerPoolQueue,
     rayon_pool: rayon::ThreadPool,
     envs: Box<[RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>; ENV_SHARDS]>,
-    snapshots: Box<[RwLock<HashMap<u64, Arc<TripletSnapshot>>>; SNAP_SHARDS]>,
+    snapshots: Box<[RwLock<HashMap<u64, (Arc<TripletSnapshot>, u64)>>; SNAP_SHARDS]>,
     skill_cache: RwLock<HashMap<PathBuf, Arc<crate::mcp_bridge::SkillPackage>>>,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
     stubs_version: AtomicU64,
@@ -394,6 +394,8 @@ impl SandboxPool {
                 Arc::clone(&linker),
                 Arc::clone(&mut_global_names),
                 config.max_memory_bytes,
+                config.default_fuel_budget,
+                config.default_epoch_deadline_ms,
                 config.codec,
                 default_ctx.clone(),
             )?;
@@ -1202,9 +1204,14 @@ impl SandboxPool {
 
     pub fn snapshot(&self, env_id: u64) -> Result<u64> {
         let env_arc = self.get_env_arc(env_id)?;
-        let snap = Arc::clone(&env_arc.lock().state);
+        let (snap, step_idx) = {
+            let env = env_arc.lock();
+            (Arc::clone(&env.state), env.step_idx)
+        };
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
-        self.snap_shard(snap_id).write().insert(snap_id, snap);
+        self.snap_shard(snap_id)
+            .write()
+            .insert(snap_id, (snap, step_idx));
         self.telemetry.record_snapshot();
         Ok(snap_id)
     }
@@ -1308,10 +1315,11 @@ impl SandboxPool {
     }
 
     pub fn rollback(&self, env_id: u64, snapshot_id: u64) -> Result<()> {
-        let snap = self.get_snap_arc(snapshot_id)?;
+        let (snap, snap_step_idx) = self.get_snap_entry(snapshot_id)?;
         let env_arc = self.get_env_arc(env_id)?;
         let mut env = env_arc.lock();
         env.state = snap;
+        env.step_idx = snap_step_idx;
         env.generation = env.generation.wrapping_add(1);
         self.telemetry.record_rollback();
         Ok(())
@@ -1336,7 +1344,19 @@ impl SandboxPool {
                 self.telemetry.record_worker_miss();
                 w.restore_triplet(env_id, gen, &snap)?;
             }
-            w.compute_canonical_and_repin(env_id, gen, &snap)
+            match w.try_compute_canonical_and_repin(env_id, gen, &snap) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Err(SongBoxError::ProtocolError(
+                        "guest_canonical_state returned invalid MMIO output".into(),
+                    ));
+                }
+                Err(e) => {
+                    return Err(SongBoxError::ProtocolError(format!(
+                        "guest_canonical_state trapped: {e}"
+                    )));
+                }
+            }
         };
         let hash = TripletSnapshot::compute_canonical_state_hash(&canon_bytes, &snap.host_ctx);
         let _ = snap.canonical_state_hash.set(hash);
@@ -1408,12 +1428,38 @@ impl SandboxPool {
                                 {
                                     self.sync_worker_stubs(&mut w);
                                     self.telemetry.record_worker_hit();
-                                    w.compute_canonical_and_repin(id, gen, &snap)
+                                    match w.try_compute_canonical_and_repin(id, gen, &snap) {
+                                        Ok(Some(bytes)) => bytes,
+                                        Ok(None) => {
+                                            return Err(SongBoxError::ProtocolError(
+                                                "guest_canonical_state returned invalid MMIO output"
+                                                    .into(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            return Err(SongBoxError::ProtocolError(format!(
+                                                "guest_canonical_state trapped: {e}"
+                                            )));
+                                        }
+                                    }
                                 } else {
                                     self.sync_worker_stubs(&mut w);
                                     self.telemetry.record_worker_miss();
                                     w.restore_triplet(id, gen, &snap)?;
-                                    w.compute_canonical_guest_state()
+                                    match w.try_compute_canonical_guest_state() {
+                                        Ok(Some(bytes)) => bytes,
+                                        Ok(None) => {
+                                            return Err(SongBoxError::ProtocolError(
+                                                "guest_canonical_state returned invalid MMIO output"
+                                                    .into(),
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            return Err(SongBoxError::ProtocolError(format!(
+                                                "guest_canonical_state trapped: {e}"
+                                            )));
+                                        }
+                                    }
                                 };
                                 let hash = TripletSnapshot::compute_canonical_state_hash(
                                     &canon_bytes,
@@ -1563,16 +1609,7 @@ impl SandboxPool {
                             let _ = snap.canonical_state_hash.set(h);
                             hex_hash(&h)
                         } else {
-                            if !(w.pinned_env_id == Some(env_id) && w.pinned_generation == gen) {
-                                w.restore_triplet(env_id, gen, &snap)?;
-                            }
-                            let canon = w.compute_canonical_guest_state();
-                            let h = TripletSnapshot::compute_canonical_state_hash(
-                                &canon,
-                                &snap.host_ctx,
-                            );
-                            let _ = snap.canonical_state_hash.set(h);
-                            hex_hash(&h)
+                            String::new()
                         };
                         self.telemetry.record_verify();
                         let (score, hard_gate_passed) =
@@ -1675,7 +1712,7 @@ impl SandboxPool {
         for shard in self.snapshots.iter() {
             let snaps = shard.read();
             stored_snapshots += snaps.len();
-            for s in snaps.values() {
+            for (s, _) in snaps.values() {
                 stored_bytes += s.memory.stored_bytes();
                 if s.memory.is_cow_tier() {
                     cow_count += 1;
@@ -1833,7 +1870,7 @@ impl SandboxPool {
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
         self.snap_shard(snap_id)
             .write()
-            .insert(snap_id, Arc::new(snap));
+            .insert(snap_id, (Arc::new(snap), 0));
         self.telemetry.record_snapshot();
         Ok(snap_id)
     }
@@ -1856,7 +1893,7 @@ impl SandboxPool {
     }
 
     #[inline]
-    fn snap_shard(&self, snap_id: u64) -> &RwLock<HashMap<u64, Arc<TripletSnapshot>>> {
+    fn snap_shard(&self, snap_id: u64) -> &RwLock<HashMap<u64, (Arc<TripletSnapshot>, u64)>> {
         &self.snapshots[(snap_id as usize) & (SNAP_SHARDS - 1)]
     }
 
@@ -1868,12 +1905,16 @@ impl SandboxPool {
             .ok_or(SongBoxError::EnvNotFound(env_id))
     }
 
-    fn get_snap_arc(&self, snap_id: u64) -> Result<Arc<TripletSnapshot>> {
+    fn get_snap_entry(&self, snap_id: u64) -> Result<(Arc<TripletSnapshot>, u64)> {
         self.snap_shard(snap_id)
             .read()
             .get(&snap_id)
             .cloned()
             .ok_or(SongBoxError::SnapshotNotFound(snap_id))
+    }
+
+    fn get_snap_arc(&self, snap_id: u64) -> Result<Arc<TripletSnapshot>> {
+        self.get_snap_entry(snap_id).map(|(snap, _)| snap)
     }
 }
 
@@ -1897,6 +1938,11 @@ fn opt_hex_hash(opt: Option<&[u8; 32]>) -> String {
     }
 }
 
+#[inline]
+fn is_json_value_delim(bytes: &[u8], pos: usize) -> bool {
+    pos >= bytes.len() || bytes[pos].is_ascii_whitespace() || matches!(bytes[pos], b',' | b'}')
+}
+
 fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
     let fallback_gate = status == 0;
     let fallback_score = if fallback_gate { 1.0 } else { 0.0 };
@@ -1913,6 +1959,9 @@ fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
     let mut in_str = false;
     let mut escape = false;
     let mut str_start = 0usize;
+    let mut str_is_top_key = false;
+    let mut str_had_escape = false;
+    let mut expect_key = false;
     let mut last_top_key: Option<&str> = None;
     let mut expect_value = false;
     let mut score_opt: Option<f64> = None;
@@ -1925,11 +1974,28 @@ fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
                 escape = false;
             } else if b == b'\\' {
                 escape = true;
+                str_had_escape = true;
             } else if b == b'"' {
                 in_str = false;
-                if depth == 1 && !expect_value {
+                if str_is_top_key {
+                    if str_had_escape {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(report_json) {
+                            let s = val
+                                .get("score")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(fallback_score);
+                            let g = val
+                                .get("hard_gate_passed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(fallback_gate);
+                            return (s, g);
+                        }
+                        return (fallback_score, fallback_gate);
+                    }
                     last_top_key = std::str::from_utf8(&bytes[str_start..i]).ok();
                 }
+                str_is_top_key = false;
             }
             i += 1;
             continue;
@@ -1937,12 +2003,12 @@ fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
         if depth == 1 && expect_value && !b.is_ascii_whitespace() {
             if let Some(key) = last_top_key.take() {
                 if key == "hard_gate_passed" {
-                    if bytes[i..].starts_with(b"true") {
+                    if bytes[i..].starts_with(b"true") && is_json_value_delim(bytes, i + 4) {
                         gate_opt = Some(true);
                         i += 4;
                         expect_value = false;
                         continue;
-                    } else if bytes[i..].starts_with(b"false") {
+                    } else if bytes[i..].starts_with(b"false") && is_json_value_delim(bytes, i + 5) {
                         gate_opt = Some(false);
                         i += 5;
                         expect_value = false;
@@ -1959,10 +2025,12 @@ fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
                         i += 1;
                     }
                     if i > start {
-                        if let Ok(num_str) = std::str::from_utf8(&bytes[start..i]) {
-                            if let Ok(v) = num_str.parse::<f64>() {
-                                if v.is_finite() {
-                                    score_opt = Some(v);
+                        if is_json_value_delim(bytes, i) {
+                            if let Ok(num_str) = std::str::from_utf8(&bytes[start..i]) {
+                                if let Ok(v) = num_str.parse::<f64>() {
+                                    if v.is_finite() {
+                                        score_opt = Some(v);
+                                    }
                                 }
                             }
                         }
@@ -1977,13 +2045,24 @@ fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
             b'"' => {
                 in_str = true;
                 str_start = i + 1;
+                str_had_escape = false;
+                if depth == 1 && expect_key {
+                    str_is_top_key = true;
+                    expect_key = false;
+                } else {
+                    str_is_top_key = false;
+                }
             }
-            b'{' | b'[' => {
+            b'{' => {
                 depth += 1;
                 if depth == 1 {
+                    expect_key = true;
                     expect_value = false;
                     last_top_key = None;
                 }
+            }
+            b'[' => {
+                depth += 1;
             }
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
@@ -1996,6 +2075,7 @@ fn extract_eval_score_and_gate(report_json: &str, status: i32) -> (f64, bool) {
             }
             b',' if depth == 1 => {
                 expect_value = false;
+                expect_key = true;
                 last_top_key = None;
             }
             _ => {}

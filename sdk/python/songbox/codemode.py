@@ -107,7 +107,9 @@ class CodeModeEngine:
             raise ValueError("max_rounds must be positive")
         history: List[DistilledDiagnostics] = []
         src = initial_src
+        last_checked_src: Optional[str] = None
         for _ in range(max_rounds):
+            last_checked_src = src
             diag = self.check_and_distill(src)
             history.append(diag)
             if diag.ok:
@@ -116,6 +118,21 @@ class CodeModeEngine:
                     history,
                 )
             src = fix_fn(src, diag)
+        if history and src == last_checked_src and not history[-1].ok:
+            return (
+                CodeModeExecResult(
+                    ok=False,
+                    cache_hit=False,
+                    compile_ms=history[-1].check_latency_ms,
+                    exec_us=0,
+                    return_value=0,
+                    fuel_consumed=0,
+                    skill_hash="",
+                    diagnostics=history[-1],
+                    trap_kind=None,
+                ),
+                history,
+            )
         return (
             self.run_script_jit(src, param=param, fuel_budget=fuel_budget),
             history,
@@ -141,6 +158,7 @@ class CodeModeEngine:
                 "ok": False,
                 "stage": "static_check",
                 "rolled_back": False,
+                "trap_kind": None,
                 "diagnostics": diag,
                 "exec": None,
                 "steps": [],

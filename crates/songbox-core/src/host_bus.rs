@@ -262,6 +262,8 @@ impl HostCtx {
     }
 
     pub fn drain_outbox(&mut self) -> Vec<OutboxEvent> {
+        let committed_len = self.committed_outbox_cursor.min(self.outbox.len());
+        self.outbox.truncate(committed_len);
         self.committed_outbox_cursor = 0;
         std::mem::take(&mut self.outbox)
     }

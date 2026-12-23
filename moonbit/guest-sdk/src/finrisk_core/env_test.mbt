@@ -983,3 +983,73 @@ test "r4_resolution_account_match_and_verify_parity" {
   assert_eq(slice_fixed_bytes(out_buf, ok_mlen), ok_bytes)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "r5_unclosed_trailing_comma_and_otp_clock_clamp" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let in_buf = FixedArray::make(1024, b'\x00')
+  let in_ptr = @sdk.fixed_bytes_ptr(in_buf)
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+  let env = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+
+  // Truncated unclosed JSON objects ending with a trailing comma must fail cleanly across all parsers.
+  let bad_samples : Array[Bytes] = [
+    b"{\"action\":\"lookup_customer\",\"user_id\":\"USR-1001\",",
+    b"{\"action\":\"lookup_customer\",\"user_id\":\"USR-1001\",   ",
+    b"{\"action\":\"lookup_customer\",\"args\":{\"user_id\":\"USR-1001\"},",
+  ]
+  for raw in bad_samples {
+    assert_true(@finrisk_core.parse_action(@utf8.decode_lossy(raw[:])) is Err(_))
+    assert_true(@finrisk_core.parse_action_utf8(raw) is Err(_))
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    assert_true(@finrisk_core.parse_action_mem(in_ptr, n) is Err(_))
+    let (st, _, _) = env.exec_step_mem(in_ptr, n, out_ptr, 8192, 1000L, 0UL, fx)
+    assert_eq(st, @sdk.STATUS_PROTOCOL_ERR)
+  }
+
+  // Near-Int64::MAX logical clock must clamp OTP expires_at_ms to Int64::MAX instead of wrapping negative.
+  let near_max = 9223372036854775700L
+  for e in [
+    @finrisk_core.EnvState::init_scenario("false_positive_refund"),
+    @finrisk_core.EnvState::init_scenario("false_positive_refund"),
+    @finrisk_core.EnvState::init_scenario("false_positive_refund"),
+    @finrisk_core.EnvState::init_scenario("false_positive_refund"),
+  ] {
+    ignore(e.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+    let otp_act = @finrisk_core.AgentAction::RequestOtpChallenge(
+      account_id="ACC-1001",
+    )
+    ignore(e.step(otp_act, near_max, 99UL, fx))
+    match e.otp {
+      Some(o) => assert_eq(o.expires_at_ms, 9223372036854775807L)
+      None => fail("expected otp state")
+    }
+  }
+  let e_utf8 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(e_utf8.step_utf8(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(e_utf8.step_utf8(RequestOtpChallenge(account_id="ACC-1001"), near_max, 99UL, fx))
+  match e_utf8.otp {
+    Some(o) => assert_eq(o.expires_at_ms, 9223372036854775807L)
+    None => fail("expected otp state utf8")
+  }
+  let e_mem = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(e_mem.step_to_mem(out_ptr, 8192, VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(e_mem.step_to_mem(out_ptr, 8192, RequestOtpChallenge(account_id="ACC-1001"), near_max, 99UL, fx))
+  match e_mem.otp {
+    Some(o) => assert_eq(o.expires_at_ms, 9223372036854775807L)
+    None => fail("expected otp state mem")
+  }
+  let e_exec = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(e_exec.step_to_mem(out_ptr, 8192, VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  let req_json : Bytes = b"{\"action\":\"request_otp_challenge\",\"args\":{\"account_id\":\"ACC-1001\"}}"
+  let rn = @sdk.write_bytes_to_mem(in_ptr, req_json)
+  let (rs, _, _) = e_exec.exec_step_mem(in_ptr, rn, out_ptr, 8192, near_max, 99UL, fx)
+  assert_eq(rs, @sdk.STATUS_OK)
+  match e_exec.otp {
+    Some(o) => assert_eq(o.expires_at_ms, 9223372036854775807L)
+    None => fail("expected otp state exec")
+  }
+  assert_eq(in_buf.length(), 1024)
+  assert_eq(out_buf.length(), 8192)
+}

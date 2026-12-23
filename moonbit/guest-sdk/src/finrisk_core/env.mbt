@@ -650,6 +650,15 @@ fn field_key_bit_mem(ks : Int32, klen : Int32) -> Int32 {
 }
 
 ///|
+fn add_otp_ttl(now_ms : Int64) -> Int64 {
+  if now_ms > 9223372036854775807L - OTP_TTL_MS {
+    9223372036854775807L
+  } else {
+    now_ms + OTP_TTL_MS
+  }
+}
+
+///|
 fn format_otp6(rand_val : UInt64) -> String {
   let code = (rand_val % 900000UL) + 100000UL
   code.to_string()
@@ -823,7 +832,7 @@ pub fn EnvState::step(
       match find_account_by_id(self.accounts, account_id) {
         Some(acc) => {
           let code = format_otp6(rand_u64)
-          let exp = now_ms + OTP_TTL_MS
+          let exp = add_otp_ttl(now_ms)
           self.otp = Some({
             account_id: acc.account_id,
             code,
@@ -1555,6 +1564,7 @@ pub fn parse_action_utf8(raw_bytes : Bytes) -> Result[AgentAction, String] {
   let mut args_fields : Array[(String, Int32, String, Int64, Bool)] = []
   let top_fields : Array[(String, Int32, String, Int64, Bool)] = []
   let mut count = 0
+  let mut top_closed = false
   while i < n {
     if count >= 8 {
       return parse_action(@utf8.decode_lossy(raw_bytes[:]))
@@ -1636,12 +1646,13 @@ pub fn parse_action_utf8(raw_bytes : Bytes) -> Result[AgentAction, String] {
       i = skip_ws(raw_bytes, i + 1)
     } else if i < n && raw_bytes[i] == b'}' {
       i = skip_ws(raw_bytes, i + 1)
+      top_closed = true
       break
     } else {
       return parse_action(@utf8.decode_lossy(raw_bytes[:]))
     }
   }
-  if i != n {
+  if !top_closed || i != n {
     return parse_action(@utf8.decode_lossy(raw_bytes[:]))
   }
   let name = match action_name {
@@ -1899,7 +1910,7 @@ pub fn EnvState::step_utf8(
       match find_account_by_id(self.accounts, account_id) {
         Some(acc) => {
           let code = format_otp6(rand_u64)
-          let exp = now_ms + OTP_TTL_MS
+          let exp = add_otp_ttl(now_ms)
           self.otp = Some({
             account_id: acc.account_id,
             code,
@@ -2449,6 +2460,7 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
   let mut top_count = 0
   let mut seen_top_mask : Int32 = 0
   let mut unk_top_count : Int32 = 0
+  let mut top_closed = false
 
   while i < end {
     if top_count >= 8 {
@@ -2757,12 +2769,13 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
       i = @sdk.json_skip_ws_mem(i + 1, end)
     } else if i < end && @sdk.mem_load8_u(i) == 125 {
       i = @sdk.json_skip_ws_mem(i + 1, end)
+      top_closed = true
       break
     } else {
       return parse_action(@sdk.read_utf8(ptr, len))
     }
   }
-  if i != end {
+  if !top_closed || i != end {
     return parse_action(@sdk.read_utf8(ptr, len))
   }
   if act_s < 0 {
@@ -3010,6 +3023,7 @@ pub fn EnvState::exec_step_mem(
   let mut top_count = 0
   let mut seen_top_mask : Int32 = 0
   let mut unk_top_count : Int32 = 0
+  let mut top_closed = false
 
   while i < end {
     if top_count >= 8 {
@@ -3417,6 +3431,7 @@ pub fn EnvState::exec_step_mem(
       i = @sdk.json_skip_ws_mem(i + 1, end)
     } else if i < end && @sdk.mem_load8_u(i) == 125 {
       i = @sdk.json_skip_ws_mem(i + 1, end)
+      top_closed = true
       break
     } else {
       return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
@@ -3426,7 +3441,7 @@ pub fn EnvState::exec_step_mem(
       }
     }
   }
-  if i != end {
+  if !top_closed || i != end {
     return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
       Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
       Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3638,7 +3653,7 @@ pub fn EnvState::exec_step_mem(
           let code = @sdk.i64_to_decimal_string(
             ((rand_u64 % 900000UL) + 100000UL).reinterpret_as_int64(),
           )
-          let exp = now_ms + OTP_TTL_MS
+          let exp = add_otp_ttl(now_ms)
           self.otp = Some({
             account_id: acc.account_id,
             code,
@@ -4135,7 +4150,7 @@ pub fn EnvState::step_to_mem(
           let code = @sdk.i64_to_decimal_string(
             ((rand_u64 % 900000UL) + 100000UL).reinterpret_as_int64(),
           )
-          let exp = now_ms + OTP_TTL_MS
+          let exp = add_otp_ttl(now_ms)
           self.otp = Some({
             account_id: acc.account_id,
             code,

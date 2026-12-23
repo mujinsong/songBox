@@ -436,3 +436,28 @@ pub fn skill_run(_seed : Int32) -> Int32 {
     )
     assert bad["error"]["code"] == -32602
 
+
+def test_round5_atomic_static_check_trap_kind_and_self_heal_short_circuit(tmp_path):
+    cm = CodeModeEngine(
+        CODEMODE_WS,
+        cache_dir=tmp_path / "r5_cm",
+        moon_bin=MOON_BIN,
+        moon_home=MOON_HOME,
+    )
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r5_pool", num_workers=2)
+    [env_id] = pool.create_envs(1, base_seed=3)
+    broken = "///|\n#export_name(\"skill_run\")\npub fn skill_run(_x : Int32) -> Int32 { broken_sym }\n"
+
+    atomic_res = cm.run_atomic_workflow(pool, env_id, broken, lambda _e: [])
+    assert atomic_res["ok"] is False
+    assert atomic_res["stage"] == "static_check"
+    assert "trap_kind" in atomic_res and atomic_res["trap_kind"] is None
+
+    exec_res, history = cm.self_heal_loop(broken, lambda src, _d: src, max_rounds=2)
+    assert len(history) == 2
+    assert exec_res.ok is False
+    assert exec_res.skill_hash == ""
+    assert exec_res.diagnostics is not None and exec_res.diagnostics.ok is False
+    assert exec_res.trap_kind is None
+
+

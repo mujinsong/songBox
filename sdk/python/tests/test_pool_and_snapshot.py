@@ -406,5 +406,23 @@ def test_round4_bare_str_rejection_zero_budget_and_empty_reset_mismatch(tmp_path
         pool.create_envs(1, base_seed=1, init_config='{"scenario":"high_risk_aml","scenario":"false_positive_refund"}')
 
 
+def test_round5_unknown_init_key_and_empty_reset_lists(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r5_cache", num_workers=2)
+    ids = pool.create_envs(2, base_seed=11)
+
+    with pytest.raises(RuntimeError, match="guest_init failed"):
+        pool.create_envs(1, base_seed=1, init_config='{"scenari0":"high_risk_aml"}')
+    with pytest.raises(RuntimeError, match="seeds length"):
+        pool.reset_batch(ids, seeds=[])
+    with pytest.raises(RuntimeError, match="config_jsons length"):
+        pool.reset_batch(ids, configs=[])
+
+    bad_step = pool.step_transactional(
+        ids[0], '{"action":"lookup_customer","user_id":"USR-1001",'
+    )
+    assert bad_step.status == 3
+
+
+
 
 

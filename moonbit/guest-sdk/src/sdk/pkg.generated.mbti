@@ -65,6 +65,8 @@ pub fn assert_eq_str(String, String, String) -> AssertionResult
 
 pub fn build_verification_report(ComplianceDFA, Array[AssertionResult], Array[AssertionResult], Array[AssertionResult], @json.Json) -> VerificationReport
 
+pub fn bytes_raw_ptr(Bytes) -> Int32
+
 pub fn commit_mmio_output(Int32, Int32, prune_branch? : Bool) -> Int32
 
 pub fn commit_overflow_bytes(Int32, Bytes, prune_branch? : Bool) -> Int32
