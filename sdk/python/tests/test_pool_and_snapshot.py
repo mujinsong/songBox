@@ -294,5 +294,53 @@ def test_create_envs_rng_word_pos_matches_reset(tmp_path):
     assert code_created == code_reset
 
 
+def test_memfs_bytes_roundtrip_str_configs_and_pool_validation(tmp_path):
+    with pytest.raises(RuntimeError, match="max_memory_bytes"):
+        SandboxPool(WASM_PATH, cache_dir=tmp_path / "tiny_mem", max_memory_bytes=4096)
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "val_cache", num_workers=2)
+    # Pre-serialized JSON string init_config and reset configs must not be double-encoded.
+    [e0, e1] = pool.create_envs(
+        2, base_seed=5, init_config='{"scenario":"high_risk_aml"}'
+    )
+    res_init = pool.step(e0, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}})
+    assert res_init.status == 0
+
+    resets = pool.reset_batch(
+        [e0, e1],
+        seeds=[10, 11],
+        configs=[
+            '{"scenario":"high_risk_aml"}',
+            {"scenario": "false_positive_refund"},
+        ],
+    )
+    assert resets[0].response["scenario"] == "high_risk_aml"
+    assert resets[1].response["scenario"] == "false_positive_refund"
+
+    with pytest.raises(RuntimeError, match="seeds length"):
+        pool.reset_batch([e0, e1], seeds=[10])
+    with pytest.raises(RuntimeError, match="config_jsons length"):
+        pool.reset_batch([e0, e1], configs=[{"scenario": "false_positive_refund"}])
+
+    # Binary memfs roundtrip across bytes, bytearray, memoryview, and str.
+    raw = bytes([0, 1, 2, 128, 255, 42])
+    assert pool.write_memfs(e0, "/bin/a", raw) is True
+    assert pool.read_memfs(e0, "/bin/a") == raw
+    assert isinstance(pool.read_memfs(e0, "/bin/a"), bytes)
+    assert pool.write_memfs(e0, "/bin/b", bytearray(raw)) is True
+    assert pool.read_memfs(e0, "/bin/b") == raw
+    assert pool.write_memfs(e0, "/bin/c", memoryview(raw)) is True
+    assert pool.read_memfs(e0, "/bin/c") == raw
+    assert pool.write_memfs(e0, "/bin/s", "hello") is True
+    assert pool.read_memfs(e0, "/bin/s") == b"hello"
+
+    # Removing live envs clears dead pinned worker slots cleanly so subsequent envs run properly.
+    assert pool.remove_envs([e0, e1]) == 2
+    [e2] = pool.create_envs(1, base_seed=99)
+    out = pool.step(e2, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}})
+    assert out.status == 0
+    assert pool.remove_env(e2) is True
+
+
 
 

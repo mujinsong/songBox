@@ -467,7 +467,9 @@ impl HotWorker {
         self.dirty_high_water = written_high;
 
         for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
-            let _ = g_handle.set(&mut self.store, g_val.to_val());
+            g_handle
+                .set(&mut self.store, g_val.to_val())
+                .map_err(|e| SongBoxError::ProtocolError(format!("failed to restore global: {e}")))?;
         }
         let data = self.store.data_mut();
         data.host_ctx.sync_from(&snap.host_ctx);
@@ -698,7 +700,10 @@ impl HotWorker {
         snap.memory
             .repair_dirty_tail(self.memory.data_mut(&mut self.store), clean_prefix);
         for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
-            let _ = g_handle.set(&mut self.store, g_val.to_val());
+            if g_handle.set(&mut self.store, g_val.to_val()).is_err() {
+                self.invalidate_pin();
+                return;
+            }
         }
         let data = self.store.data_mut();
         if data.bus_touched {

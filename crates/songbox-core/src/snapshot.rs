@@ -407,7 +407,14 @@ impl MemorySnapshot {
                 pages,
                 reused_pages_from_parent,
                 ..
-            } => (pages.len().saturating_sub(*reused_pages_from_parent)) * WASM_PAGE_SIZE,
+            } => {
+                let allocated_pages = if *reused_pages_from_parent == 0 {
+                    pages.iter().filter(|p| p.is_some()).count()
+                } else {
+                    pages.len().saturating_sub(*reused_pages_from_parent)
+                };
+                allocated_pages * WASM_PAGE_SIZE
+            }
         }
     }
 
@@ -801,6 +808,7 @@ impl TripletSnapshot {
         let memory = if total_bytes <= SMALL_SNAPSHOT_THRESHOLD_BYTES {
             let mut chunks: Vec<Option<Arc<CowChunk<SMALL_CHUNK_SIZE>>>> =
                 vec![None; total_4k_chunks];
+            let mut prev_idx: Option<usize> = None;
             for _ in 0..non_zero_count {
                 let idx = cur.read_u32()? as usize;
                 if idx >= total_4k_chunks {
@@ -808,6 +816,12 @@ impl TripletSnapshot {
                         "snapshot 4k chunk index out of range".into(),
                     ));
                 }
+                if prev_idx.is_some_and(|p| idx <= p) {
+                    return Err(SongBoxError::ProtocolError(
+                        "snapshot 4k chunk indices must be strictly ascending".into(),
+                    ));
+                }
+                prev_idx = Some(idx);
                 let data = cur.read_bytes(SMALL_CHUNK_SIZE)?;
                 if !is_all_zero(data) {
                     chunks[idx] = Some(new_cow_chunk::<SMALL_CHUNK_SIZE>(data));
@@ -823,6 +837,7 @@ impl TripletSnapshot {
             let subs_per_page = WASM_PAGE_SIZE / SMALL_CHUNK_SIZE;
             let mut pages_buf: Vec<Option<Box<CowChunk<WASM_PAGE_SIZE>>>> =
                 (0..wasm_page_count as usize).map(|_| None).collect();
+            let mut prev_idx: Option<usize> = None;
             for _ in 0..non_zero_count {
                 let idx = cur.read_u32()? as usize;
                 if idx >= total_4k_chunks {
@@ -830,16 +845,24 @@ impl TripletSnapshot {
                         "snapshot 4k chunk index out of range".into(),
                     ));
                 }
+                if prev_idx.is_some_and(|p| idx <= p) {
+                    return Err(SongBoxError::ProtocolError(
+                        "snapshot 4k chunk indices must be strictly ascending".into(),
+                    ));
+                }
+                prev_idx = Some(idx);
                 let data = cur.read_bytes(SMALL_CHUNK_SIZE)?;
-                let p_idx = idx / subs_per_page;
-                let s_off = (idx % subs_per_page) * SMALL_CHUNK_SIZE;
-                let page = pages_buf[p_idx].get_or_insert_with(|| {
-                    Box::new(CowChunk {
-                        stamp: next_chunk_stamp(),
-                        data: [0u8; WASM_PAGE_SIZE],
-                    })
-                });
-                page.data[s_off..s_off + SMALL_CHUNK_SIZE].copy_from_slice(data);
+                if !is_all_zero(data) {
+                    let p_idx = idx / subs_per_page;
+                    let s_off = (idx % subs_per_page) * SMALL_CHUNK_SIZE;
+                    let page = pages_buf[p_idx].get_or_insert_with(|| {
+                        Box::new(CowChunk {
+                            stamp: next_chunk_stamp(),
+                            data: [0u8; WASM_PAGE_SIZE],
+                        })
+                    });
+                    page.data[s_off..s_off + SMALL_CHUNK_SIZE].copy_from_slice(data);
+                }
             }
             let pages: Vec<Option<Arc<CowChunk<WASM_PAGE_SIZE>>>> = pages_buf
                 .into_iter()
@@ -882,6 +905,11 @@ impl TripletSnapshot {
         rng.set_word_pos(word_pos);
 
         let memfs_count = cur.read_u32()? as usize;
+        if memfs_count > 0 && !policy.allow_memfs {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot contains memfs entries disallowed by policy".into(),
+            ));
+        }
         let mut memfs_map: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
         let mut memfs_bytes = 0usize;
         for _ in 0..memfs_count {
@@ -902,6 +930,11 @@ impl TripletSnapshot {
         }
 
         let outbox_count = cur.read_u32()? as usize;
+        if outbox_count > 0 && !policy.allow_outbox {
+            return Err(SongBoxError::ProtocolError(
+                "snapshot contains outbox entries disallowed by policy".into(),
+            ));
+        }
         if outbox_count > policy.max_outbox_entries {
             return Err(SongBoxError::ProtocolError(
                 "snapshot outbox exceeds policy max_outbox_entries".into(),

@@ -2,11 +2,13 @@ use crate::error::{Result, SongBoxError};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use wasm_encoder::{ExportKind, ExportSection, Module as EncodedModule, RawSection};
 use wasmparser::{ExternalKind, Parser, Payload};
 use wasmtime::{Engine, Module};
 
 pub const MUT_GLOBAL_EXPORT_PREFIX: &str = "__songbox_mut_global_";
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct AotArtifactInfo {
@@ -253,11 +255,15 @@ impl AotCacheManager {
 
         let module = Module::new(engine, &instrumented)?;
         let cwasm_bytes = module.serialize()?;
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = self
             .cache_dir
-            .join(format!("{key_hex}.{}.tmp", std::process::id()));
+            .join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
         fs::write(&tmp_path, &cwasm_bytes)?;
-        fs::rename(&tmp_path, &cwasm_path)?;
+        if let Err(e) = fs::rename(&tmp_path, &cwasm_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
 
         // Reload via deserialize_file so OS mmap shares read-only native code pages.
         let mmap_module = unsafe { Module::deserialize_file(engine, &cwasm_path) }?;

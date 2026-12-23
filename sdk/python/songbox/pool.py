@@ -76,21 +76,26 @@ class SandboxPool:
         count: int,
         *,
         base_seed: int = 42,
-        init_config: Optional[Dict[str, Any]] = None,
+        init_config: Optional[str | Dict[str, Any]] = None,
     ) -> List[int]:
-        cfg_json = json.dumps(init_config or {}, separators=(",", ":"))
+        if init_config is None:
+            cfg_json = "{}"
+        elif isinstance(init_config, str):
+            cfg_json = init_config
+        else:
+            cfg_json = json.dumps(init_config, separators=(",", ":"))
         return list(self._inner.create_envs(count, base_seed, cfg_json))
 
     def reset_batch(
         self,
         env_ids: Sequence[int],
         seeds: Optional[Sequence[int]] = None,
-        configs: Optional[Sequence[Dict[str, Any]]] = None,
+        configs: Optional[Sequence[str | Dict[str, Any]]] = None,
     ) -> List[StepOutcome]:
         id_list = [int(i) for i in env_ids]
         seed_list = [int(s) for s in seeds] if seeds is not None else list(range(len(id_list)))
         cfg_list = (
-            [json.dumps(c, separators=(",", ":")) for c in configs]
+            [self._encode_action(c) for c in configs]
             if configs is not None
             else ["{}" for _ in id_list]
         )
@@ -205,12 +210,18 @@ class SandboxPool:
         self._inner.register_http_stub(endpoint, q_str, r_str)
 
     def read_memfs(self, env_id: int, path: str) -> Optional[bytes]:
-        data = self._inner.read_memfs(int(env_id), path)
-        return bytes(data) if data is not None else None
+        return self._inner.read_memfs(int(env_id), path)
 
-    def write_memfs(self, env_id: int, path: str, data: bytes | str) -> bool:
-        raw = data.encode("utf-8") if isinstance(data, str) else data
-        return bool(self._inner.write_memfs(int(env_id), path, list(raw)))
+    def write_memfs(
+        self, env_id: int, path: str, data: bytes | bytearray | memoryview | str
+    ) -> bool:
+        if isinstance(data, str):
+            raw = data.encode("utf-8")
+        elif isinstance(data, bytes):
+            raw = data
+        else:
+            raw = bytes(data)
+        return bool(self._inner.write_memfs(int(env_id), path, raw))
 
     def drain_outbox(self, env_id: int) -> List[Dict[str, Any]]:
         return json.loads(self._inner.drain_outbox(int(env_id)))

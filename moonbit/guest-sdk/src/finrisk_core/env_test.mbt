@@ -668,3 +668,90 @@ test "rfc8259_leading_zero_and_msgpack_payload_decode" {
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "exact_i64_and_escaped_outbox_parity" {
+  // Reject fractional, scientific, and overflowing numbers in get_i64 / parse_action.
+  assert_true(
+    @finrisk_core.parse_action(
+      "{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":100.99}}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @finrisk_core.parse_action(
+      "{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":1e100}}",
+    )
+    is Err(_),
+  )
+  assert_true(
+    @finrisk_core.parse_action(
+      "{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":9223372036854775808}}",
+    )
+    is Err(_),
+  )
+  // Preserve exact Int64 precision above 2^53 - 1 using Json::Number repr.
+  match
+    @finrisk_core.parse_action(
+      "{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":9007199254740993}}",
+    ) {
+    Ok(IssueRefund(amount_cents~, ..)) =>
+      assert_eq(amount_cents, 9007199254740993L)
+    _ => fail("expected exact Int64 9007199254740993")
+  }
+  match
+    @finrisk_core.parse_action(
+      "{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":-9223372036854775808}}",
+    ) {
+    Ok(IssueRefund(amount_cents~, ..)) =>
+      assert_eq(amount_cents, -9223372036854775808L)
+    _ => fail("expected exact Int64 min")
+  }
+
+  // Escaped quotes/backslashes/newlines in escalate_to_compliance reason must produce valid JSON outbox.
+  let outbox_step : Array[String] = []
+  let outbox_utf8 : Array[String] = []
+  let fx_step : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok("{}") },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(_t, d) {
+      outbox_step.push(d)
+      true
+    },
+    emit_outbox_mem: None,
+  }
+  let fx_utf8 : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok("{}") },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(_t, d) {
+      outbox_utf8.push(d)
+      true
+    },
+    emit_outbox_mem: None,
+  }
+  let injected = "risk \"high\" \\ \n {\"injected\":true}"
+  let e1 = @finrisk_core.EnvState::init_scenario("high_risk_aml")
+  let e2 = @finrisk_core.EnvState::init_scenario("high_risk_aml")
+  ignore(e1.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_step))
+  ignore(e2.step_utf8(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_utf8))
+  let esc = @finrisk_core.AgentAction::EscalateToCompliance(
+    account_id="ACC-1001",
+    reason=injected,
+  )
+  let (s1, _, _) = e1.step(esc, 200L, 0UL, fx_step)
+  let (s2, _, _) = e2.step_utf8(esc, 200L, 0UL, fx_utf8)
+  assert_eq(s1, @sdk.STATUS_OK)
+  assert_eq(s2, @sdk.STATUS_OK)
+  assert_eq(outbox_step.length(), 1)
+  assert_eq(outbox_utf8.length(), 1)
+  let j1 = @json.parse(outbox_step[0])
+  let j2 = @json.parse(outbox_utf8[0])
+  assert_eq(j1, j2)
+  match j1 {
+    Json::Object(m) => {
+      assert_eq(@finrisk_core.get_str(m, "reason"), Some(injected))
+      assert_true(m.get("injected") is None)
+    }
+    _ => fail("expected JSON object outbox payload")
+  }
+}

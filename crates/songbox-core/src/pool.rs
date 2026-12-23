@@ -2,7 +2,7 @@ use crate::abi::AbiCodec;
 use crate::aot_cache::{AotArtifactInfo, AotCacheManager};
 use crate::error::{Result, SongBoxError};
 use crate::host_bus::{CapabilityPolicy, HostCtx, OutboxEvent, SemanticStubRegistry};
-use crate::snapshot::TripletSnapshot;
+use crate::snapshot::{GlobalValue, TripletSnapshot, WASM_PAGE_SIZE};
 use crate::telemetry::{TelemetryHub, TelemetrySnapshot, TrajectoryRecord};
 use crate::worker::{build_engine, build_songbox_linker, EpochTicker, HotWorker};
 use parking_lot::{Mutex, RwLock};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use wasmtime::{Engine, Linker, Module};
+use wasmtime::{Engine, ExternType, Linker, Module, ValType};
 
 const ENV_SHARDS: usize = 64;
 const SNAP_SHARDS: usize = 16;
@@ -250,6 +250,17 @@ impl WorkerPoolQueue {
             self.cv.wait(&mut guard);
         }
     }
+
+    fn clear_pinned_if<F: Fn(u64) -> bool>(&self, pred: F) {
+        for slot in self.slots.iter() {
+            let pinned = slot.pinned_env.load(Ordering::Relaxed);
+            if pinned != 0 && pred(pinned) {
+                let _ = slot
+                    .pinned_env
+                    .compare_exchange(pinned, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 struct SlotGuard<'a> {
@@ -328,6 +339,12 @@ pub struct SandboxPool {
 
 impl SandboxPool {
     pub fn new(config: PoolConfig) -> Result<Self> {
+        if config.max_memory_bytes < WASM_PAGE_SIZE {
+            return Err(SongBoxError::InvalidArgument(format!(
+                "max_memory_bytes ({}) must be at least one Wasm page ({WASM_PAGE_SIZE})",
+                config.max_memory_bytes
+            )));
+        }
         let wasm_bytes = fs::read(&config.wasm_path)?;
         // Reserve headroom slots so parallel `reset_batch` calls can reinstantiate
         // cleanly without colliding on the pooling allocator limit.
@@ -506,6 +523,20 @@ impl SandboxPool {
     ) -> Result<Vec<StepOutcome>> {
         if env_ids.is_empty() {
             return Ok(Vec::new());
+        }
+        if !seeds.is_empty() && seeds.len() != env_ids.len() {
+            return Err(SongBoxError::InvalidArgument(format!(
+                "reset_batch seeds length ({}) must match env_ids length ({})",
+                seeds.len(),
+                env_ids.len()
+            )));
+        }
+        if !config_jsons.is_empty() && config_jsons.len() != env_ids.len() {
+            return Err(SongBoxError::InvalidArgument(format!(
+                "reset_batch config_jsons length ({}) must match env_ids length ({})",
+                config_jsons.len(),
+                env_ids.len()
+            )));
         }
         self.telemetry.record_batch();
         let stubs = self.current_stubs();
@@ -1490,7 +1521,11 @@ impl SandboxPool {
     }
 
     pub fn remove_env(&self, env_id: u64) -> bool {
-        self.env_shard(env_id).write().remove(&env_id).is_some()
+        let removed = self.env_shard(env_id).write().remove(&env_id).is_some();
+        if removed {
+            self.workers.clear_pinned_if(|id| id == env_id);
+        }
+        removed
     }
 
     pub fn remove_envs(&self, env_ids: &[u64]) -> usize {
@@ -1519,6 +1554,9 @@ impl SandboxPool {
                 }
             }
         }
+        if removed > 0 {
+            self.workers.clear_pinned_if(|id| !self.env_exists(id));
+        }
         removed
     }
 
@@ -1537,12 +1575,51 @@ impl SandboxPool {
                 self.config.max_memory_bytes
             )));
         }
+        if let Some(ExternType::Memory(mem_ty)) = self._module.get_export("memory") {
+            let snap_pages = (snap.memory.total_logical_bytes() / WASM_PAGE_SIZE) as u64;
+            if snap_pages < mem_ty.minimum() {
+                return Err(SongBoxError::ProtocolError(format!(
+                    "snapshot memory pages ({snap_pages}) below module minimum ({})",
+                    mem_ty.minimum()
+                )));
+            }
+            if let Some(max_pages) = mem_ty.maximum() {
+                if snap_pages > max_pages {
+                    return Err(SongBoxError::ProtocolError(format!(
+                        "snapshot memory pages ({snap_pages}) exceed module maximum ({max_pages})"
+                    )));
+                }
+            }
+        }
         if snap.globals.len() != self.artifact.exported_mut_globals.len() {
             return Err(SongBoxError::ProtocolError(format!(
                 "snapshot global count {} does not match module global count {}",
                 snap.globals.len(),
                 self.artifact.exported_mut_globals.len()
             )));
+        }
+        for (name, gv) in self
+            .artifact
+            .exported_mut_globals
+            .iter()
+            .zip(snap.globals.iter())
+        {
+            if let Some(ExternType::Global(gt)) = self._module.get_export(name) {
+                let type_ok = matches!(
+                    (gt.content(), gv),
+                    (ValType::I32, GlobalValue::I32(_))
+                        | (ValType::I64, GlobalValue::I64(_))
+                        | (ValType::F32, GlobalValue::F32(_))
+                        | (ValType::F64, GlobalValue::F64(_))
+                );
+                if !type_ok {
+                    return Err(SongBoxError::ProtocolError(format!(
+                        "snapshot global '{name}' type mismatch: expected {:?}, got {:?}",
+                        gt.content(),
+                        gv
+                    )));
+                }
+            }
         }
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
         self.snap_shard(snap_id)
@@ -1557,6 +1634,11 @@ impl SandboxPool {
             .write()
             .remove(&snapshot_id)
             .is_some()
+    }
+
+    #[inline]
+    fn env_exists(&self, env_id: u64) -> bool {
+        self.env_shard(env_id).read().contains_key(&env_id)
     }
 
     #[inline]

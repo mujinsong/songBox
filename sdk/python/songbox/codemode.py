@@ -101,6 +101,7 @@ class CodeModeEngine:
         *,
         param: int = 0,
         max_rounds: int = 3,
+        fuel_budget: int = 2_000_000,
     ) -> Tuple[CodeModeExecResult, List[DistilledDiagnostics]]:
         history: List[DistilledDiagnostics] = []
         src = initial_src
@@ -108,9 +109,15 @@ class CodeModeEngine:
             diag = self.check_and_distill(src)
             history.append(diag)
             if diag.ok:
-                return self.run_script_jit(src, param=param), history
+                return (
+                    self.run_script_jit(src, param=param, fuel_budget=fuel_budget),
+                    history,
+                )
             src = fix_fn(src, diag)
-        return self.run_script_jit(src, param=param), history
+        return (
+            self.run_script_jit(src, param=param, fuel_budget=fuel_budget),
+            history,
+        )
 
     def cached_skill_count(self) -> int:
         return int(self._inner.cached_skill_count())

@@ -19,7 +19,7 @@
 - **One-line definition**: An in-process pooled Wasm control plane, microsecond state-forking engine, and co-located verifier built for multi-turn tool RL (RLVR / GRPO / MCTS / TreeRL), self-healing Code Mode execution, and multi-tenant MCP plugin hosting.
 - **Complements MoonBit's official CLI**: Official MoonBit tooling covers single-file `.mbtx` scripts, `mooncakes.io/skills`, and `moonx`. SongBox fills the production server & RL cluster layer—resident pooling, CoW state branching, deterministic virtual buses, and in-memory grading.
 - **Clear boundary vs Docker / Firecracker**: SongBox intentionally does not target workloads needing a full Linux kernel, `fork()`, or heavy C/C++ toolchains (e.g., SWE-bench, OSWorld). It owns the high-density business-state simulation vacuum where containers are too heavy and dynamic Python is too fragile.
-- **Drop-in SDK integration**: RL and platform teams keep their existing Python (veRL, OpenRLHF, Gymnasium) or Go stack and drive precompiled `.wasm` environments directly (ships with [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm), **111.12 KB** after `wasm-opt -O3`, supporting both JSON and MessagePack ABI payloads).
+- **Drop-in SDK integration**: RL and platform teams keep their existing Python (veRL, OpenRLHF, Gymnasium) or Go stack and drive precompiled `.wasm` environments directly (ships with [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm), **111.83 KB** after `wasm-opt -O3`, supporting both JSON and MessagePack ABI payloads).
 
 ## 4-Layer Architecture
 
@@ -70,23 +70,23 @@ Deep dive, MMIO register layout, and invariants: **[docs/ARCHITECTURE.md](./docs
 
 ## 10,000-Environment Benchmark (2 vCPU)
 
-Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) · [benchmarks/results/metrics.json](./benchmarks/results/metrics.json) (`.wasm` **111.12 KB** / `.cwasm` **634.07 KB**, `11` auto-exported mutable globals).
+Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) · [benchmarks/results/metrics.json](./benchmarks/results/metrics.json) (`.wasm` **111.83 KB** / `.cwasm` **638.07 KB**, `11` auto-exported mutable globals).
 
 | Metric | SongBox (Measured, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` procs) | Docker Container (Ref) |
 | --- | ---: | ---: | ---: |
-| **10,000 Concurrent Envs Memory** | **152.7 MB (0.149 GB)** | 205.5 GB (projected) | 390.6 GB |
-| **Memory per Env** | **15.64 KB (active) / 0.24 KB (idle)** | 21.04 MB / proc | 40.0 MB / container |
-| **Est. Max Envs (16 GB Node)** | **1,072,657** | 778 | 409 |
-| **10,000-Env Spawn Time** | **7.60 ms** | N/A | N/A |
-| **5-Turn 50,000-Step Rollout** | **0.360 s (139,030.1 steps/s, p50 11 µs)** | OOM | OOM |
-| **Hot-Pinned Throughput** | **167,967.3 steps/s (99.80% hit rate)** | 12,934.1 steps/s | 350 steps/s |
-| **Single Snapshot + Fork (p50 / p99)** | **1.09 µs / 1.62 µs** | 130.66 µs / 475.89 µs | 150,000 / 350,000 µs |
-| **GRPO Batch Fork (8,000 branches)** | **11.93 ms (1.492 µs/branch)** | N/A | N/A |
-| **Sparse `SBSN` v1 Export / Import** | **44.33 KB (16.84 µs / 18.86 µs p50)** | N/A | N/A |
-| **BLAKE3 `state_hash()` Throughput** | **1.33M/s single · 2.08M/s batch · 250.8k/s cold** | N/A | N/A |
+| **10,000 Concurrent Envs Memory** | **155.5 MB (0.152 GB)** | 207.6 GB (projected) | 390.6 GB |
+| **Memory per Env** | **15.92 KB (active) / 0.20 KB (idle)** | 21.26 MB / proc | 40.0 MB / container |
+| **Est. Max Envs (16 GB Node)** | **1,053,845** | 770 | 409 |
+| **10,000-Env Spawn Time** | **7.04 ms** | N/A | N/A |
+| **5-Turn 50,000-Step Rollout** | **0.406 s (123,133.4 steps/s, p50 13 µs)** | OOM | OOM |
+| **Hot-Pinned Throughput** | **172,556.7 steps/s (99.80% hit rate)** | 14,246.5 steps/s | 350 steps/s |
+| **Single Snapshot + Fork (p50 / p99)** | **0.69 µs / 1.30 µs** | 126.66 µs / 205.64 µs | 150,000 / 350,000 µs |
+| **GRPO Batch Fork (8,000 branches)** | **8.29 ms (1.036 µs/branch)** | N/A | N/A |
+| **Sparse `SBSN` v1 Export / Import** | **44.33 KB (13.14 µs / 14.55 µs p50)** | N/A | N/A |
+| **BLAKE3 `state_hash()` Throughput** | **1.49M/s single · 2.18M/s batch · 220.6k/s cold** | N/A | N/A |
 | **ComplianceDFA Early Pruning** | **31.25% steps saved (300/800 pruned T1)** | N/A | N/A |
-| **Co-located Verifier (hot / cold p50)** | **4.0 µs / 7.0 µs** (p99 `5 / 19 µs`) | 72.62 µs (IPC p50) | 1,200 µs |
-| **Code Mode JIT Cached Exec (p50 / p99)** | **1.0 µs / 1.0 µs** (cold `133.3 ms`, disk reload `0.30 ms`) | N/A | N/A |
+| **Co-located Verifier (hot / cold p50)** | **4.0 µs / 7.0 µs** (p99 `7 / 22 µs`) | 71.14 µs (IPC p50) | 1,200 µs |
+| **Code Mode JIT Cached Exec (p50 / p99)** | **1.0 µs / 2.0 µs** (cold `16.4 ms`, disk reload `0.30 ms`) | N/A | N/A |
 
 ### Optimization Progression (Same 2 vCPU Host)
 
@@ -148,10 +148,10 @@ source ./activate_env.sh
 # Build MoonBit Wasm + Rust kernel + PEP 561 typed wheel (dist/songbox-0.1.0-py3-none-any.whl)
 make wheel
 
-# Run all 4 test suites (MoonBit 11/11 + Rust 3/3 + Python 29/29 + Go 2/2 PASS)
+# Run all 4 test suites (MoonBit 12/12 + Rust 4/4 + Python 32/32 + Go 2/2 PASS)
 make test
 
-# Run standalone demos (768 batched GRPO trajectories finish in ~45 ms)
+# Run standalone demos (768 batched GRPO trajectories finish in ~38 ms)
 python examples/grpo_mcts_demo.py
 python examples/verl_grpo_pipeline.py
 

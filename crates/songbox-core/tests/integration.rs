@@ -1,9 +1,11 @@
 use serde_json::json;
 use songbox_core::{
-    distill_moon_json_output, instrument_mutable_globals, schema_to_mbti, CodeModeEngine,
-    PoolConfig, SandboxPool, SkillPackage, ToolContract,
+    distill_moon_json_output, instrument_mutable_globals, schema_to_mbti, CapabilityPolicy,
+    CodeModeEngine, MemorySnapshot, PoolConfig, SandboxPool, SemanticStubRegistry, SkillPackage,
+    ToolContract, TripletSnapshot,
 };
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn finrisk_wasm_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -266,4 +268,151 @@ pub fn skill_run(seed : Int32) -> Int32 {
         "expected sub-50us cached JIT p50 with pooled engine + cached linker, got {p50_us}us (samples={samples:?})"
     );
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn test_snapshot_import_validation_and_policy_guards() {
+    let cache_dir = temp_cache_dir("snap-val");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+    let [e0] = pool
+        .create_envs(1, 42, r#"{"scenario":"high_risk_aml"}"#)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"escalate_to_compliance","args":{"account_id":"ACC-1001","reason":"aml"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(pool.write_memfs(e0, "/audit/check.bin", b"ok").unwrap());
+
+    let snap = pool.snapshot(e0).unwrap();
+    let blob = pool.export_snapshot(snap).unwrap();
+    let payload = &blob[..blob.len() - 32];
+    let non_zero_count = u32::from_le_bytes(payload[9..13].try_into().unwrap()) as usize;
+    assert!(non_zero_count >= 1);
+
+    // 1. Valid-BLAKE3 duplicate 4 KiB chunk index must be rejected.
+    let mut dup_payload = Vec::with_capacity(payload.len() + 4100);
+    dup_payload.extend_from_slice(&payload[..9]);
+    dup_payload.extend_from_slice(&((non_zero_count + 1) as u32).to_le_bytes());
+    let first_chunk_end = 13 + 4 + 4096;
+    dup_payload.extend_from_slice(&payload[13..first_chunk_end]);
+    dup_payload.extend_from_slice(&payload[13..first_chunk_end]);
+    dup_payload.extend_from_slice(&payload[first_chunk_end..]);
+    let mut dup_blob = dup_payload.clone();
+    dup_blob.extend_from_slice(blake3::hash(&dup_payload).as_bytes());
+    let err = pool.import_snapshot(&dup_blob).unwrap_err().to_string();
+    assert!(
+        err.contains("strictly ascending"),
+        "expected strictly ascending error, got: {err}"
+    );
+
+    // 2. Valid-BLAKE3 global ValType mismatch (flip I32<->F32 or I64<->F64) must be rejected.
+    let mut bad_global_payload = payload.to_vec();
+    let tag_off = 13 + non_zero_count * (4 + 4096) + 2;
+    bad_global_payload[tag_off] = match bad_global_payload[tag_off] {
+        1 => 3,
+        2 => 4,
+        3 => 1,
+        4 => 2,
+        other => panic!("unexpected global tag {other}"),
+    };
+    let mut bad_global_blob = bad_global_payload.clone();
+    bad_global_blob.extend_from_slice(blake3::hash(&bad_global_payload).as_bytes());
+    let err = pool
+        .import_snapshot(&bad_global_blob)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("type mismatch"),
+        "expected global type mismatch error, got: {err}"
+    );
+
+    // 3. Disallowed memfs / outbox policy rejects non-empty snapshot entries on import.
+    let mut no_memfs_pol = CapabilityPolicy::default();
+    no_memfs_pol.allow_memfs = false;
+    no_memfs_pol.max_memfs_bytes = 0;
+    let err = TripletSnapshot::from_sparse_bytes(
+        &blob,
+        Arc::new(SemanticStubRegistry::new()),
+        Arc::new(no_memfs_pol),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("memfs entries disallowed"),
+        "expected memfs disallowed error, got: {err}"
+    );
+
+    let mut no_outbox_pol = CapabilityPolicy::default();
+    no_outbox_pol.allow_outbox = false;
+    no_outbox_pol.max_outbox_entries = 0;
+    let err = TripletSnapshot::from_sparse_bytes(
+        &blob,
+        Arc::new(SemanticStubRegistry::new()),
+        Arc::new(no_outbox_pol),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("outbox entries disallowed"),
+        "expected outbox disallowed error, got: {err}"
+    );
+
+    // 4. LargeCowPages skips allocating all-zero 4 KiB sub-chunks.
+    let mut lc_payload = Vec::new();
+    lc_payload.extend_from_slice(b"SBSN");
+    lc_payload.push(1);
+    lc_payload.extend_from_slice(&5u32.to_le_bytes()); // 320 KiB > 256 KiB threshold
+    lc_payload.extend_from_slice(&1u32.to_le_bytes()); // 1 chunk entry
+    lc_payload.extend_from_slice(&0u32.to_le_bytes()); // idx = 0
+    lc_payload.extend_from_slice(&[0u8; 4096]); // all-zero sub-chunk
+    lc_payload.extend_from_slice(&0u16.to_le_bytes()); // 0 globals
+    lc_payload.extend_from_slice(&0u64.to_le_bytes()); // clock
+    lc_payload.extend_from_slice(&0u64.to_le_bytes()); // clock delta
+    lc_payload.extend_from_slice(&0u64.to_le_bytes()); // rng seed
+    lc_payload.extend_from_slice(&[0u8; 32]); // seed32
+    lc_payload.extend_from_slice(&0u64.to_le_bytes()); // stream
+    lc_payload.extend_from_slice(&0u128.to_le_bytes()); // word_pos
+    lc_payload.extend_from_slice(&0u32.to_le_bytes()); // memfs count
+    lc_payload.extend_from_slice(&0u32.to_le_bytes()); // outbox count
+    let mut lc_blob = lc_payload.clone();
+    lc_blob.extend_from_slice(blake3::hash(&lc_payload).as_bytes());
+    let lc_snap = TripletSnapshot::from_sparse_bytes(
+        &lc_blob,
+        Arc::new(SemanticStubRegistry::new()),
+        Arc::new(CapabilityPolicy::default()),
+    )
+    .expect("import large zero-chunk snapshot");
+    assert!(lc_snap.memory.is_cow_tier());
+    match &lc_snap.memory {
+        MemorySnapshot::LargeCowPages { pages, .. } => {
+            assert_eq!(pages.len(), 5);
+            assert!(pages.iter().all(|p| p.is_none()));
+        }
+        other => panic!("expected LargeCowPages, got {other:?}"),
+    }
+    assert_eq!(lc_snap.memory.stored_bytes(), 0);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }

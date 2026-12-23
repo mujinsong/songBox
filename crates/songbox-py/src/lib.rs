@@ -511,12 +511,18 @@ impl PySandboxPool {
             .register_http_stub(endpoint, query_json, response_json);
     }
 
-    fn read_memfs(&self, env_id: u64, path: &str) -> PyResult<Option<Vec<u8>>> {
-        self.inner.read_memfs(env_id, path).map_err(py_err)
+    fn read_memfs<'py>(
+        &self,
+        py: Python<'py>,
+        env_id: u64,
+        path: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let opt = self.inner.read_memfs(env_id, path).map_err(py_err)?;
+        Ok(opt.map(|bytes| PyBytes::new(py, &bytes)))
     }
 
-    fn write_memfs(&self, env_id: u64, path: &str, data: Vec<u8>) -> PyResult<bool> {
-        self.inner.write_memfs(env_id, path, &data).map_err(py_err)
+    fn write_memfs(&self, env_id: u64, path: &str, data: &[u8]) -> PyResult<bool> {
+        self.inner.write_memfs(env_id, path, data).map_err(py_err)
     }
 
     fn drain_outbox(&self, env_id: u64) -> PyResult<String> {

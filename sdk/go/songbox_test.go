@@ -464,4 +464,16 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || mpOut.Status != 0 || !strings.Contains(mpOut.ResponseJSON, `"verified":true`) {
 		t.Fatalf("msgpack StepTransactional failed: %+v err=%v", mpOut, err)
 	}
+
+	// Reject non-positive config integers and mismatched ResetBatch slice lengths.
+	if _, err := NewPool(PoolConfig{
+		WasmPath:       wasmPath,
+		CacheDir:       t.TempDir(),
+		MaxMemoryBytes: -1,
+	}); err == nil {
+		t.Fatalf("expected error for negative MaxMemoryBytes")
+	}
+	if _, err := mpPool.ResetBatch(mpEnvs, []uint64{1, 2}, []string{"{}"}); err == nil {
+		t.Fatalf("expected error for mismatched ResetBatch seeds length")
+	}
 }

@@ -70,16 +70,32 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
         if let Some(p) = val.get("cache_dir").and_then(|v| v.as_str()) {
             cfg.cache_dir = p.into();
         }
-        if let Some(n) = val.get("num_workers").and_then(|v| v.as_u64()) {
-            cfg.num_workers = n.max(1) as usize;
+        if let Some(v) = val.get("num_workers") {
+            let n = v
+                .as_u64()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| "num_workers must be a positive integer".to_string())?;
+            cfg.num_workers = n as usize;
         }
-        if let Some(m) = val.get("max_memory_bytes").and_then(|v| v.as_u64()) {
+        if let Some(v) = val.get("max_memory_bytes") {
+            let m = v
+                .as_u64()
+                .filter(|&m| m > 0)
+                .ok_or_else(|| "max_memory_bytes must be a positive integer".to_string())?;
             cfg.max_memory_bytes = m as usize;
         }
-        if let Some(f) = val.get("default_fuel_budget").and_then(|v| v.as_u64()) {
+        if let Some(v) = val.get("default_fuel_budget") {
+            let f = v
+                .as_u64()
+                .filter(|&f| f > 0)
+                .ok_or_else(|| "default_fuel_budget must be a positive integer".to_string())?;
             cfg.default_fuel_budget = f;
         }
-        if let Some(e) = val.get("default_epoch_deadline_ms").and_then(|v| v.as_u64()) {
+        if let Some(v) = val.get("default_epoch_deadline_ms") {
+            let e = v
+                .as_u64()
+                .filter(|&e| e > 0)
+                .ok_or_else(|| "default_epoch_deadline_ms must be a positive integer".to_string())?;
             cfg.default_epoch_deadline_ms = e;
         }
         if let Some(c) = val.get("base_clock_ms").and_then(|v| v.as_u64()) {

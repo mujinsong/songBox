@@ -376,3 +376,38 @@ def test_skill_crlf_optional_params_override_and_empty_mcp_batch(tmp_path):
     bad_item = server.handle_request([{"jsonrpc": "2.0", "id": 7}])
     assert bad_item[0]["error"]["code"] == -32600
 
+
+def test_codemode_restores_script_mbt_and_forwards_fuel_budget(tmp_path):
+    script_path = CODEMODE_WS / "src/runner/script.mbt"
+    original_bytes = script_path.read_bytes()
+
+    cm = CodeModeEngine(
+        CODEMODE_WS,
+        cache_dir=tmp_path / "cm_restore",
+        moon_bin=MOON_BIN,
+        moon_home=MOON_HOME,
+    )
+    diag = cm.check_and_distill(
+        "///|\n#export_name(\"skill_run\")\npub fn skill_run(_x : Int32) -> Int32 { broken_sym }\n"
+    )
+    assert diag.ok is False
+    assert script_path.read_bytes() == original_bytes
+
+    loop_script = """///|
+#export_name("skill_run")
+pub fn skill_run(_seed : Int32) -> Int32 {
+  let mut x : Int32 = 0
+  while true {
+    x = x + 1
+  }
+  x
+}
+"""
+    exec_res, history = cm.self_heal_loop(
+        loop_script, lambda src, _d: src, fuel_budget=12_000
+    )
+    assert len(history) == 1 and history[0].ok is True
+    assert exec_res.ok is False
+    assert exec_res.trap_kind == "OutOfFuel"
+    assert script_path.read_bytes() == original_bytes
+

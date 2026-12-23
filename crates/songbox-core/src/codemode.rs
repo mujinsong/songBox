@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use wasmtime::{
@@ -17,6 +17,29 @@ use wasmtime::{
 };
 
 const MAX_WARM_JIT_SLOTS: usize = 16;
+static NEXT_CM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ScriptRestoreGuard {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+}
+
+impl ScriptRestoreGuard {
+    fn capture(path: PathBuf) -> Self {
+        let original = fs::read(&path).ok();
+        Self { path, original }
+    }
+}
+
+impl Drop for ScriptRestoreGuard {
+    fn drop(&mut self) {
+        if let Some(ref bytes) = self.original {
+            let _ = fs::write(&self.path, bytes);
+        } else {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 struct WarmJitSlot {
     store: Store<StoreLimits>,
@@ -57,8 +80,9 @@ fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_dir: &Path) 
         return wasm_bytes;
     };
     let pid = std::process::id();
-    let in_path = work_dir.join(format!(".opt_in_{pid}.wasm"));
-    let out_path = work_dir.join(format!(".opt_out_{pid}.wasm"));
+    let seq = NEXT_CM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let in_path = work_dir.join(format!(".opt_in_{pid}_{seq}.wasm"));
+    let out_path = work_dir.join(format!(".opt_out_{pid}_{seq}.wasm"));
     if fs::write(&in_path, &wasm_bytes).is_err() {
         return wasm_bytes;
     }
@@ -497,7 +521,9 @@ impl CodeModeEngine {
 
     pub fn check_and_distill(&self, script_src: &str) -> Result<DistilledDiagnostics> {
         let _guard = self.workspace_lock.lock();
-        fs::write(self.script_path(), script_src)?;
+        let script_path = self.script_path();
+        let _restore = ScriptRestoreGuard::capture(script_path.clone());
+        fs::write(&script_path, script_src)?;
         let t0 = Instant::now();
         let output = self
             .moon_cmd()
@@ -579,7 +605,9 @@ impl CodeModeEngine {
         }
 
         let _guard = self.workspace_lock.lock();
-        fs::write(self.script_path(), script_src)?;
+        let script_path = self.script_path();
+        let _restore = ScriptRestoreGuard::capture(script_path.clone());
+        fs::write(&script_path, script_src)?;
         let t0 = Instant::now();
         let output = self
             .moon_cmd()
@@ -624,11 +652,14 @@ impl CodeModeEngine {
         // Validate `skill_run` export and insert into warm cache BEFORE persisting to disk.
         let skill =
             self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
+        let seq = NEXT_CM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_wasm = self
             .skills_dir
-            .join(format!("{skill_hash}.{}.tmp", std::process::id()));
+            .join(format!("{skill_hash}.{}.{seq}.tmp", std::process::id()));
         if fs::write(&tmp_wasm, &wasm_bytes).is_ok() {
-            let _ = fs::rename(&tmp_wasm, &disk_wasm_path);
+            if fs::rename(&tmp_wasm, &disk_wasm_path).is_err() {
+                let _ = fs::remove_file(&tmp_wasm);
+            }
         }
         let (ret, trap_kind, fuel_used, exec_us) =
             self.exec_cached_skill(&skill, param, fuel_budget)?;

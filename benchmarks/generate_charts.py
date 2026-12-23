@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import math
 from pathlib import Path
@@ -38,8 +39,8 @@ def _svg_bar_panel(
 
     parts = [
         f'<rect x="{x0}" y="{y0}" width="{width}" height="{height}" rx="12" fill="#131926" stroke="#263248" stroke-width="1"/>',
-        f'<text x="{x0 + 18}" y="{y0 + 26}" fill="#f1f5f9" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">{title}</text>',
-        f'<text x="{x0 + 18}" y="{y0 + 44}" fill="#94a3b8" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">{subtitle}</text>',
+        f'<text x="{x0 + 18}" y="{y0 + 26}" fill="#f1f5f9" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">{html.escape(title)}</text>',
+        f'<text x="{x0 + 18}" y="{y0 + 44}" fill="#94a3b8" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">{html.escape(subtitle)}</text>',
         f'<line x1="{x0 + pad_l}" y1="{y0 + pad_t + plot_h}" x2="{x0 + pad_l + plot_w}" y2="{y0 + pad_t + plot_h}" stroke="#334155" stroke-width="1"/>',
     ]
 
@@ -55,12 +56,12 @@ def _svg_bar_panel(
             f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="5" fill="{color}"/>'
         )
         parts.append(
-            f'<text x="{bx + bar_w / 2.0:.1f}" y="{by - 7:.1f}" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">{txt}</text>'
+            f'<text x="{bx + bar_w / 2.0:.1f}" y="{by - 7:.1f}" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">{html.escape(txt)}</text>'
         )
         lines = label.split("\n")
         for li, line in enumerate(lines):
             parts.append(
-                f'<text x="{bx + bar_w / 2.0:.1f}" y="{y0 + pad_t + plot_h + 18 + li * 13:.1f}" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">{line}</text>'
+                f'<text x="{bx + bar_w / 2.0:.1f}" y="{y0 + pad_t + plot_h + 18 + li * 13:.1f}" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">{html.escape(line)}</text>'
             )
     return "\n".join(parts)
 
@@ -119,12 +120,12 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480">
   <rect x="0" y="0" width="1200" height="480" fill="#0b0f19"/>
   <text x="28" y="42" fill="#f8fafc" font-size="22" font-weight="800" font-family="ui-sans-serif, system-ui, sans-serif">SongBox Benchmark: MoonBit + Rust Wasm Agent Sandbox (10,000 Concurrent Envs)</text>
-  <text x="28" y="68" fill="#94a3b8" font-size="12.5" font-family="ui-sans-serif, system-ui, sans-serif">Host: {host["cpu_count"]} vCPU  |  Python {host["python"]}  |  Env: finrisk_env (tau-bench style)  |  Zero-madvise userspace hot reset</text>
+  <text x="28" y="68" fill="#94a3b8" font-size="12.5" font-family="ui-sans-serif, system-ui, sans-serif">Host: {host["cpu_count"]} vCPU  |  Python {html.escape(str(host["python"]))}  |  Env: finrisk_env (tau-bench style)  |  Zero-madvise userspace hot reset</text>
   {p1}
   {p2}
   {p3}
   <rect x="24" y="432" width="1152" height="34" rx="8" fill="#172033" stroke="#263248" stroke-width="1"/>
-  <text x="600" y="454" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="600" font-family="ui-monospace, monospace">{banner}</text>
+  <text x="600" y="454" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="600" font-family="ui-monospace, monospace">{html.escape(banner)}</text>
 </svg>
 """
     (out_dir / "comparison_overview.svg").write_text(svg, encoding="utf-8")

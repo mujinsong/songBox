@@ -291,3 +291,62 @@ def test_vector_env_freezes_terminated_slots_without_autoreset(tmp_path):
     assert info2["turns"] == [1, 2]
     assert pool.state_hash(vec.env_ids[0]) == h0_after_done
     assert vec.close() == 2
+
+
+def test_grpo_cleanup_on_exception_and_max_turns_validation(tmp_path):
+    import pytest
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_exc", num_workers=2)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+    [root_env] = pool.create_envs(1, base_seed=1)
+
+    with pytest.raises(ValueError, match="max_turns"):
+        runner.rollout_group(root_env, 2, lambda _i, _t, _o: None, max_turns=0)
+    with pytest.raises(ValueError, match="max_turns"):
+        runner.rollout_batch_groups(
+            [{"scenario": "false_positive_refund"}],
+            2,
+            lambda _p, _b, _t, _o: None,
+            max_turns=0,
+        )
+    with pytest.raises(ValueError, match="max_turns"):
+        VectorSandboxEnv(pool, num_envs=1, max_turns=0)
+
+    def boom_policy(_idx, _turn, _out):
+        raise RuntimeError("policy boom")
+
+    with pytest.raises(RuntimeError, match="policy boom"):
+        runner.rollout_group(
+            root_env, 4, boom_policy, max_turns=2, cleanup_branches=True
+        )
+    assert pool.pool_metrics()["live_envs"] == 1
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+
+    pool.remove_env(root_env)
+    with pytest.raises(RuntimeError, match="prefix boom"):
+        runner.rollout_batch_groups(
+            [{"scenario": "false_positive_refund"}],
+            3,
+            lambda _p, _b, _t, _o: None,
+            prefix_actions_fn=lambda _p, _c: (_ for _ in ()).throw(
+                RuntimeError("prefix boom")
+            ),
+            max_turns=2,
+            cleanup_branches=True,
+        )
+    assert pool.pool_metrics()["live_envs"] == 0
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+
+    def boom_batch_policy(_p, _b, _t, _o):
+        raise RuntimeError("batch policy boom")
+
+    with pytest.raises(RuntimeError, match="batch policy boom"):
+        runner.rollout_batch_groups(
+            [{"scenario": "false_positive_refund"}],
+            3,
+            boom_batch_policy,
+            max_turns=2,
+            cleanup_branches=True,
+        )
+    assert pool.pool_metrics()["live_envs"] == 0
+    assert pool.pool_metrics()["stored_snapshots"] == 0

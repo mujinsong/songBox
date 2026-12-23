@@ -331,9 +331,70 @@ pub fn get_str(obj : Map[String, Json], key : String) -> String? {
 }
 
 ///|
+fn parse_exact_i64_repr(s : String) -> Int64? {
+  let bytes = @utf8.encode(s)
+  let n = bytes.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if bytes[i] == b'-' {
+    neg = true
+    i = i + 1
+  }
+  let dstart = i
+  let max_mag : UInt64 = if neg {
+    9223372036854775808UL
+  } else {
+    9223372036854775807UL
+  }
+  let max_div = max_mag / 10UL
+  let max_rem = max_mag % 10UL
+  let mut acc : UInt64 = 0UL
+  while i < n {
+    let c = bytes[i].to_int()
+    if c >= 48 && c <= 57 {
+      let d = (c - 48).to_uint64()
+      if acc > max_div || (acc == max_div && d > max_rem) {
+        return None
+      }
+      acc = acc * 10UL + d
+      i = i + 1
+    } else {
+      return None
+    }
+  }
+  if i == dstart || (i - dstart > 1 && bytes[dstart] == b'0') {
+    return None
+  }
+  if neg {
+    if acc == 9223372036854775808UL {
+      Some(-9223372036854775808L)
+    } else {
+      Some(-acc.reinterpret_as_int64())
+    }
+  } else {
+    Some(acc.reinterpret_as_int64())
+  }
+}
+
+///|
 pub fn get_i64(obj : Map[String, Json], key : String) -> Int64? {
   match obj.get(key) {
-    Some(Json::Number(n, ..)) => Some(n.to_int64())
+    Some(Json::Number(_, repr=Some(s))) => parse_exact_i64_repr(s)
+    Some(Json::Number(n, repr=None)) => {
+      if n.is_nan() || n.is_inf() || n < -9007199254740991.0 || n > 9007199254740991.0 {
+        None
+      } else {
+        let v = n.to_int64()
+        if v.to_double() == n {
+          Some(v)
+        } else {
+          None
+        }
+      }
+    }
     _ => None
   }
 }
@@ -844,7 +905,11 @@ pub fn EnvState::step(
           ignore(
             (effects.emit_outbox)(
               "compliance.escalated",
-              "{\"account_id\":\"\{acc.account_id}\",\"reason\":\"\{reason}\"}",
+              "{\"account_id\":" +
+              Json::string(acc.account_id).stringify() +
+              ",\"reason\":" +
+              Json::string(reason).stringify() +
+              "}",
             ),
           )
           ok_resp(
@@ -1196,6 +1261,9 @@ fn parse_i64_ascii(data : Bytes, start : Int32) -> (Int64, Int32)? {
     }
   }
   if i == dstart {
+    return None
+  }
+  if i - dstart > 1 && data[dstart] == b'0' {
     return None
   }
   Some((if neg { -acc } else { acc }, i))
@@ -1887,7 +1955,11 @@ pub fn EnvState::step_utf8(
           ignore(
             (effects.emit_outbox)(
               "compliance.escalated",
-              "{\"account_id\":\"\{acc.account_id}\",\"reason\":\"\{reason}\"}",
+              "{\"account_id\":" +
+              Json::string(acc.account_id).stringify() +
+              ",\"reason\":" +
+              Json::string(reason).stringify() +
+              "}",
             ),
           )
           finish_ok_utf8("escalate_to_compliance", now_ms, fn(buf) {
