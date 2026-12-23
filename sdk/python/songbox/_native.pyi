@@ -88,6 +88,14 @@ class NativeSandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> List[StepOutcome]: ...
+    def step_batch_same_action(
+        self,
+        env_ids: List[int],
+        action_json: str,
+        transactional: bool = True,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> List[StepOutcome]: ...
     def snapshot(self, env_id: int) -> int: ...
     def fork(
         self, snapshot_id: int, branch_seed_offset: Optional[int] = None

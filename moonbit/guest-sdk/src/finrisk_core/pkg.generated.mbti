@@ -104,6 +104,7 @@ pub(all) struct HostEffects {
   http_call : (String, String) -> Result[String, String]
   fs_write : (String, String) -> Bool
   emit_outbox : (String, String) -> Bool
+  emit_outbox_mem : ((Bytes, Int32, Int32) -> Bool)?
 }
 pub fn HostEffects::noop() -> Self
 

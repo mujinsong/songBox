@@ -470,7 +470,7 @@ impl HotWorker {
             let _ = g_handle.set(&mut self.store, g_val.to_val());
         }
         let data = self.store.data_mut();
-        data.host_ctx = snap.host_ctx.clone();
+        data.host_ctx.sync_from(&snap.host_ctx);
         data.bus_touched = false;
         self.pinned_env_id = Some(env_id);
         self.pinned_generation = generation;
@@ -559,7 +559,7 @@ impl HotWorker {
             }
             triplet_mut
                 .host_ctx
-                .clone_from(&self.store.data().host_ctx);
+                .sync_from(&self.store.data().host_ctx);
             if let Some(bytes) = canonical_guest_json {
                 let h = TripletSnapshot::compute_canonical_state_hash(bytes, &triplet_mut.host_ctx);
                 triplet_mut.canonical_state_hash = OnceLock::from(h);
@@ -692,7 +692,7 @@ impl HotWorker {
         }
         let data = self.store.data_mut();
         if data.bus_touched {
-            data.host_ctx = snap.host_ctx.clone();
+            data.host_ctx.sync_from(&snap.host_ctx);
             data.bus_touched = false;
         } else {
             data.host_ctx.logical_clock_ms = snap.host_ctx.logical_clock_ms;

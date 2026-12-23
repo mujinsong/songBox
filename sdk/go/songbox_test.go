@@ -39,20 +39,32 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 		t.Fatalf("CreateEnvs failed: %v %v", envs, err)
 	}
 
-	outs, err := pool.StepBatch(
+	outs, err := pool.StepBatchSameAction(
 		envs,
-		[]string{
-			`{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`,
-			`{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`,
-		},
+		`{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`,
 		true,
 		0,
 	)
 	if err != nil {
-		t.Fatalf("StepBatch failed: %v", err)
+		t.Fatalf("StepBatchSameAction failed: %v", err)
 	}
 	if outs[0].Status != 0 || outs[1].Status != 0 {
 		t.Fatalf("unexpected statuses: %+v", outs)
+	}
+	if emptyOuts, err := pool.StepBatchSameAction(nil, `{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`, true, 0); err != nil || len(emptyOuts) != 0 {
+		t.Fatalf("expected empty StepBatchSameAction result, got %+v err=%v", emptyOuts, err)
+	}
+	lkOuts, err := pool.StepBatch(
+		envs,
+		[]string{
+			`{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`,
+			`{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`,
+		},
+		true,
+		0,
+	)
+	if err != nil || lkOuts[0].Status != 0 || lkOuts[1].Status != 0 {
+		t.Fatalf("StepBatch lookup failed: %v %+v", err, lkOuts)
 	}
 
 	// Fork & verify ComplianceDFA pruning on illegal branch.

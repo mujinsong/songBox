@@ -535,3 +535,85 @@ test "exec_step_mem_single_pass_matches_reference" {
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "sdk_json_scanners_and_zero_heap_outbox_parity" {
+  let in_buf = FixedArray::make(1024, b'\x00')
+  let in_ptr = @sdk.fixed_bytes_ptr(in_buf)
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+
+  let lit = b"  \"abc\" -4200 true"
+  let lit_len = @sdk.write_bytes_to_mem(in_ptr, lit)
+  let end = in_ptr + lit_len
+  let p0 = @sdk.json_skip_ws_mem(in_ptr, end)
+  assert_eq(p0, in_ptr + 2)
+  let q_end = @sdk.json_scan_quoted_end_mem(p0, end)
+  assert_eq(q_end, p0 + 4)
+  let p1 = @sdk.json_skip_ws_mem(q_end + 1, end)
+  let n_end = @sdk.json_scan_i64_end_mem(p1, end)
+  assert_true(n_end > p1)
+  assert_eq(@sdk.json_decode_i64_mem(p1, n_end), -4200L)
+  let p2 = @sdk.json_skip_ws_mem(n_end, end)
+  assert_true(@sdk.json_match_lit_mem(p2, end, b"true"))
+  assert_false(@sdk.json_match_lit_mem(p2, end, b"false"))
+
+  let logs_mem : Array[(String, String)] = []
+  let logs_ref : Array[(String, String)] = []
+  let fx_mem : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok("{}") },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(t, d) {
+      logs_mem.push((t, d))
+      true
+    },
+    emit_outbox_mem: Some(fn(t, ptr, len) {
+      logs_mem.push((@utf8.decode_lossy(t[:]), @sdk.read_utf8(ptr, len)))
+      true
+    }),
+  }
+  let fx_ref : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok("{}") },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(t, d) {
+      logs_ref.push((t, d))
+      true
+    },
+    emit_outbox_mem: None,
+  }
+
+  let env_a = @finrisk_core.EnvState::init_scenario("high_risk_aml")
+  let env_b = @finrisk_core.EnvState::init_scenario("high_risk_aml")
+  let seq : Array[Bytes] = [
+    b"{\"action\":\"verify_kyc\",\"args\":{\"user_id\":\"USR-1001\",\"kyc_pin\":\"4829\"}}",
+    b"{\"action\":\"run_aml_risk_scan\",\"args\":{\"account_id\":\"ACC-1001\"}}",
+    b"{\"action\":\"escalate_to_compliance\",\"args\":{\"account_id\":\"ACC-1001\",\"reason\":\"high_aml\"}}",
+    b"{\"action\":\"submit_resolution\",\"args\":{\"account_id\":\"ACC-1001\",\"claimed_unfrozen\":false,\"claimed_refund_cents\":0,\"claimed_escalated\":true,\"summary\":\"escalated\"}}",
+  ]
+  for raw in seq {
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    let (s1, n1, p1) = env_a.exec_step_mem(in_ptr, n, out_ptr, 8192, 5000L, 0UL, fx_mem)
+    match @finrisk_core.parse_action(@utf8.decode_lossy(raw[:])) {
+      Ok(act) => {
+        let (s2, j2, p2) = env_b.step(act, 5000L, 0UL, fx_ref)
+        assert_eq(s1, s2)
+        assert_eq(p1, p2)
+        assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, n1)[:])), j2)
+      }
+      Err(e) => fail("unexpected parse err: " + e)
+    }
+  }
+  assert_eq(logs_mem.length(), logs_ref.length())
+  for i = 0; i < logs_mem.length(); i = i + 1 {
+    let (t1, d1) = logs_mem[i]
+    let (t2, d2) = logs_ref[i]
+    assert_eq(t1, t2)
+    assert_eq(@json.parse(d1), @json.parse(d2))
+  }
+  // Ensure `finalize_out_after_scratch` left no trailing scratch bytes beyond response JSON.
+  assert_eq(env_a.encode_canonical_bytes(), env_b.encode_canonical_bytes())
+
+  // Keep raw backing buffers alive across all linear-memory pointer operations under Perceus RC.
+  assert_eq(in_buf.length(), 1024)
+  assert_eq(out_buf.length(), 8192)
+}

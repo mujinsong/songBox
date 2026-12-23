@@ -138,6 +138,24 @@ class SandboxPool:
             id_list, actions, transactional, fuel_budget, epoch_deadline_ms
         )
 
+    def step_batch_same_action(
+        self,
+        env_ids: Sequence[int],
+        action: str | Dict[str, Any],
+        *,
+        transactional: bool = True,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> List[StepOutcome]:
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
+        return self._inner.step_batch_same_action(
+            id_list,
+            self._encode_action(action),
+            transactional,
+            fuel_budget,
+            epoch_deadline_ms,
+        )
+
     def snapshot(self, env_id: int) -> int:
         return int(self._inner.snapshot(int(env_id)))
 

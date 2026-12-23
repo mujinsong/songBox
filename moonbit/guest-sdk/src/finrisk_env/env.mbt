@@ -6,12 +6,11 @@
 let env_ref : Ref[@finrisk_core.EnvState?] = Ref(None)
 
 ///|
-fn live_effects() -> @finrisk_core.HostEffects {
-  {
-    http_call: @host_bus.http_call_semantic,
-    fs_write: @host_bus.fs_write_string,
-    emit_outbox: @host_bus.emit_outbox,
-  }
+let live_fx : @finrisk_core.HostEffects = {
+  http_call: @host_bus.http_call_semantic,
+  fs_write: @host_bus.fs_write_string,
+  emit_outbox: @host_bus.emit_outbox,
+  emit_outbox_mem: Some(@host_bus.emit_outbox_mem),
 }
 
 ///|
@@ -103,7 +102,7 @@ pub fn guest_step(ptr : Int32, len : Int32) -> Int32 {
     @sdk.OUT_BUF_CAP,
     now,
     rnd,
-    live_effects(),
+    live_fx,
   )
   @sdk.commit_mmio_output(status, out_len, prune_branch=prune)
 }

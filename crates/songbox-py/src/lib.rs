@@ -294,6 +294,65 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
+        // Fast path for homogeneous `[act] * N` / `(act,) * N` broadcasts: scan pointers only
+        // and pass a single `&str` without allocating `spans` or `act_refs`.
+        if let Ok(py_list) = actions.downcast::<PyList>() {
+            let len = py_list.len();
+            if len > 0 {
+                if let Ok(first_str) = py_list.get_item(0)?.downcast::<PyString>() {
+                    let first_ptr = first_str.as_ptr();
+                    let all_same = py_list.iter().skip(1).all(|item| item.as_ptr() == first_ptr);
+                    if all_same {
+                        if len != env_ids.len() {
+                            return Err(py_err("env_ids and actions lengths must match"));
+                        }
+                        let single_act = first_str.to_cow()?.into_owned();
+                        let res = py
+                            .allow_threads(|| {
+                                self.inner.step_batch_same_action(
+                                    &env_ids,
+                                    &single_act,
+                                    transactional,
+                                    fuel_budget,
+                                    epoch_deadline_ms,
+                                )
+                            })
+                            .map_err(py_err)?;
+                        return Ok(res.into_iter().map(PyStepOutcome::from).collect());
+                    }
+                }
+            }
+        } else if let Ok(py_tuple) = actions.downcast::<PyTuple>() {
+            let len = py_tuple.len();
+            if len > 0 {
+                if let Ok(first_str) = py_tuple.get_item(0)?.downcast::<PyString>() {
+                    let first_ptr = first_str.as_ptr();
+                    let all_same = py_tuple
+                        .iter()
+                        .skip(1)
+                        .all(|item| item.as_ptr() == first_ptr);
+                    if all_same {
+                        if len != env_ids.len() {
+                            return Err(py_err("env_ids and actions lengths must match"));
+                        }
+                        let single_act = first_str.to_cow()?.into_owned();
+                        let res = py
+                            .allow_threads(|| {
+                                self.inner.step_batch_same_action(
+                                    &env_ids,
+                                    &single_act,
+                                    transactional,
+                                    fuel_budget,
+                                    epoch_deadline_ms,
+                                )
+                            })
+                            .map_err(py_err)?;
+                        return Ok(res.into_iter().map(PyStepOutcome::from).collect());
+                    }
+                }
+            }
+        }
+
         // Pack all distinct action strings into one contiguous arena buffer to eliminate
         // per-element `Arc<str>` allocations and atomic refcount traffic on large batches.
         let mut arena = String::with_capacity(env_ids.len().min(64) * 64);
@@ -358,6 +417,31 @@ impl PySandboxPool {
                 self.inner.step_batch(
                     &env_ids,
                     &act_refs,
+                    transactional,
+                    fuel_budget,
+                    epoch_deadline_ms,
+                )
+            })
+            .map_err(py_err)?;
+        Ok(res.into_iter().map(PyStepOutcome::from).collect())
+    }
+
+    #[pyo3(signature = (env_ids, action_json, transactional = true, fuel_budget = None, epoch_deadline_ms = None))]
+    fn step_batch_same_action(
+        &self,
+        py: Python<'_>,
+        env_ids: Vec<u64>,
+        action_json: &str,
+        transactional: bool,
+        fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
+    ) -> PyResult<Vec<PyStepOutcome>> {
+        let act = action_json.to_string();
+        let res = py
+            .allow_threads(|| {
+                self.inner.step_batch_same_action(
+                    &env_ids,
+                    &act,
                     transactional,
                     fuel_budget,
                     epoch_deadline_ms,

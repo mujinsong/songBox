@@ -128,3 +128,22 @@ pub fn emit_outbox(topic : String, payload_json : String) -> Bool {
   }
   host_emit_effect(@sdk.BUS_REQ_BASE, t_end - @sdk.BUS_REQ_BASE, t_end, d_end - t_end) == 0
 }
+
+///|
+/// Zero-heap direct linear-memory outbox emitter reading payload bytes straight from
+/// `[payload_ptr .. payload_ptr + payload_len]` and copying only the topic literal into `BUS_REQ_BASE`.
+pub fn emit_outbox_mem(
+  topic : Bytes,
+  payload_ptr : Int32,
+  payload_len : Int32,
+) -> Bool {
+  if topic.length() > @sdk.BUS_REQ_CAP || payload_len < 0 {
+    return false
+  }
+  let t_len = @sdk.write_bytes_prefix_to_mem(
+    @sdk.BUS_REQ_BASE,
+    topic,
+    @sdk.BUS_REQ_CAP,
+  )
+  host_emit_effect(@sdk.BUS_REQ_BASE, t_len, payload_ptr, payload_len) == 0
+}

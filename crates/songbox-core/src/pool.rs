@@ -18,7 +18,47 @@ use wasmtime::{Engine, Linker, Module};
 
 const ENV_SHARDS: usize = 64;
 const SNAP_SHARDS: usize = 16;
-const PAR_BATCH_THRESHOLD: usize = 4;
+const PAR_RESET_THRESHOLD: usize = 4;
+const PAR_STEP_THRESHOLD: usize = 16;
+
+#[inline]
+fn par_step_threshold(threads: usize) -> usize {
+    (threads * 8).max(PAR_STEP_THRESHOLD)
+}
+
+trait BatchActions: Sync {
+    fn len(&self) -> usize;
+    fn get(&self, idx: usize) -> &str;
+}
+
+impl<S: AsRef<str> + Sync> BatchActions for &[S] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[S]>::len(self)
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &str {
+        self[idx].as_ref()
+    }
+}
+
+struct SameAction<'a> {
+    action: &'a str,
+    count: usize,
+}
+
+impl BatchActions for SameAction<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn get(&self, _idx: usize) -> &str {
+        self.action
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolConfig {
@@ -469,7 +509,7 @@ impl SandboxPool {
             return Ok(vec![self.reset_one(env_id, seed, cfg_json, &stubs, eager)?]);
         }
         let threads = self.rayon_pool.current_num_threads();
-        if env_ids.len() < PAR_BATCH_THRESHOLD || threads <= 1 {
+        if env_ids.len() < PAR_RESET_THRESHOLD || threads <= 1 {
             return env_ids
                 .iter()
                 .enumerate()
@@ -588,6 +628,44 @@ impl SandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> Result<Vec<StepOutcome>> {
+        self.step_batch_impl(
+            env_ids,
+            &actions,
+            transactional,
+            fuel_budget,
+            epoch_deadline_ms,
+        )
+    }
+
+    pub fn step_batch_same_action(
+        &self,
+        env_ids: &[u64],
+        action_json: &str,
+        transactional: bool,
+        fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
+    ) -> Result<Vec<StepOutcome>> {
+        let same = SameAction {
+            action: action_json,
+            count: env_ids.len(),
+        };
+        self.step_batch_impl(
+            env_ids,
+            &same,
+            transactional,
+            fuel_budget,
+            epoch_deadline_ms,
+        )
+    }
+
+    fn step_batch_impl<A: BatchActions>(
+        &self,
+        env_ids: &[u64],
+        actions: &A,
+        transactional: bool,
+        fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
+    ) -> Result<Vec<StepOutcome>> {
         if env_ids.len() != actions.len() {
             return Err(SongBoxError::InvalidArgument(
                 "env_ids and actions lengths must match".into(),
@@ -599,40 +677,78 @@ impl SandboxPool {
         self.telemetry.record_batch();
         let record_traj = self.telemetry.record_trajectories_enabled();
         let threads = self.rayon_pool.current_num_threads();
-        let pairs: Vec<(StepOutcome, bool)> =
-            if env_ids.len() < PAR_BATCH_THRESHOLD || threads <= 1 {
-                let mut out = Vec::with_capacity(env_ids.len());
-                for (&env_id, action_json) in env_ids.iter().zip(actions.iter()) {
-                    out.push(self.exec_step_inner(
-                        env_id,
-                        action_json.as_ref(),
-                        transactional,
-                        fuel_budget,
-                        epoch_deadline_ms,
-                        record_traj,
-                    )?);
-                }
-                out
-            } else {
-                let min_len = (env_ids.len() / (threads * 4)).max(2);
-                self.rayon_pool.install(|| {
-                    env_ids
-                        .par_iter()
-                        .zip(actions.par_iter())
-                        .with_min_len(min_len)
-                        .map(|(&env_id, action_json)| {
-                            self.exec_step_inner(
+        let n = env_ids.len();
+        let par_thresh = par_step_threshold(threads);
+        let sticky_thresh = self.workers.slots.len() * 2;
+        let pairs: Vec<(StepOutcome, bool)> = if n < par_thresh || threads <= 1 {
+            let mut out = Vec::with_capacity(n);
+            for (i, &env_id) in env_ids.iter().enumerate() {
+                out.push(self.exec_step_inner(
+                    env_id,
+                    actions.get(i),
+                    transactional,
+                    fuel_budget,
+                    epoch_deadline_ms,
+                    record_traj,
+                )?);
+            }
+            out
+        } else if n <= sticky_thresh {
+            let min_len = (n / (threads * 4)).max(2);
+            self.rayon_pool.install(|| {
+                (0..n)
+                    .into_par_iter()
+                    .with_min_len(min_len)
+                    .map(|i| {
+                        self.exec_step_inner(
+                            env_ids[i],
+                            actions.get(i),
+                            transactional,
+                            fuel_budget,
+                            epoch_deadline_ms,
+                            record_traj,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            // Chunk-sticky worker leasing: each Rayon chunk holds one HotWorker slot across
+            // its slice of rotating envs to eliminate per-step CAS/Mutex churn and keep L1d hot.
+            let fuel = fuel_budget.unwrap_or(self.config.default_fuel_budget);
+            let epoch_ms = epoch_deadline_ms.unwrap_or(self.config.default_epoch_deadline_ms);
+            let eager = self.config.eager_state_hash;
+            let chunk_len = (n / (threads * 4)).clamp(8, 256);
+            let chunks: Vec<Vec<(StepOutcome, bool)>> = self.rayon_pool.install(|| {
+                env_ids
+                    .par_chunks(chunk_len)
+                    .enumerate()
+                    .map(|(chunk_idx, slice)| {
+                        let base = chunk_idx * chunk_len;
+                        let lease = self.workers.acquire(0);
+                        let mut w = lease.worker();
+                        let mut local = Vec::with_capacity(slice.len());
+                        for (off, &env_id) in slice.iter().enumerate() {
+                            local.push(self.exec_step_on_worker(
+                                &mut w,
                                 env_id,
-                                action_json.as_ref(),
+                                actions.get(base + off),
                                 transactional,
-                                fuel_budget,
-                                epoch_deadline_ms,
+                                fuel,
+                                epoch_ms,
+                                eager,
                                 record_traj,
-                            )
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })?
-            };
+                            )?);
+                        }
+                        Ok(local)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            let mut out = Vec::with_capacity(n);
+            for chunk in chunks {
+                out.extend(chunk);
+            }
+            out
+        };
 
         if !record_traj {
             let mut fuel = 0u64;
@@ -702,6 +818,35 @@ impl SandboxPool {
         epoch_deadline_ms: Option<u64>,
         inline_telemetry: bool,
     ) -> Result<(StepOutcome, bool)> {
+        let fuel = fuel_budget.unwrap_or(self.config.default_fuel_budget);
+        let epoch_ms = epoch_deadline_ms.unwrap_or(self.config.default_epoch_deadline_ms);
+        let eager = self.config.eager_state_hash;
+        let lease = self.workers.acquire(env_id);
+        let mut w = lease.worker();
+        self.exec_step_on_worker(
+            &mut w,
+            env_id,
+            action_json,
+            transactional,
+            fuel,
+            epoch_ms,
+            eager,
+            inline_telemetry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_step_on_worker(
+        &self,
+        w: &mut HotWorker,
+        env_id: u64,
+        action_json: &str,
+        transactional: bool,
+        fuel: u64,
+        epoch_ms: u64,
+        eager: bool,
+        inline_telemetry: bool,
+    ) -> Result<(StepOutcome, bool)> {
         let t0 = Instant::now();
         let env_arc = self.get_env_arc(env_id)?;
         let (mut prev_snap, prev_gen, prev_step_idx) = {
@@ -714,12 +859,7 @@ impl SandboxPool {
         } else {
             String::new()
         };
-        let fuel = fuel_budget.unwrap_or(self.config.default_fuel_budget);
-        let epoch_ms = epoch_deadline_ms.unwrap_or(self.config.default_epoch_deadline_ms);
-        let eager = self.config.eager_state_hash;
 
-        let lease = self.workers.acquire(env_id);
-        let mut w = lease.worker();
         let worker_hit = w.pinned_env_id == Some(env_id) && w.pinned_generation == prev_gen;
         if worker_hit {
             if inline_telemetry {
@@ -964,11 +1104,13 @@ impl SandboxPool {
         if let Some(idx) = first_miss {
             let rest = &env_ids[idx..];
             let threads = self.rayon_pool.current_num_threads();
-            if rest.len() < PAR_BATCH_THRESHOLD || threads <= 1 {
+            let par_thresh = par_step_threshold(threads);
+            let sticky_thresh = self.workers.slots.len() * 2;
+            if rest.len() < par_thresh || threads <= 1 {
                 for &id in rest {
                     out.push(self.state_hash_hex(id)?);
                 }
-            } else {
+            } else if rest.len() <= sticky_thresh {
                 let min_len = (rest.len() / (threads * 4)).max(2);
                 let computed: Vec<String> = self
                     .rayon_pool
@@ -979,6 +1121,48 @@ impl SandboxPool {
                             .collect::<Result<Vec<String>>>()
                     })?;
                 out.extend(computed);
+            } else {
+                let chunk_len = (rest.len() / (threads * 4)).clamp(8, 256);
+                let chunks: Vec<Vec<String>> = self.rayon_pool.install(|| {
+                    rest.par_chunks(chunk_len)
+                        .map(|slice| {
+                            let lease = self.workers.acquire(0);
+                            let mut w = lease.worker();
+                            let mut local = Vec::with_capacity(slice.len());
+                            for &id in slice {
+                                let env_arc = self.get_env_arc(id)?;
+                                let (snap, gen) = {
+                                    let env = env_arc.lock();
+                                    (Arc::clone(&env.state), env.generation)
+                                };
+                                if let Some(h) = snap.canonical_state_hash.get() {
+                                    local.push(hex_hash(h));
+                                    continue;
+                                }
+                                let canon_bytes = if w.pinned_env_id == Some(id)
+                                    && w.pinned_generation == gen
+                                {
+                                    self.telemetry.record_worker_hit();
+                                    w.compute_canonical_and_repin(id, gen, &snap)
+                                } else {
+                                    self.telemetry.record_worker_miss();
+                                    w.restore_triplet(id, gen, &snap)?;
+                                    w.compute_canonical_guest_state()
+                                };
+                                let hash = TripletSnapshot::compute_canonical_state_hash(
+                                    &canon_bytes,
+                                    &snap.host_ctx,
+                                );
+                                let _ = snap.canonical_state_hash.set(hash);
+                                local.push(hex_hash(&hash));
+                            }
+                            Ok(local)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                for chunk in chunks {
+                    out.extend(chunk);
+                }
             }
         }
         Ok(out)
@@ -1049,18 +1233,100 @@ impl SandboxPool {
             return Ok(Vec::new());
         }
         let threads = self.rayon_pool.current_num_threads();
-        if env_ids.len() < PAR_BATCH_THRESHOLD || threads <= 1 {
+        let par_thresh = par_step_threshold(threads);
+        let sticky_thresh = self.workers.slots.len() * 2;
+        if env_ids.len() < par_thresh || threads <= 1 {
             return env_ids.iter().map(|&id| self.evaluate(id)).collect();
         }
-        let min_len = (env_ids.len() / (threads * 4)).max(2);
-        let results: Vec<Result<EvalOutcome>> = self.rayon_pool.install(|| {
+        if env_ids.len() <= sticky_thresh {
+            let min_len = (env_ids.len() / (threads * 4)).max(2);
+            let results: Vec<Result<EvalOutcome>> = self.rayon_pool.install(|| {
+                env_ids
+                    .par_iter()
+                    .with_min_len(min_len)
+                    .map(|&id| self.evaluate(id))
+                    .collect()
+            });
+            return results.into_iter().collect();
+        }
+        let chunk_len = (env_ids.len() / (threads * 4)).clamp(8, 256);
+        let chunks: Vec<Vec<EvalOutcome>> = self.rayon_pool.install(|| {
             env_ids
-                .par_iter()
-                .with_min_len(min_len)
-                .map(|&id| self.evaluate(id))
-                .collect()
-        });
-        results.into_iter().collect()
+                .par_chunks(chunk_len)
+                .map(|slice| {
+                    let lease = self.workers.acquire(0);
+                    let mut w = lease.worker();
+                    let mut local = Vec::with_capacity(slice.len());
+                    for &env_id in slice {
+                        let t0 = Instant::now();
+                        let env_arc = self.get_env_arc(env_id)?;
+                        let (snap, gen) = {
+                            let env = env_arc.lock();
+                            (Arc::clone(&env.state), env.generation)
+                        };
+                        let cached_hash = snap.canonical_state_hash.get().copied();
+                        let exec = if w.pinned_env_id == Some(env_id)
+                            && w.pinned_generation == gen
+                        {
+                            self.telemetry.record_worker_hit();
+                            w.call_verify_and_repin(
+                                env_id,
+                                gen,
+                                &snap,
+                                self.config.default_fuel_budget,
+                                self.config.default_epoch_deadline_ms,
+                                cached_hash.is_none(),
+                            )?
+                        } else {
+                            self.telemetry.record_worker_miss();
+                            w.restore_triplet(env_id, gen, &snap)?;
+                            w.call_verify(
+                                self.config.default_fuel_budget,
+                                self.config.default_epoch_deadline_ms,
+                                cached_hash.is_none(),
+                            )?
+                        };
+                        let state_hash_hex = if let Some(h) = cached_hash {
+                            hex_hash(&h)
+                        } else if let Some(ref canon) = exec.canonical_guest_json {
+                            let h = TripletSnapshot::compute_canonical_state_hash(
+                                canon,
+                                &snap.host_ctx,
+                            );
+                            let _ = snap.canonical_state_hash.set(h);
+                            hex_hash(&h)
+                        } else {
+                            let canon = w.compute_canonical_guest_state();
+                            let h = TripletSnapshot::compute_canonical_state_hash(
+                                &canon,
+                                &snap.host_ctx,
+                            );
+                            let _ = snap.canonical_state_hash.set(h);
+                            hex_hash(&h)
+                        };
+                        self.telemetry.record_verify();
+                        let (score, hard_gate_passed) =
+                            extract_eval_score_and_gate(&exec.response_json, exec.status);
+                        local.push(EvalOutcome {
+                            env_id,
+                            status: exec.status,
+                            report_json: exec.response_json,
+                            fuel_consumed: exec.fuel_consumed,
+                            latency_us: t0.elapsed().as_micros() as u64,
+                            state_hash_hex,
+                            score,
+                            hard_gate_passed,
+                        });
+                    }
+                    Ok(local)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut out = Vec::with_capacity(env_ids.len());
+        for chunk in chunks {
+            out.extend(chunk);
+        }
+        Ok(out)
     }
 
     pub fn read_memfs(&self, env_id: u64, path: &str) -> Result<Option<Vec<u8>>> {

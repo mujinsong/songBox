@@ -161,6 +161,33 @@ impl HostCtx {
         self.logical_clock_ms = self.logical_clock_ms.saturating_add(self.clock_step_delta_ms);
     }
 
+    /// Synchronizes `self` from `src` while avoiding cross-core atomic `Arc` refcount
+    /// traffic for shared immutable singletons (`memfs`, `http_stubs`, `policy`) and
+    /// preserving `outbox` buffer capacity when empty or identical.
+    #[inline]
+    pub fn sync_from(&mut self, src: &HostCtx) {
+        self.logical_clock_ms = src.logical_clock_ms;
+        self.clock_step_delta_ms = src.clock_step_delta_ms;
+        self.rng_seed = src.rng_seed;
+        self.rng = src.rng.clone();
+        self.memfs_bytes = src.memfs_bytes;
+        self.committed_outbox_cursor = src.committed_outbox_cursor;
+        if !Arc::ptr_eq(&self.memfs, &src.memfs) {
+            self.memfs = Arc::clone(&src.memfs);
+        }
+        if !Arc::ptr_eq(&self.http_stubs, &src.http_stubs) {
+            self.http_stubs = Arc::clone(&src.http_stubs);
+        }
+        if !Arc::ptr_eq(&self.policy, &src.policy) {
+            self.policy = Arc::clone(&src.policy);
+        }
+        if src.outbox.is_empty() {
+            self.outbox.clear();
+        } else if self.outbox != src.outbox {
+            self.outbox.clone_from(&src.outbox);
+        }
+    }
+
     pub fn next_random_u64(&mut self) -> u64 {
         self.rng.next_u64()
     }

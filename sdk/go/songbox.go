@@ -231,6 +231,35 @@ func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, 
 	return out, nil
 }
 
+// StepBatchSameAction broadcasts one action JSON across raw uint64 envIDs without marshaling ID/action arrays.
+func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transactional bool, fuelBudget uint64) ([]StepOutcome, error) {
+	if len(envIDs) == 0 {
+		return []StepOutcome{}, nil
+	}
+	cAct := C.CString(actionJSON)
+	defer C.free(unsafe.Pointer(cAct))
+	tx := C.int32_t(0)
+	if transactional {
+		tx = 1
+	}
+	raw := C.songbox_step_batch_same_action(
+		p.ptr,
+		(*C.uint64_t)(unsafe.Pointer(&envIDs[0])),
+		C.size_t(len(envIDs)),
+		cAct,
+		tx,
+		C.uint64_t(fuelBudget),
+	)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []StepOutcome
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // StepTransactional runs a single step with automatic microsecond rollback on trap.
 func (p *Pool) StepTransactional(envID uint64, actionJSON string, fuelBudget uint64) (StepOutcome, error) {
 	cAct := C.CString(actionJSON)

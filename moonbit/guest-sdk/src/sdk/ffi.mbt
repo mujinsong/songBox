@@ -547,3 +547,91 @@ pub fn read_utf8(addr : Int32, len : Int32) -> String {
   let bytes = read_bytes_from_mem(addr, len)
   @utf8.decode_lossy(bytes[:])
 }
+
+///|
+/// Reusable zero-heap linear-memory JSON scanner primitives for Guest SDK routers.
+pub fn json_is_ws(c : Int32) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13
+}
+
+///|
+pub fn json_skip_ws_mem(pos : Int32, end : Int32) -> Int32 {
+  let mut i = pos
+  while i < end && json_is_ws(mem_load8_u(i)) {
+    i = i + 1
+  }
+  i
+}
+
+///|
+pub fn json_match_lit_mem(pos : Int32, end : Int32, lit : Bytes) -> Bool {
+  let ln = lit.length()
+  if pos + ln > end {
+    return false
+  }
+  mem_eq_bytes(pos, ln, lit)
+}
+
+///|
+pub fn json_scan_quoted_end_mem(pos : Int32, end : Int32) -> Int32 {
+  if pos >= end || mem_load8_u(pos) != 34 {
+    return -1
+  }
+  let mut i = pos + 1
+  while i < end {
+    let c = mem_load8_u(i)
+    if c == 34 {
+      return i
+    }
+    if c < 0x20 || c >= 0x80 || c == 0x5C {
+      return -1
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+pub fn json_scan_i64_end_mem(pos : Int32, end : Int32) -> Int32 {
+  let mut i = pos
+  if i < end && mem_load8_u(i) == 45 {
+    i = i + 1
+  }
+  let dstart = i
+  let mut acc = 0L
+  while i < end {
+    let c = mem_load8_u(i)
+    if c >= 48 && c <= 57 {
+      if acc > 900000000000000000L {
+        return -1
+      }
+      acc = acc * 10L + (c - 48).to_int64()
+      i = i + 1
+    } else if c == 46 || c == 101 || c == 69 {
+      return -1
+    } else {
+      break
+    }
+  }
+  if i == dstart {
+    return -1
+  }
+  i
+}
+
+///|
+pub fn json_decode_i64_mem(pos : Int32, num_end : Int32) -> Int64 {
+  let mut i = pos
+  let mut neg = false
+  if i < num_end && mem_load8_u(i) == 45 {
+    neg = true
+    i = i + 1
+  }
+  let mut acc = 0L
+  while i < num_end {
+    let c = mem_load8_u(i)
+    acc = acc * 10L + (c - 48).to_int64()
+    i = i + 1
+  }
+  if neg { -acc } else { acc }
+}

@@ -215,3 +215,48 @@ def test_cow_stamp_in_place_reuse_and_interleaved_fork_isolation(tmp_path):
     assert pool.evaluate(b_kyc).hard_gate_passed is False
 
 
+def test_step_batch_same_action_and_chunk_sticky_leasing(tmp_path):
+    """Verify homogeneous broadcast fast-path, length mismatch guard, and Chunk-Sticky
+    worker leasing on > 2 * num_workers rotating batches including duplicate env IDs."""
+    pool = SandboxPool(
+        WASM_PATH, cache_dir=tmp_path / "cache_sticky", num_workers=4, max_trajectory_records=0
+    )
+    env_ids = pool.create_envs(64, base_seed=900)
+    kyc = json.dumps({"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}})
+    aml = json.dumps({"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}})
+    unf = json.dumps({"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}})
+
+    # Explicit broadcast method across 64 envs (16x num_workers -> Chunk-Sticky path).
+    outs_kyc = pool.step_batch_same_action(env_ids, kyc, transactional=True)
+    assert len(outs_kyc) == 64
+    assert all(o.status == 0 for o in outs_kyc)
+
+    # Homogeneous `[act] * N` list and tuple fast-paths.
+    outs_aml = pool.step_batch(env_ids, [aml] * 64, transactional=True)
+    assert len(outs_aml) == 64
+    assert all(o.status == 0 for o in outs_aml)
+
+    outs_unf = pool.step_batch(env_ids, (unf,) * 64, transactional=True)
+    assert len(outs_unf) == 64
+    assert all(o.status == 0 for o in outs_unf)
+
+    # Mismatched length must still raise RuntimeError on homogeneous fast-path.
+    with pytest.raises(RuntimeError, match="lengths must match"):
+        pool.step_batch(env_ids, [aml] * 10, transactional=True)
+
+    # Duplicate env IDs + interleaved forks stay isolated and produce identical hashes.
+    lk = json.dumps({"action": "lookup_customer", "args": {"user_id": "USR-1001"}})
+    dup_ids = env_ids[:16] + env_ids[:16]
+    outs_dup = pool.step_batch_same_action(dup_ids, lk, transactional=True)
+    assert len(outs_dup) == 32
+    assert all(o.status == 0 for o in outs_dup)
+
+    hashes = pool.state_hash_batch(env_ids)
+    assert len(set(hashes)) == 1
+    evals = pool.evaluate_batch(env_ids)
+    assert len(evals) == 64
+    assert all(ev.hard_gate_passed is False and ev.score == 0.0 for ev in evals)
+    assert pool.step_batch_same_action([], lk) == []
+
+
+

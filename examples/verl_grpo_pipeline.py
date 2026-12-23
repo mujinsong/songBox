@@ -106,10 +106,7 @@ def main() -> None:
                             return ACT_REQ_OTP
                         if turn == 3:
                             code = last_out.response["data"]["otp_code"]
-                            return {
-                                "action": "verify_otp_challenge",
-                                "args": {"account_id": "ACC-1001", "otp_code": code},
-                            }
+                            return f'{{"action":"verify_otp_challenge","args":{{"account_id":"ACC-1001","otp_code":"{code}"}}}}'
                         if turn == 4:
                             return ACT_REFUND
                         if turn == 5:

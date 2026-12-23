@@ -262,6 +262,53 @@ pub unsafe extern "C" fn songbox_step_batch(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_step_batch_same_action(
+    pool: *mut SongBoxPool,
+    env_ids: *const u64,
+    count: usize,
+    action_json: *const c_char,
+    transactional: i32,
+    fuel_budget: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let ids: &[u64] = if count == 0 {
+            &[]
+        } else {
+            if env_ids.is_null() {
+                return Err("null env_ids pointer for non-zero count".to_string());
+            }
+            std::slice::from_raw_parts(env_ids, count)
+        };
+        let action = read_c_str(action_json, "action_json")?;
+        let fuel = if fuel_budget == 0 {
+            None
+        } else {
+            Some(fuel_budget)
+        };
+        let out = (*pool)
+            .0
+            .step_batch_same_action(ids, action, transactional != 0, fuel, None)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_step_batch_same_action");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_step_transactional(
     pool: *mut SongBoxPool,
     env_id: u64,

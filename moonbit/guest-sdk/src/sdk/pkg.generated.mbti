@@ -75,6 +75,18 @@ pub fn format_compact_error_utf8(String, String, String) -> Bytes
 
 pub fn i64_to_decimal_string(Int64) -> String
 
+pub fn json_decode_i64_mem(Int32, Int32) -> Int64
+
+pub fn json_is_ws(Int32) -> Bool
+
+pub fn json_match_lit_mem(Int32, Int32, Bytes) -> Bool
+
+pub fn json_scan_i64_end_mem(Int32, Int32) -> Int32
+
+pub fn json_scan_quoted_end_mem(Int32, Int32) -> Int32
+
+pub fn json_skip_ws_mem(Int32, Int32) -> Int32
+
 pub fn mem_copy_from_bytes(Int32, Bytes, Int32) -> Unit
 
 pub fn mem_copy_from_string_utf16le(Int32, String, Int32) -> Unit
