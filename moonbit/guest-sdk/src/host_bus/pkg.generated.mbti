@@ -8,7 +8,11 @@ pub fn emit_outbox_mem(Bytes, Int32, Int32) -> Bool
 
 pub fn fs_read_string(String) -> String?
 
+pub fn fs_write_mem(String, Int32, Int32) -> Bool
+
 pub fn fs_write_string(String, String) -> Bool
+
+pub fn http_call_mem(String, Int32, Int32) -> (Int32, Int32)
 
 pub fn http_call_semantic(String, String) -> Result[String, String]
 

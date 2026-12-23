@@ -58,6 +58,8 @@ pub(all) struct HostEffects {
   fs_write : (String, String) -> Bool
   emit_outbox : (String, String) -> Bool
   emit_outbox_mem : ((Bytes, Int32, Int32) -> Bool)?
+  http_call_mem : ((String, Int32, Int32) -> (Int32, Int32))?
+  fs_write_mem : ((String, Int32, Int32) -> Bool)?
 }
 
 ///|
@@ -67,6 +69,8 @@ pub fn HostEffects::noop() -> HostEffects {
     fs_write: fn(_p, _d) { true },
     emit_outbox: fn(_t, _d) { true },
     emit_outbox_mem: None,
+    http_call_mem: None,
+    fs_write_mem: None,
   }
 }
 
@@ -1821,9 +1825,152 @@ fn domain_err_utf8(
   (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(code, tool, hint), false)
 }
 
+fn skip_ws_str(s : String, start : Int32, n : Int32) -> Int32 {
+  let mut i = start
+  while i < n && @sdk.json_is_ws(s.at(i).to_int()) {
+    i = i + 1
+  }
+  i
+}
+
 ///|
-/// Zero-JSON-AST direct UTF-8 step entrypoint (delegates only `GetAccountRiskDetail`
-/// to `step` so arbitrary stub JSON parsing remains identical).
+fn scan_flat_ascii_quoted_str(s : String, start : Int32, n : Int32) -> Int32 {
+  if start >= n || s.at(start).to_int() != 34 {
+    return -1
+  }
+  let mut i = start + 1
+  while i < n {
+    let c = s.at(i).to_int()
+    if c == 34 {
+      return i + 1
+    }
+    if c < 0x20 || c >= 0x80 || c == 92 {
+      return -1
+    }
+    i = i + 1
+  }
+  -1
+}
+
+///|
+fn is_valid_flat_ascii_json_obj(s : String) -> Bool {
+  let n = s.length()
+  let mut i = skip_ws_str(s, 0, n)
+  if i >= n || s.at(i).to_int() != 123 {
+    return false
+  }
+  i = skip_ws_str(s, i + 1, n)
+  if i >= n {
+    return false
+  }
+  let mut closed = false
+  if s.at(i).to_int() == 125 {
+    i = i + 1
+    closed = true
+  } else {
+    while i < n {
+      i = scan_flat_ascii_quoted_str(s, i, n)
+      if i < 0 {
+        return false
+      }
+      i = skip_ws_str(s, i, n)
+      if i >= n || s.at(i).to_int() != 58 {
+        return false
+      }
+      i = skip_ws_str(s, i + 1, n)
+      if i >= n {
+        return false
+      }
+      let c = s.at(i).to_int()
+      if c == 34 {
+        i = scan_flat_ascii_quoted_str(s, i, n)
+        if i < 0 {
+          return false
+        }
+      } else if c == 116 {
+        if i + 4 > n ||
+          s.at(i + 1).to_int() != 114 ||
+          s.at(i + 2).to_int() != 117 ||
+          s.at(i + 3).to_int() != 101 {
+          return false
+        }
+        i = i + 4
+      } else if c == 102 {
+        if i + 5 > n ||
+          s.at(i + 1).to_int() != 97 ||
+          s.at(i + 2).to_int() != 108 ||
+          s.at(i + 3).to_int() != 115 ||
+          s.at(i + 4).to_int() != 101 {
+          return false
+        }
+        i = i + 5
+      } else if c == 110 {
+        if i + 4 > n ||
+          s.at(i + 1).to_int() != 117 ||
+          s.at(i + 2).to_int() != 108 ||
+          s.at(i + 3).to_int() != 108 {
+          return false
+        }
+        i = i + 4
+      } else if c == 45 || (c >= 48 && c <= 57) {
+        if c == 45 {
+          i = i + 1
+        }
+        let dstart = i
+        while i < n {
+          let dc = s.at(i).to_int()
+          if dc >= 48 && dc <= 57 {
+            i = i + 1
+          } else if dc == 46 || dc == 101 || dc == 69 {
+            return false
+          } else {
+            break
+          }
+        }
+        if i == dstart {
+          return false
+        }
+        if i - dstart > 1 && s.at(dstart).to_int() == 48 {
+          return false
+        }
+      } else {
+        return false
+      }
+      i = skip_ws_str(s, i, n)
+      if i >= n {
+        return false
+      }
+      let sep = s.at(i).to_int()
+      if sep == 44 {
+        i = skip_ws_str(s, i + 1, n)
+      } else if sep == 125 {
+        i = i + 1
+        closed = true
+        break
+      } else {
+        return false
+      }
+    }
+  }
+  if !closed {
+    return false
+  }
+  skip_ws_str(s, i, n) == n
+}
+
+///|
+fn is_valid_json_payload(s : String) -> Bool {
+  if is_valid_flat_ascii_json_obj(s) {
+    return true
+  }
+  ignore(@json.parse(s)) catch {
+    _ => return false
+  }
+  true
+}
+
+///|
+/// Zero-JSON-AST direct UTF-8 step entrypoint.
 pub fn EnvState::step_utf8(
   self : EnvState,
   action : AgentAction,
@@ -1832,9 +1979,51 @@ pub fn EnvState::step_utf8(
   effects : HostEffects,
 ) -> (Int32, Bytes, Bool) {
   match action {
-    GetAccountRiskDetail(_) => {
-      let (st, js, pr) = self.step(action, now_ms, rand_u64, effects)
-      (st, @utf8.encode(js.stringify()), pr)
+    GetAccountRiskDetail(account_id~) => {
+      self.dfa.record_transition("get_account_risk_detail")
+      if !self.dfa.has_milestone("kyc_verified") {
+        return self.violation_utf8(
+          "R1",
+          "get_account_risk_detail",
+          "call verify_kyc first",
+        )
+      }
+      match find_account_by_id(self.accounts, account_id) {
+        Some(acc) => {
+          let query = "{\"account_id\":\"\{acc.account_id}\",\"tier\":\"gold\"}"
+          let stub_body = match (effects.http_call)("/risk/detail", query) {
+            Ok(s) => s
+            Err(_) => "{\"source\":\"local_default\",\"flag\":\"review\"}"
+          }
+          ignore(
+            (effects.fs_write)(
+              "/audit/\{acc.account_id}.log",
+              "checked@\{now_ms}:\{stub_body}",
+            ),
+          )
+          let valid_json = is_valid_json_payload(stub_body)
+          finish_ok_utf8("get_account_risk_detail", now_ms, fn(buf) {
+            @sdk.write_raw_ascii(buf, b"\"account_id\":")
+            @sdk.write_json_str_utf8(buf, acc.account_id)
+            @sdk.write_raw_ascii(buf, b",\"frozen\":")
+            @sdk.write_json_bool_utf8(buf, acc.frozen)
+            @sdk.write_raw_ascii(buf, b",\"balance_cents\":")
+            @sdk.write_json_i64_utf8(buf, acc.balance_cents)
+            @sdk.write_raw_ascii(buf, b",\"risk_stub\":")
+            if valid_json {
+              buf.write_string_utf8(stub_body[:])
+            } else {
+              @sdk.write_json_str_utf8(buf, stub_body)
+            }
+          })
+        }
+        None =>
+          domain_err_utf8(
+            "NOT_FOUND",
+            "get_account_risk_detail",
+            "unknown account_id",
+          )
+      }
     }
     LookupCustomer(user_id~) => {
       self.dfa.record_transition("lookup_customer")
@@ -4031,9 +4220,110 @@ fn write_domain_err_to_mem(
   )
 }
 
+fn is_valid_flat_ascii_json_obj_mem(ptr : Int32, len : Int32) -> Bool {
+  if len <= 0 {
+    return false
+  }
+  let end = ptr + len
+  let mut i = @sdk.json_skip_ws_mem(ptr, end)
+  if i >= end || @sdk.mem_load8_u(i) != 123 {
+    return false
+  }
+  i = @sdk.json_skip_ws_mem(i + 1, end)
+  if i >= end {
+    return false
+  }
+  let mut closed = false
+  if @sdk.mem_load8_u(i) == 125 {
+    i = i + 1
+    closed = true
+  } else {
+    while i < end {
+      let k_close = @sdk.json_scan_quoted_end_mem(i, end)
+      if k_close < 0 {
+        return false
+      }
+      i = @sdk.json_skip_ws_mem(k_close + 1, end)
+      if i >= end || @sdk.mem_load8_u(i) != 58 {
+        return false
+      }
+      i = @sdk.json_skip_ws_mem(i + 1, end)
+      if i >= end {
+        return false
+      }
+      let c = @sdk.mem_load8_u(i)
+      if c == 34 {
+        let v_close = @sdk.json_scan_quoted_end_mem(i, end)
+        if v_close < 0 {
+          return false
+        }
+        i = v_close + 1
+      } else if c == 116 && @sdk.json_match_lit_mem(i, end, b"true") {
+        i = i + 4
+      } else if c == 102 && @sdk.json_match_lit_mem(i, end, b"false") {
+        i = i + 5
+      } else if c == 110 && @sdk.json_match_lit_mem(i, end, b"null") {
+        i = i + 4
+      } else if c == 45 || (c >= 48 && c <= 57) {
+        if c == 45 {
+          i = i + 1
+        }
+        let dstart = i
+        while i < end {
+          let dc = @sdk.mem_load8_u(i)
+          if dc >= 48 && dc <= 57 {
+            i = i + 1
+          } else if dc == 46 || dc == 101 || dc == 69 {
+            return false
+          } else {
+            break
+          }
+        }
+        if i == dstart {
+          return false
+        }
+        if i - dstart > 1 && @sdk.mem_load8_u(dstart) == 48 {
+          return false
+        }
+      } else {
+        return false
+      }
+      i = @sdk.json_skip_ws_mem(i, end)
+      if i >= end {
+        return false
+      }
+      let sep = @sdk.mem_load8_u(i)
+      if sep == 44 {
+        i = @sdk.json_skip_ws_mem(i + 1, end)
+      } else if sep == 125 {
+        i = i + 1
+        closed = true
+        break
+      } else {
+        return false
+      }
+    }
+  }
+  if !closed {
+    return false
+  }
+  @sdk.json_skip_ws_mem(i, end) == end
+}
+
+///|
+fn is_valid_json_mem(ptr : Int32, len : Int32) -> Bool {
+  if is_valid_flat_ascii_json_obj_mem(ptr, len) {
+    return true
+  }
+  ignore(@json.parse(@sdk.read_utf8(ptr, len))) catch {
+    _ => return false
+  }
+  true
+}
+
 ///|
 /// Zero-heap direct linear-memory step entrypoint writing UTF-8 JSON straight into
-/// `[out_base .. out_base + out_cap]` (delegating only `GetAccountRiskDetail` to `step`).
+/// `[out_base .. out_base + out_cap]`.
 pub fn EnvState::step_to_mem(
   self : EnvState,
   out_base : Int32,
@@ -4045,11 +4335,120 @@ pub fn EnvState::step_to_mem(
 ) -> (Int32, Int32, Bool) {
   let limit = out_base + out_cap
   match action {
-    GetAccountRiskDetail(_) => {
-      let (st, js, pr) = self.step(action, now_ms, rand_u64, effects)
-      let raw = @utf8.encode(js.stringify())
-      let n = @sdk.write_bytes_prefix_to_mem(out_base, raw, out_cap)
-      (st, n, pr)
+    GetAccountRiskDetail(account_id~) => {
+      self.dfa.record_transition("get_account_risk_detail")
+      if !self.dfa.has_milestone("kyc_verified") {
+        return self.write_violation_to_mem(
+          out_base,
+          limit,
+          "R1",
+          "get_account_risk_detail",
+          "call verify_kyc first",
+        )
+      }
+      match find_account_by_id(self.accounts, account_id) {
+        Some(acc) => {
+          match (effects.http_call_mem, effects.fs_write_mem) {
+            (Some(hm), Some(fwm)) => {
+              let mut q_end = @sdk.mem_write_raw(
+                out_base,
+                limit,
+                b"{\"account_id\":",
+              )
+              q_end = @sdk.mem_write_json_str(q_end, limit, acc.account_id)
+              q_end = @sdk.mem_write_raw(q_end, limit, b",\"tier\":\"gold\"}")
+              let q_len = q_end - out_base
+              let (r_ptr, r_len) = hm("/risk/detail", out_base, q_len)
+              let def_lit : Bytes = b"{\"source\":\"local_default\",\"flag\":\"review\"}"
+              let (s_ptr, s_len, is_def) = if r_len >= 0 {
+                (r_ptr, r_len, false)
+              } else {
+                (@sdk.bytes_raw_ptr(def_lit), def_lit.length(), true)
+              }
+              let mut a_end = @sdk.mem_write_raw(out_base, limit, b"checked@")
+              a_end = @sdk.mem_write_json_i64(a_end, limit, now_ms)
+              a_end = @sdk.mem_write_byte(a_end, limit, 58)
+              a_end = @sdk.mem_copy_clamped(a_end, limit, s_ptr, s_len)
+              let audit_len = a_end - out_base
+              ignore(fwm("/audit/\{acc.account_id}.log", out_base, audit_len))
+              let valid_json = if is_def {
+                true
+              } else {
+                is_valid_json_mem(s_ptr, s_len)
+              }
+              let mut p = write_ok_prefix(
+                out_base,
+                limit,
+                b"get_account_risk_detail",
+              )
+              p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+              p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+              p = @sdk.mem_write_raw(p, limit, b",\"frozen\":")
+              p = @sdk.mem_write_json_bool(p, limit, acc.frozen)
+              p = @sdk.mem_write_raw(p, limit, b",\"balance_cents\":")
+              p = @sdk.mem_write_json_i64(p, limit, acc.balance_cents)
+              p = @sdk.mem_write_raw(p, limit, b",\"risk_stub\":")
+              if valid_json {
+                p = @sdk.mem_copy_clamped(p, limit, s_ptr, s_len)
+              } else {
+                p = @sdk.mem_write_json_str(
+                  p,
+                  limit,
+                  @sdk.read_utf8(s_ptr, s_len),
+                )
+              }
+              p = write_ok_suffix(p, limit, now_ms)
+              ignore(def_lit.length())
+              let scratch_len = if q_len > audit_len { q_len } else { audit_len }
+              return (
+                @sdk.STATUS_OK,
+                finalize_out_after_scratch(out_base, p, scratch_len),
+                false,
+              )
+            }
+            _ => ()
+          }
+          let query = "{\"account_id\":\"\{acc.account_id}\",\"tier\":\"gold\"}"
+          let stub_body = match (effects.http_call)("/risk/detail", query) {
+            Ok(s) => s
+            Err(_) => "{\"source\":\"local_default\",\"flag\":\"review\"}"
+          }
+          ignore(
+            (effects.fs_write)(
+              "/audit/\{acc.account_id}.log",
+              "checked@\{now_ms}:\{stub_body}",
+            ),
+          )
+          let valid_json = is_valid_json_payload(stub_body)
+          let mut p = write_ok_prefix(
+            out_base,
+            limit,
+            b"get_account_risk_detail",
+          )
+          p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+          p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+          p = @sdk.mem_write_raw(p, limit, b",\"frozen\":")
+          p = @sdk.mem_write_json_bool(p, limit, acc.frozen)
+          p = @sdk.mem_write_raw(p, limit, b",\"balance_cents\":")
+          p = @sdk.mem_write_json_i64(p, limit, acc.balance_cents)
+          p = @sdk.mem_write_raw(p, limit, b",\"risk_stub\":")
+          if valid_json {
+            p = @sdk.mem_write_utf8_clamped(p, limit, stub_body)
+          } else {
+            p = @sdk.mem_write_json_str(p, limit, stub_body)
+          }
+          p = write_ok_suffix(p, limit, now_ms)
+          (@sdk.STATUS_OK, p - out_base, false)
+        }
+        None =>
+          write_domain_err_to_mem(
+            out_base,
+            out_cap,
+            "NOT_FOUND",
+            "get_account_risk_detail",
+            "unknown account_id",
+          )
+      }
     }
     LookupCustomer(user_id~) => {
       self.dfa.record_transition("lookup_customer")

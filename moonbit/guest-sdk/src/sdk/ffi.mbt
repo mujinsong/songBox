@@ -100,6 +100,26 @@ pub extern "wasm" fn mem_copy_from_bytes(
   #|(func (param i32 i32 i32) local.get 0 local.get 1 local.get 2 memory.copy)
 
 ///|
+pub extern "wasm" fn mem_copy(dst : Int32, src : Int32, len : Int32) -> Unit =
+  #|(func (param i32 i32 i32) local.get 0 local.get 1 local.get 2 memory.copy)
+
+///|
+pub fn mem_copy_clamped(
+  pos : Int32,
+  limit : Int32,
+  src : Int32,
+  src_len : Int32,
+) -> Int32 {
+  let rem = limit - pos
+  if rem <= 0 || src_len <= 0 {
+    return pos
+  }
+  let n = if src_len <= rem { src_len } else { rem }
+  mem_copy(pos, src, n)
+  pos + n
+}
+
+///|
 #borrow(src)
 pub extern "wasm" fn mem_copy_from_string_utf16le(
   dst : Int32,
@@ -319,6 +339,40 @@ pub fn mem_write_json_str(pos : Int32, limit : Int32, s : String) -> Int32 {
 ///|
 pub fn mem_write_ascii_or_utf8(pos : Int32, limit : Int32, s : String) -> Int32 {
   let len = s.length()
+  let rem = limit - pos
+  if rem < 0 || len > rem {
+    return -1
+  }
+  let mut is_ascii = true
+  for i = 0; i < len; i = i + 1 {
+    if s.at(i).to_int() >= 0x80 {
+      is_ascii = false
+      break
+    }
+  }
+  if is_ascii {
+    let mut p = pos
+    for i = 0; i < len; i = i + 1 {
+      mem_store8(p, s.at(i).to_int())
+      p = p + 1
+    }
+    p
+  } else {
+    let bytes = @utf8.encode(s)
+    if bytes.length() > rem {
+      return -1
+    }
+    mem_copy_from_bytes(pos, bytes, bytes.length())
+    pos + bytes.length()
+  }
+}
+
+///|
+pub fn mem_write_utf8_clamped(pos : Int32, limit : Int32, s : String) -> Int32 {
+  if pos >= limit {
+    return pos
+  }
+  let len = s.length()
   let mut is_ascii = true
   for i = 0; i < len; i = i + 1 {
     if s.at(i).to_int() >= 0x80 {
@@ -328,25 +382,15 @@ pub fn mem_write_ascii_or_utf8(pos : Int32, limit : Int32, s : String) -> Int32 
   }
   if is_ascii {
     let rem = limit - pos
-    if rem <= 0 {
-      return -1
-    }
-    if len > rem {
-      return -1
-    }
+    let n = if len <= rem { len } else { rem }
     let mut p = pos
-    for i = 0; i < len; i = i + 1 {
+    for i = 0; i < n; i = i + 1 {
       mem_store8(p, s.at(i).to_int())
       p = p + 1
     }
     p
   } else {
-    let bytes = @utf8.encode(s)
-    if bytes.length() > limit - pos {
-      return -1
-    }
-    mem_copy_from_bytes(pos, bytes, bytes.length())
-    pos + bytes.length()
+    mem_write_raw(pos, limit, @utf8.encode(s))
   }
 }
 

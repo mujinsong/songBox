@@ -11,6 +11,8 @@ let live_fx : @finrisk_core.HostEffects = {
   fs_write: @host_bus.fs_write_string,
   emit_outbox: @host_bus.emit_outbox,
   emit_outbox_mem: Some(@host_bus.emit_outbox_mem),
+  http_call_mem: Some(@host_bus.http_call_mem),
+  fs_write_mem: Some(@host_bus.fs_write_mem),
 }
 
 ///|

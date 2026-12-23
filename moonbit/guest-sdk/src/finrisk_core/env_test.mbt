@@ -571,6 +571,8 @@ test "sdk_json_scanners_and_zero_heap_outbox_parity" {
       logs_mem.push((@utf8.decode_lossy(t[:]), @sdk.read_utf8(ptr, len)))
       true
     }),
+    http_call_mem: None,
+    fs_write_mem: None,
   }
   let fx_ref : @finrisk_core.HostEffects = {
     http_call: fn(_e, _q) { Ok("{}") },
@@ -580,6 +582,8 @@ test "sdk_json_scanners_and_zero_heap_outbox_parity" {
       true
     },
     emit_outbox_mem: None,
+    http_call_mem: None,
+    fs_write_mem: None,
   }
 
   let env_a = @finrisk_core.EnvState::init_scenario("high_risk_aml")
@@ -719,6 +723,8 @@ test "exact_i64_and_escaped_outbox_parity" {
       true
     },
     emit_outbox_mem: None,
+    http_call_mem: None,
+    fs_write_mem: None,
   }
   let fx_utf8 : @finrisk_core.HostEffects = {
     http_call: fn(_e, _q) { Ok("{}") },
@@ -728,6 +734,8 @@ test "exact_i64_and_escaped_outbox_parity" {
       true
     },
     emit_outbox_mem: None,
+    http_call_mem: None,
+    fs_write_mem: None,
   }
   let injected = "risk \"high\" \\ \n {\"injected\":true}"
   let e1 = @finrisk_core.EnvState::init_scenario("high_risk_aml")
@@ -1050,6 +1058,87 @@ test "r5_unclosed_trailing_comma_and_otp_clock_clamp" {
     Some(o) => assert_eq(o.expires_at_ms, 9223372036854775807L)
     None => fail("expected otp state exec")
   }
+
+  // GetAccountRiskDetail direct UTF-8 / linear-memory parity across flat, nested, and invalid stubs.
+  let stub_cases : Array[String] = [
+    "{\"flag\":\"ok\",\"score\":42,\"clean\":true,\"note\":null}",
+    "{\"nested\":{\"arr\":[1,2.5,\"hi\\n\"],\"unicode\":\"风控\"}}",
+    "not-valid-json\"quote\\",
+    "{\"unclosed\":1,",
+  ]
+  for stub in stub_cases {
+    let fx_case : @finrisk_core.HostEffects = {
+      http_call: fn(_e, _q) { Ok(stub) },
+      fs_write: fn(_p, _d) { true },
+      emit_outbox: fn(_t, _d) { true },
+      emit_outbox_mem: None,
+      http_call_mem: None,
+      fs_write_mem: None,
+    }
+    let a = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+    let b = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+    let c = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+    for env_x in [a, b, c] {
+      ignore(env_x.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_case))
+    }
+    let act = @finrisk_core.AgentAction::GetAccountRiskDetail(account_id="ACC-1001")
+    let (sa, ja, pa) = a.step(act, 200L, 0UL, fx_case)
+    let (sb, bb, pb) = b.step_utf8(act, 200L, 0UL, fx_case)
+    let (sc, nc, pc) = c.step_to_mem(out_ptr, 8192, act, 200L, 0UL, fx_case)
+    assert_eq(sa, @sdk.STATUS_OK)
+    assert_eq(sb, @sdk.STATUS_OK)
+    assert_eq(sc, @sdk.STATUS_OK)
+    assert_eq(pa, pb)
+    assert_eq(pa, pc)
+    assert_eq(@json.parse(@utf8.decode_lossy(bb[:])), ja)
+    assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, nc)[:])), ja)
+  }
+
+  // Zero-heap http_call_mem + fs_write_mem parity (including audit log bytes) against step.
+  let stub_buf = FixedArray::make(512, b'\x00')
+  let stub_ptr = @sdk.fixed_bytes_ptr(stub_buf)
+  for stub in stub_cases {
+    let stub_bytes = @utf8.encode(stub)
+    let stub_len = @sdk.write_bytes_to_mem(stub_ptr, stub_bytes)
+    let audit_str : Array[String] = []
+    let audit_mem : Array[String] = []
+    let fx_str : @finrisk_core.HostEffects = {
+      http_call: fn(_e, _q) { Ok(stub) },
+      fs_write: fn(p, d) {
+        audit_str.push(p + "=" + d)
+        true
+      },
+      emit_outbox: fn(_t, _d) { true },
+      emit_outbox_mem: None,
+      http_call_mem: None,
+      fs_write_mem: None,
+    }
+    let fx_mm : @finrisk_core.HostEffects = {
+      http_call: fn(_e, _q) { Err("unused") },
+      fs_write: fn(_p, _d) { false },
+      emit_outbox: fn(_t, _d) { true },
+      emit_outbox_mem: None,
+      http_call_mem: Some(fn(_e, _qp, _ql) { (stub_ptr, stub_len) }),
+      fs_write_mem: Some(fn(p, dp, dl) {
+        audit_mem.push(p + "=" + @sdk.read_utf8(dp, dl))
+        true
+      }),
+    }
+    let e_s = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+    let e_m = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+    ignore(e_s.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_str))
+    ignore(e_m.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_mm))
+    let act = @finrisk_core.AgentAction::GetAccountRiskDetail(account_id="ACC-1001")
+    let (ss, js, ps) = e_s.step(act, 200L, 0UL, fx_str)
+    let (sm, nm, pm) = e_m.step_to_mem(out_ptr, 8192, act, 200L, 0UL, fx_mm)
+    assert_eq(ss, @sdk.STATUS_OK)
+    assert_eq(sm, @sdk.STATUS_OK)
+    assert_eq(ps, pm)
+    assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, nm)[:])), js)
+    assert_eq(audit_mem, audit_str)
+  }
+
+  assert_eq(stub_buf.length(), 512)
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }

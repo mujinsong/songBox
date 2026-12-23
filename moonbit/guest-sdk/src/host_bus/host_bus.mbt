@@ -148,6 +148,50 @@ pub fn emit_outbox(topic : String, payload_json : String) -> Bool {
 }
 
 ///|
+/// Zero-heap direct linear-memory HTTP semantic stub caller reading query JSON from
+/// `[query_ptr .. query_ptr + query_len]` and returning `(BUS_RESP_BASE, resp_len)` or `(-1, -1)`.
+pub fn http_call_mem(
+  endpoint : String,
+  query_ptr : Int32,
+  query_len : Int32,
+) -> (Int32, Int32) {
+  let base = @sdk.BUS_REQ_BASE
+  let limit = base + @sdk.BUS_REQ_CAP
+  let mut p = @sdk.mem_write_raw(base, limit, b"{\"endpoint\":")
+  p = @sdk.mem_write_json_str(p, limit, endpoint)
+  p = @sdk.mem_write_raw(p, limit, b",\"query\":")
+  if query_len < 0 || p + query_len + 1 > limit {
+    return (-1, -1)
+  }
+  if query_len > 0 {
+    @sdk.mem_copy(p, query_ptr, query_len)
+    p = p + query_len
+  }
+  p = @sdk.mem_write_byte(p, limit, 125)
+  let n = host_http_call(base, p - base, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
+  if n >= 0 {
+    (@sdk.BUS_RESP_BASE, n)
+  } else {
+    (-1, -1)
+  }
+}
+
+///|
+/// Zero-heap direct linear-memory MemFS writer passing `[data_ptr .. data_ptr + data_len]`
+/// straight to the host without UTF-16/UTF-8 round-tripping.
+pub fn fs_write_mem(path : String, data_ptr : Int32, data_len : Int32) -> Bool {
+  if data_len < 0 {
+    return false
+  }
+  let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
+  let p_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, path)
+  if p_end < 0 {
+    return false
+  }
+  host_fs_write(@sdk.BUS_REQ_BASE, p_end - @sdk.BUS_REQ_BASE, data_ptr, data_len) == 0
+}
+
+///|
 /// Zero-heap direct linear-memory outbox emitter reading payload bytes straight from
 /// `[payload_ptr .. payload_ptr + payload_len]` and copying only the topic literal into `BUS_REQ_BASE`.
 pub fn emit_outbox_mem(
