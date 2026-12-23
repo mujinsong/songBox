@@ -169,6 +169,9 @@ impl MemorySnapshot {
                         match slot {
                             Some(arc) => {
                                 if arc.data.as_slice() == slice {
+                                    if Arc::strong_count(arc) > 1 {
+                                        zero_count += 1;
+                                    }
                                     continue;
                                 }
                                 if is_all_zero(slice) {
@@ -233,17 +236,10 @@ impl MemorySnapshot {
                         }
                     }
                     let Some(first_idx) = first_diff else {
-                        let reused_or_zero = match parent {
-                            Some(Self::SmallCowChunks {
-                                reused_or_zero_chunks,
-                                ..
-                            }) => *reused_or_zero_chunks,
-                            _ => num_chunks,
-                        };
                         return Self::SmallCowChunks {
                             wasm_page_count,
                             chunks: Arc::clone(p_chunks),
-                            reused_or_zero_chunks: reused_or_zero,
+                            reused_or_zero_chunks: num_chunks,
                         };
                     };
                     let mut out_chunks = Vec::with_capacity(num_chunks);
@@ -344,7 +340,7 @@ impl MemorySnapshot {
             let slice = &mem[start..start + WASM_PAGE_SIZE];
             if page_idx < zero_prefix_pages {
                 debug_assert!(is_all_zero(slice));
-                if matches!(parent_pages.and_then(|pp| pp.get(page_idx)), Some(None)) {
+                if parent_pages.is_some() {
                     reused += 1;
                 }
                 out_pages.push(None);
@@ -370,6 +366,9 @@ impl MemorySnapshot {
                 }
             }
             if is_all_zero(slice) {
+                if parent_pages.is_some() {
+                    reused += 1;
+                }
                 out_pages.push(None);
                 continue;
             }

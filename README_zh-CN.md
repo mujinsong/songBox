@@ -19,7 +19,7 @@
 - **一句话定义**：为多轮工具强化学习（RLVR / GRPO / MCTS / TreeRL）、受控 Code Mode 动态代码执行以及多租户轻量 MCP 插件托管打造的**进程内常驻池化控制面、微秒级状态分叉引擎与同内存判题底座**。
 - **不重复造轮子**：MoonBit 官方已覆盖 `.mbtx` 单文件脚本、`mooncakes.io/skills` 技能包规范和 `moonx` 本地启动器；SongBox 聚焦服务端生产控制面与高并发强化学习集群中间件。
 - **清晰能力边界**：不碰依赖完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld，交由 Docker / Firecracker）；专注“传统容器太重、动态 Python 太脆弱”的高密度业务状态机仿真与评测场景。
-- **无感接入体验**：AI 算法与平台团队无需重构现有 Python（veRL、OpenRLHF、Gymnasium）或 Go 主干架构，直接引入 Python / Go SDK 即可驱动预编译轻量 `.wasm` 环境（仓库内置 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)，经 `wasm-opt -O3` 优化为 **106.56 KB**）。
+- **无感接入体验**：AI 算法与平台团队无需重构现有 Python（veRL、OpenRLHF、Gymnasium）或 Go 主干架构，直接引入 Python / Go SDK 即可驱动预编译轻量 `.wasm` 环境（仓库内置 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)，经 `wasm-opt -O3` 优化为 **111.12 KB**，同时支持 JSON 与 MessagePack ABI 载荷）。
 
 ## 四层架构总览
 
@@ -70,23 +70,23 @@ flowchart TB
 
 ## 实测基准（10,000 并发环境，2 vCPU）
 
-完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **106.56 KB** / `.cwasm` **604.70 KB**，`9` 个自动导出的可变 Globals）。
+完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **111.12 KB** / `.cwasm` **634.07 KB**，`11` 个自动导出的可变 Globals）。
 
 | 指标 | SongBox (实测, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` 进程) | Docker 容器 (参考值) |
 | --- | ---: | ---: | ---: |
-| **10,000 并发环境总内存** | **152.9 MB (0.149 GB)** | 205.6 GB (外推) | 390.6 GB |
-| **单环境物理内存** | **15.66 KB (活跃) / 0.38 KB (空闲)** | 21.05 MB / 进程 | 40.0 MB / 容器 |
-| **16 GB 节点预估并发上限** | **1,071,342** | 778 | 409 |
-| **10,000 环境创建耗时** | **6.14 ms** | N/A | N/A |
-| **5 轮 50,000 步全量 Rollout** | **0.313 s（159,964.4 steps/s，p50 10 µs）** | OOM | OOM |
-| **热常驻吞吐** | **171,079.6 steps/s（99.80% 命中率）** | 11,720.6 steps/s | 350 steps/s |
-| **单次快照分叉 (p50 / p99)** | **0.69 µs / 1.25 µs** | 118.26 µs / 359.91 µs | 150,000 / 350,000 µs |
-| **GRPO 批量分叉 (8,000 分支)** | **10.60 ms (1.326 µs/分支)** | N/A | N/A |
-| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.32 KB（`16.60 µs` / `18.27 µs` p50）** | N/A | N/A |
-| **BLAKE3 `state_hash()` 吞吐** | **1.42M/s 单查 · 1.83M/s 批量 · 306.4k/s 冷批量** | N/A | N/A |
+| **10,000 并发环境总内存** | **152.7 MB (0.149 GB)** | 205.5 GB (外推) | 390.6 GB |
+| **单环境物理内存** | **15.64 KB (活跃) / 0.24 KB (空闲)** | 21.04 MB / 进程 | 40.0 MB / 容器 |
+| **16 GB 节点预估并发上限** | **1,072,657** | 778 | 409 |
+| **10,000 环境创建耗时** | **7.60 ms** | N/A | N/A |
+| **5 轮 50,000 步全量 Rollout** | **0.360 s（139,030.1 steps/s，p50 11 µs）** | OOM | OOM |
+| **热常驻吞吐** | **167,967.3 steps/s（99.80% 命中率）** | 12,934.1 steps/s | 350 steps/s |
+| **单次快照分叉 (p50 / p99)** | **1.09 µs / 1.62 µs** | 130.66 µs / 475.89 µs | 150,000 / 350,000 µs |
+| **GRPO 批量分叉 (8,000 分支)** | **11.93 ms (1.492 µs/分支)** | N/A | N/A |
+| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.33 KB（`16.84 µs` / `18.86 µs` p50）** | N/A | N/A |
+| **BLAKE3 `state_hash()` 吞吐** | **1.33M/s 单查 · 2.08M/s 批量 · 250.8k/s 冷批量** | N/A | N/A |
 | **ComplianceDFA 早剪枝节省** | **31.25% 步数（300/800 Turn 1 剪枝）** | N/A | N/A |
-| **同内存判题耗时 (热 / 冷 p50)** | **4.0 µs / 7.0 µs**（p99 `4 / 15 µs`） | 40.13 µs (IPC p50) | 1,200 µs |
-| **Code Mode JIT 缓存执行 (p50 / p99)** | **1.0 µs / 2.0 µs**（冷编译 `140.2 ms`，磁盘重载 `0.34 ms`） | N/A | N/A |
+| **同内存判题耗时 (热 / 冷 p50)** | **4.0 µs / 7.0 µs**（p99 `5 / 19 µs`） | 72.62 µs (IPC p50) | 1,200 µs |
+| **Code Mode JIT 缓存执行 (p50 / p99)** | **1.0 µs / 1.0 µs**（冷编译 `133.3 ms`，磁盘重载 `0.30 ms`） | N/A | N/A |
 
 ### 优化演进对比（同机 2 vCPU）
 
@@ -148,10 +148,10 @@ source ./activate_env.sh
 # 构建 MoonBit Wasm、Rust 内核与带类型存根的 wheel（dist/songbox-0.1.0-py3-none-any.whl）
 make wheel
 
-# 运行全部四套测试（MoonBit 10/10 + Rust 3/3 + Python 23/23 + Go 2/2 PASS）
+# 运行全部四套测试（MoonBit 11/11 + Rust 3/3 + Python 29/29 + Go 2/2 PASS）
 make test
 
-# 运行端到端 Demo（768 条批量 GRPO 轨迹总耗时约 38 ms）
+# 运行端到端 Demo（768 条批量 GRPO 轨迹总耗时约 45 ms）
 python examples/grpo_mcts_demo.py
 python examples/verl_grpo_pipeline.py
 

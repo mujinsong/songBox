@@ -285,3 +285,94 @@ capabilities:
     assert len(batch) == 2
     assert batch[0]["id"] == 1 and batch[1]["id"] == 2 and batch[1]["result"] == {}
 
+
+def test_codemode_runtime_trap_atomic_rollback_and_no_snapshot_leak(tmp_path):
+    cm = CodeModeEngine(
+        CODEMODE_WS,
+        cache_dir=tmp_path / "cm_trap",
+        moon_bin=MOON_BIN,
+        moon_home=MOON_HOME,
+    )
+    loop_script = """///|
+#export_name("skill_run")
+pub fn skill_run(_seed : Int32) -> Int32 {
+  let mut x : Int32 = 0
+  while true {
+    x = x + 1
+  }
+  x
+}
+"""
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "pool_trap", num_workers=2)
+    [env_id] = pool.create_envs(1, base_seed=91)
+    pre_hash = pool.state_hash(env_id)
+
+    res = cm.run_atomic_workflow(
+        pool,
+        env_id,
+        loop_script,
+        lambda _e: [{"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}],
+        fuel_budget=15_000,
+    )
+    assert res["ok"] is False
+    assert res["stage"] == "jit_exec"
+    assert res["rolled_back"] is True
+    assert res["trap_kind"] == "OutOfFuel"
+    assert res["exec"].ok is False
+    assert res["exec"].trap_kind == "OutOfFuel"
+    assert pool.state_hash(env_id) == pre_hash
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+
+
+def test_skill_crlf_optional_params_override_and_empty_mcp_batch(tmp_path):
+    crlf_dir = tmp_path / "crlf_skill"
+    crlf_dir.mkdir()
+    content = (
+        "---\n"
+        "name: crlf-env\n"
+        "version: 0.2.0\n"
+        "description: CRLF & optional params test.\n"
+        "capabilities:\n"
+        "  - clock\n"
+        "  - rng\n"
+        "  - http_stub\n"
+        "---\n\n"
+        "## Tools\n\n"
+        "- `verify_kyc`: `{\"user_id\": string, \"kyc_pin\": string, \"note\"?: string, \"retries\": integer?}` — Verify KYC.\n"
+        "- `get_account_risk_detail`: `{\"account_id\": string}` — Risk detail.\n"
+    ).replace("\n", "\r\n")
+    (crlf_dir / "SKILL.md").write_bytes(content.encode("utf-8"))
+
+    pkg = SkillPackage.from_dir(crlf_dir)
+    schema = pkg.to_mcp_tools()["tools"][0]["inputSchema"]
+    assert schema["required"] == ["user_id", "kyc_pin"]
+    assert "note" in schema["properties"] and "retries" in schema["properties"]
+
+    # Explicit allow_http=False overrides SKILL.md's http_stub grant.
+    pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "crlf_cache",
+        num_workers=2,
+        skill_dir=crlf_dir,
+        allow_http=False,
+    )
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        {"flag": "must_be_blocked"},
+    )
+    [env_id] = pool.create_envs(1, base_seed=5)
+    pool.step_transactional(
+        env_id, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    detail = pool.step_transactional(
+        env_id, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    assert detail.response["data"]["risk_stub"]["source"] == "local_default"
+
+    server = McpSandboxServer(pool, crlf_dir, env_id)
+    empty_batch = server.handle_request([])
+    assert empty_batch["error"]["code"] == -32600
+    bad_item = server.handle_request([{"jsonrpc": "2.0", "id": 7}])
+    assert bad_item[0]["error"]["code"] == -32600
+

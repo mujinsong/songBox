@@ -40,7 +40,12 @@ impl SkillPackage {
         let mut capabilities = Vec::new();
         let mut tools = Vec::new();
 
-        let body = if let Some(rest) = text.strip_prefix("---\n") {
+        let normalized: std::borrow::Cow<'_, str> = if text.contains("\r\n") {
+            std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        let body = if let Some(rest) = normalized.strip_prefix("---\n") {
             if let Some(end_idx) = rest.find("\n---") {
                 let fm = &rest[..end_idx];
                 let mut in_caps = false;
@@ -67,10 +72,10 @@ impl SkillPackage {
                 }
                 &rest[end_idx + 4..]
             } else {
-                text
+                normalized.as_ref()
             }
         } else {
-            text
+            normalized.as_ref()
         };
 
         // Parse tool bullets of form:
@@ -212,6 +217,14 @@ impl SkillPackage {
             }
         };
         if let Value::Array(items) = req {
+            if items.is_empty() {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+                })
+                .to_string();
+            }
             let out: Vec<Value> = items
                 .iter()
                 .filter_map(|item| {
@@ -233,9 +246,23 @@ impl SkillPackage {
         fuel_budget: Option<u64>,
         is_batch: bool,
     ) -> Option<Value> {
+        if !req.is_object() {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+            }));
+        }
         let has_id = req.get("id").is_some();
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let Some(method) = req.get("method").and_then(Value::as_str).filter(|m| !m.is_empty())
+        else {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "Invalid Request: missing method" }
+            }));
+        };
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
         let resp = match method {
@@ -352,16 +379,27 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
             continue;
         }
         if let Some((k, v)) = p.split_once(':') {
-            let key = k.trim().trim_matches('"').to_string();
-            let raw_ty = v.trim().trim_matches('"');
-            let json_ty = match raw_ty {
-                "string" | "integer" | "number" | "boolean" | "array" | "object" => raw_ty,
+            let raw_key = k.trim();
+            let (key_clean, key_opt) = match raw_key.strip_suffix('?') {
+                Some(stripped) => (stripped.trim().trim_matches('"'), true),
+                None => (raw_key.trim_matches('"'), false),
+            };
+            let raw_val = v.trim();
+            let (val_clean, val_opt) = match raw_val.strip_suffix('?') {
+                Some(stripped) => (stripped.trim().trim_matches('"'), true),
+                None => (raw_val.trim_matches('"'), false),
+            };
+            let key = key_clean.to_string();
+            let json_ty = match val_clean {
+                "string" | "integer" | "number" | "boolean" | "array" | "object" => val_clean,
                 "int" | "i64" | "i32" => "integer",
                 "bool" => "boolean",
                 _ => "string",
             };
             properties.insert(key.clone(), json!({ "type": json_ty }));
-            required.push(Value::String(key));
+            if !(key_opt || val_opt) {
+                required.push(Value::String(key));
+            }
         }
     }
 

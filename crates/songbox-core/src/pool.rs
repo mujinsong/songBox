@@ -444,6 +444,12 @@ impl SandboxPool {
                 self.config.default_epoch_deadline_ms,
                 self.config.eager_state_hash,
             )?;
+            if let Some(trap) = res.trap_kind {
+                w.invalidate_pin();
+                return Err(SongBoxError::ProtocolError(format!(
+                    "guest_init trapped during create_envs: {trap}"
+                )));
+            }
             let snap = w.capture_clean_triplet_from_last(
                 None,
                 res.canonical_guest_json.as_deref(),
@@ -453,6 +459,7 @@ impl SandboxPool {
             Arc::new(snap)
         };
 
+        let init_rng_word_pos = template.host_ctx.rng.get_word_pos();
         let mut env_ids = Vec::with_capacity(count);
         let mut buckets: [Vec<(u64, Arc<Mutex<EnvRecord>>)>; ENV_SHARDS] =
             std::array::from_fn(|_| Vec::new());
@@ -465,6 +472,7 @@ impl SandboxPool {
                 let mut host_ctx = template.host_ctx.clone();
                 host_ctx.rng_seed = base_seed.wrapping_add(i as u64);
                 host_ctx.rng = rand::SeedableRng::seed_from_u64(host_ctx.rng_seed);
+                host_ctx.rng.set_word_pos(init_rng_word_pos);
                 Arc::new(template.clone_with_host_ctx(host_ctx))
             };
             let shard_idx = (id as usize) & (ENV_SHARDS - 1);
@@ -567,6 +575,7 @@ impl SandboxPool {
         );
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
+        self.telemetry.record_worker_miss();
         let exec = w.init_fresh(
             host_ctx,
             cfg_json,
@@ -574,6 +583,36 @@ impl SandboxPool {
             self.config.default_epoch_deadline_ms,
             eager,
         )?;
+        if exec.trap_kind.is_some() {
+            w.invalidate_pin();
+            self.telemetry.record_step_counters(
+                exec.fuel_consumed,
+                exec.memory_bytes,
+                true,
+                exec.prune_branch,
+                true,
+            );
+            let (sh, mh) = {
+                let env = env_arc.lock();
+                (
+                    opt_hex_hash(env.state.canonical_state_hash.get()),
+                    opt_hex_hash(env.state.raw_memory_hash.get()),
+                )
+            };
+            return Ok(StepOutcome {
+                env_id,
+                status: exec.status,
+                response_json: exec.response_json,
+                prune_branch: exec.prune_branch,
+                fuel_consumed: exec.fuel_consumed,
+                memory_bytes: exec.memory_bytes,
+                latency_us: t0.elapsed().as_micros() as u64,
+                trap_kind: exec.trap_kind,
+                rolled_back: true,
+                state_hash_hex: sh,
+                memory_hash_hex: mh,
+            });
+        }
         let next_snap = Arc::new(w.capture_clean_triplet_from_last(
             None,
             exec.canonical_guest_json.as_deref(),
@@ -1296,6 +1335,9 @@ impl SandboxPool {
                             let _ = snap.canonical_state_hash.set(h);
                             hex_hash(&h)
                         } else {
+                            if !(w.pinned_env_id == Some(env_id) && w.pinned_generation == gen) {
+                                w.restore_triplet(env_id, gen, &snap)?;
+                            }
                             let canon = w.compute_canonical_guest_state();
                             let h = TripletSnapshot::compute_canonical_state_hash(
                                 &canon,

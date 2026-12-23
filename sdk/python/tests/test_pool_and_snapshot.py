@@ -259,4 +259,40 @@ def test_step_batch_same_action_and_chunk_sticky_leasing(tmp_path):
     assert pool.step_batch_same_action([], lk) == []
 
 
+def test_msgpack_codec_and_invalid_codec_rejected(tmp_path):
+    with pytest.raises(RuntimeError, match="unsupported codec"):
+        SandboxPool(WASM_PATH, cache_dir=tmp_path / "bad_codec", codec="yaml")
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "mp_cache", num_workers=2, codec="msgpack")
+    [e0, e1] = pool.create_envs(2, base_seed=77)
+    resets = pool.reset_batch([e0, e1], seeds=[77, 77], configs=[{}, {}])
+    assert all(r.status == 0 for r in resets)
+    outs = pool.step_batch(
+        [e0, e1],
+        [{"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}] * 2,
+        transactional=True,
+    )
+    assert all(o.status == 0 and o.response["data"]["verified"] is True for o in outs)
+    ev = pool.evaluate(e0)
+    assert ev.hard_gate_passed is False
+    assert pool.state_hash(e0) == pool.state_hash(e1)
+
+
+def test_create_envs_rng_word_pos_matches_reset(tmp_path):
+    """Ensure `create_envs(2, base_seed=100)` aligns env[1]'s ChaCha8Rng word_pos identically
+    with `reset_batch([env[1]], seeds=[101], configs=[{}])`."""
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "rng_cache", num_workers=2)
+    [_e0, e1] = pool.create_envs(2, base_seed=100)
+    pool.step(e1, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}})
+    otp_created = pool.step(e1, {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}})
+    code_created = otp_created.response["data"]["otp_code"]
+
+    pool.reset_batch([e1], seeds=[101], configs=[{}])
+    pool.step(e1, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}})
+    otp_reset = pool.step(e1, {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}})
+    code_reset = otp_reset.response["data"]["otp_code"]
+    assert code_created == code_reset
+
+
+
 

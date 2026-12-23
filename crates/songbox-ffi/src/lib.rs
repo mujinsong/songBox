@@ -1,5 +1,5 @@
 use songbox_core::{
-    schema_to_mbti, CodeModeEngine, PoolConfig, SandboxPool, SkillPackage, ToolContract,
+    schema_to_mbti, AbiCodec, CodeModeEngine, PoolConfig, SandboxPool, SkillPackage, ToolContract,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -90,6 +90,9 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
         }
         if let Some(e) = val.get("eager_state_hash").and_then(|v| v.as_bool()) {
             cfg.eager_state_hash = e;
+        }
+        if let Some(c) = val.get("codec").and_then(|v| v.as_str()) {
+            cfg.codec = AbiCodec::from_name(c).map_err(|e| e.to_string())?;
         }
         if let Some(skill_dir) = val.get("skill_dir").and_then(|v| v.as_str()) {
             if !skill_dir.is_empty() {
@@ -830,7 +833,7 @@ pub unsafe extern "C" fn songbox_export_mcp_tools(skill_dir: *const c_char) -> *
     let res = catch_unwind(AssertUnwindSafe(|| {
         let dir = read_c_str(skill_dir, "skill_dir")?;
         let pkg = SkillPackage::load_from_dir(dir).map_err(|e| e.to_string())?;
-        Ok::<_, String>(pkg.to_mcp_tools().to_string())
+        Ok::<_, String>(pkg.to_mcp_tools_json().to_string())
     }));
     match res {
         Ok(Ok(s)) => to_c_string(s),

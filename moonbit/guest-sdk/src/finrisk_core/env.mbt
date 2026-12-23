@@ -2187,7 +2187,7 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
   let end = ptr + len
   let mut i = @sdk.json_skip_ws_mem(ptr, end)
   if i >= end || @sdk.mem_load8_u(i) != 123 {
-    return parse_action(@sdk.read_utf8(ptr, len))
+    return parse_action(@sdk.read_payload_utf8(ptr, len))
   }
   i = @sdk.json_skip_ws_mem(i + 1, end)
   if i >= end || @sdk.mem_load8_u(i) == 125 {
@@ -2724,7 +2724,7 @@ pub fn EnvState::exec_step_mem(
   let end = in_ptr + in_len
   let mut i = @sdk.json_skip_ws_mem(in_ptr, end)
   if i >= end || @sdk.mem_load8_u(i) != 123 {
-    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+    return match parse_action(@sdk.read_payload_utf8(in_ptr, in_len)) {
       Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
       Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
     }

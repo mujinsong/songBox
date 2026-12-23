@@ -616,6 +616,9 @@ pub fn json_scan_i64_end_mem(pos : Int32, end : Int32) -> Int32 {
   if i == dstart {
     return -1
   }
+  if i - dstart > 1 && mem_load8_u(dstart) == 48 {
+    return -1
+  }
   i
 }
 
@@ -634,4 +637,362 @@ pub fn json_decode_i64_mem(pos : Int32, num_end : Int32) -> Int64 {
     i = i + 1
   }
   if neg { -acc } else { acc }
+}
+
+///|
+extern "wasm" fn bits_i32_to_f64(bits : Int32) -> Double =
+  #|(func (param i32) (result f64) local.get 0 f32.reinterpret_i32 f64.promote_f32)
+
+///|
+extern "wasm" fn bits_i64_to_f64(bits : Int64) -> Double =
+  #|(func (param i64) (result f64) local.get 0 f64.reinterpret_i64)
+
+///|
+fn mp_read_u16_be(cur : Ref[Int32], end : Int32) -> Int32 {
+  if cur.val + 2 > end {
+    return -1
+  }
+  let p = cur.val
+  cur.val = p + 2
+  (mem_load8_u(p) << 8) | mem_load8_u(p + 1)
+}
+
+///|
+fn mp_read_u32_be_i64(cur : Ref[Int32], end : Int32) -> Int64 {
+  if cur.val + 4 > end {
+    return -1L
+  }
+  let p = cur.val
+  cur.val = p + 4
+  (mem_load8_u(p).to_int64() << 24) |
+  (mem_load8_u(p + 1).to_int64() << 16) |
+  (mem_load8_u(p + 2).to_int64() << 8) |
+  mem_load8_u(p + 3).to_int64()
+}
+
+///|
+fn mp_read_u64_be(cur : Ref[Int32], end : Int32) -> UInt64? {
+  if cur.val + 8 > end {
+    return None
+  }
+  let p = cur.val
+  cur.val = p + 8
+  let mut v = 0UL
+  for i = 0; i < 8; i = i + 1 {
+    v = (v << 8) | mem_load8_u(p + i).to_uint64()
+  }
+  Some(v)
+}
+
+///|
+fn mp_write_f64(buf : Buffer, d : Double) -> Unit {
+  if d != d || d > 1.7976931348623157e308 || d < -1.7976931348623157e308 {
+    write_raw_ascii(buf, b"null")
+  } else {
+    buf.write_string_utf8(d.to_string()[:])
+  }
+}
+
+///|
+fn mp_decode_str_len(tag : Int32, cur : Ref[Int32], end : Int32) -> Int32 {
+  if tag >= 0xa0 && tag <= 0xbf {
+    return tag & 0x1f
+  }
+  if tag == 0xd9 {
+    if cur.val + 1 > end {
+      return -1
+    }
+    let n = mem_load8_u(cur.val)
+    cur.val = cur.val + 1
+    return n
+  }
+  if tag == 0xda {
+    return mp_read_u16_be(cur, end)
+  }
+  if tag == 0xdb {
+    let n64 = mp_read_u32_be_i64(cur, end)
+    if n64 < 0L || n64 > (end - cur.val).to_int64() {
+      return -1
+    }
+    return n64.to_int()
+  }
+  -1
+}
+
+///|
+fn msgpack_decode_to_buf(
+  cur : Ref[Int32],
+  end : Int32,
+  buf : Buffer,
+  depth : Int32,
+) -> Bool {
+  if depth > 16 || cur.val >= end {
+    return false
+  }
+  let b = mem_load8_u(cur.val)
+  cur.val = cur.val + 1
+  if b <= 0x7f {
+    write_json_i64_utf8(buf, b.to_int64())
+    return true
+  }
+  if b >= 0xe0 {
+    write_json_i64_utf8(buf, (b - 256).to_int64())
+    return true
+  }
+  if b >= 0xa0 && b <= 0xbf {
+    let slen = b & 0x1f
+    if slen > end - cur.val {
+      return false
+    }
+    let s = read_utf8(cur.val, slen)
+    cur.val = cur.val + slen
+    write_json_str_utf8(buf, s)
+    return true
+  }
+  if b >= 0x90 && b <= 0x9f {
+    let count = b & 0x0f
+    if count > end - cur.val {
+      return false
+    }
+    buf.write_byte(b'[')
+    for i = 0; i < count; i = i + 1 {
+      if i > 0 {
+        buf.write_byte(b',')
+      }
+      if !msgpack_decode_to_buf(cur, end, buf, depth + 1) {
+        return false
+      }
+    }
+    buf.write_byte(b']')
+    return true
+  }
+  if b >= 0x80 && b <= 0x8f {
+    let count = b & 0x0f
+    if count > (end - cur.val) / 2 {
+      return false
+    }
+    buf.write_byte(b'{')
+    for i = 0; i < count; i = i + 1 {
+      if i > 0 {
+        buf.write_byte(b',')
+      }
+      if cur.val >= end {
+        return false
+      }
+      let ktag = mem_load8_u(cur.val)
+      cur.val = cur.val + 1
+      let klen = mp_decode_str_len(ktag, cur, end)
+      if klen < 0 || klen > end - cur.val {
+        return false
+      }
+      let k = read_utf8(cur.val, klen)
+      cur.val = cur.val + klen
+      write_json_str_utf8(buf, k)
+      buf.write_byte(b':')
+      if !msgpack_decode_to_buf(cur, end, buf, depth + 1) {
+        return false
+      }
+    }
+    buf.write_byte(b'}')
+    return true
+  }
+  match b {
+    0xc0 => {
+      write_raw_ascii(buf, b"null")
+      true
+    }
+    0xc2 => {
+      write_raw_ascii(buf, b"false")
+      true
+    }
+    0xc3 => {
+      write_raw_ascii(buf, b"true")
+      true
+    }
+    0xca => {
+      let bits = mp_read_u32_be_i64(cur, end)
+      if bits < 0L {
+        return false
+      }
+      mp_write_f64(buf, bits_i32_to_f64(bits.to_int()))
+      true
+    }
+    0xcb =>
+      match mp_read_u64_be(cur, end) {
+        Some(u) => {
+          mp_write_f64(buf, bits_i64_to_f64(u.reinterpret_as_int64()))
+          true
+        }
+        None => false
+      }
+    0xcc => {
+      if cur.val + 1 > end {
+        return false
+      }
+      let v = mem_load8_u(cur.val)
+      cur.val = cur.val + 1
+      write_json_i64_utf8(buf, v.to_int64())
+      true
+    }
+    0xcd => {
+      let v = mp_read_u16_be(cur, end)
+      if v < 0 {
+        return false
+      }
+      write_json_i64_utf8(buf, v.to_int64())
+      true
+    }
+    0xce => {
+      let v = mp_read_u32_be_i64(cur, end)
+      if v < 0L {
+        return false
+      }
+      write_json_i64_utf8(buf, v)
+      true
+    }
+    0xcf =>
+      match mp_read_u64_be(cur, end) {
+        Some(u) => {
+          if u <= 9223372036854775807UL {
+            write_json_i64_utf8(buf, u.reinterpret_as_int64())
+          } else {
+            buf.write_string_utf8(u.to_string()[:])
+          }
+          true
+        }
+        None => false
+      }
+    0xd0 => {
+      if cur.val + 1 > end {
+        return false
+      }
+      let raw = mem_load8_u(cur.val)
+      cur.val = cur.val + 1
+      let v = if raw >= 128 { raw - 256 } else { raw }
+      write_json_i64_utf8(buf, v.to_int64())
+      true
+    }
+    0xd1 => {
+      let raw = mp_read_u16_be(cur, end)
+      if raw < 0 {
+        return false
+      }
+      let v = if raw >= 32768 { raw - 65536 } else { raw }
+      write_json_i64_utf8(buf, v.to_int64())
+      true
+    }
+    0xd2 => {
+      let raw = mp_read_u32_be_i64(cur, end)
+      if raw < 0L {
+        return false
+      }
+      write_json_i64_utf8(buf, raw.to_int().to_int64())
+      true
+    }
+    0xd3 =>
+      match mp_read_u64_be(cur, end) {
+        Some(u) => {
+          write_json_i64_utf8(buf, u.reinterpret_as_int64())
+          true
+        }
+        None => false
+      }
+    0xd9 | 0xda | 0xdb => {
+      let slen = mp_decode_str_len(b, cur, end)
+      if slen < 0 || slen > end - cur.val {
+        return false
+      }
+      let s = read_utf8(cur.val, slen)
+      cur.val = cur.val + slen
+      write_json_str_utf8(buf, s)
+      true
+    }
+    0xdc | 0xdd => {
+      let count = if b == 0xdc {
+        mp_read_u16_be(cur, end)
+      } else {
+        let c64 = mp_read_u32_be_i64(cur, end)
+        if c64 < 0L || c64 > (end - cur.val).to_int64() {
+          -1
+        } else {
+          c64.to_int()
+        }
+      }
+      if count < 0 || count > end - cur.val {
+        return false
+      }
+      buf.write_byte(b'[')
+      for i = 0; i < count; i = i + 1 {
+        if i > 0 {
+          buf.write_byte(b',')
+        }
+        if !msgpack_decode_to_buf(cur, end, buf, depth + 1) {
+          return false
+        }
+      }
+      buf.write_byte(b']')
+      true
+    }
+    0xde | 0xdf => {
+      let count = if b == 0xde {
+        mp_read_u16_be(cur, end)
+      } else {
+        let c64 = mp_read_u32_be_i64(cur, end)
+        if c64 < 0L || c64 > ((end - cur.val) / 2).to_int64() {
+          -1
+        } else {
+          c64.to_int()
+        }
+      }
+      if count < 0 || count > (end - cur.val) / 2 {
+        return false
+      }
+      buf.write_byte(b'{')
+      for i = 0; i < count; i = i + 1 {
+        if i > 0 {
+          buf.write_byte(b',')
+        }
+        if cur.val >= end {
+          return false
+        }
+        let ktag = mem_load8_u(cur.val)
+        cur.val = cur.val + 1
+        let klen = mp_decode_str_len(ktag, cur, end)
+        if klen < 0 || klen > end - cur.val {
+          return false
+        }
+        let k = read_utf8(cur.val, klen)
+        cur.val = cur.val + klen
+        write_json_str_utf8(buf, k)
+        buf.write_byte(b':')
+        if !msgpack_decode_to_buf(cur, end, buf, depth + 1) {
+          return false
+        }
+      }
+      buf.write_byte(b'}')
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Decodes either a UTF-8 JSON payload (zero overhead when byte 0 < 0x80) or a
+/// MessagePack map/value payload (bounded, max depth 16) into a UTF-8 JSON string.
+pub fn read_payload_utf8(addr : Int32, len : Int32) -> String {
+  if len <= 0 {
+    return ""
+  }
+  let b0 = mem_load8_u(addr)
+  if b0 < 0x80 {
+    return read_utf8(addr, len)
+  }
+  let cur = Ref(addr)
+  let end = addr + len
+  let buf = Buffer(capacity=len * 2 + 16)
+  if msgpack_decode_to_buf(cur, end, buf, 0) && cur.val == end {
+    @utf8.decode_lossy(buf.to_bytes()[:])
+  } else {
+    read_utf8(addr, len)
+  }
 }

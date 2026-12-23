@@ -133,6 +133,8 @@ pub struct CodeModeExecResult {
     pub return_value: i32,
     pub fuel_consumed: u64,
     pub skill_hash: String,
+    #[serde(default)]
+    pub trap_kind: Option<String>,
     pub diagnostics: Option<DistilledDiagnostics>,
 }
 
@@ -530,15 +532,18 @@ impl CodeModeEngine {
         let skill_hash = blake3::hash(script_src.as_bytes()).to_hex().to_string();
 
         if let Some(skill) = self.skill_cache.lock().get(&skill_hash).cloned() {
-            let (ret, fuel_used, exec_us) = self.exec_cached_skill(&skill, param, fuel_budget)?;
+            let (ret, trap_kind, fuel_used, exec_us) =
+                self.exec_cached_skill(&skill, param, fuel_budget)?;
+            let ok = trap_kind.is_none();
             return Ok(CodeModeExecResult {
-                ok: true,
+                ok,
                 cache_hit: true,
                 compile_ms: 0.0,
                 exec_us,
-                return_value: ret,
+                return_value: ret.unwrap_or(0),
                 fuel_consumed: fuel_used,
                 skill_hash,
+                trap_kind,
                 diagnostics: None,
             });
         }
@@ -555,16 +560,18 @@ impl CodeModeEngine {
                     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
                     let skill =
                         self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
-                    let (ret, fuel_used, exec_us) =
+                    let (ret, trap_kind, fuel_used, exec_us) =
                         self.exec_cached_skill(&skill, param, fuel_budget)?;
+                    let ok = trap_kind.is_none();
                     return Ok(CodeModeExecResult {
-                        ok: true,
+                        ok,
                         cache_hit: true,
                         compile_ms: load_ms,
                         exec_us,
-                        return_value: ret,
+                        return_value: ret.unwrap_or(0),
                         fuel_consumed: fuel_used,
                         skill_hash,
+                        trap_kind,
                         diagnostics: None,
                     });
                 }
@@ -601,6 +608,7 @@ impl CodeModeEngine {
                 return_value: 0,
                 fuel_consumed: 0,
                 skill_hash,
+                trap_kind: None,
                 diagnostics: Some(diag),
             });
         }
@@ -610,26 +618,30 @@ impl CodeModeEngine {
             .join("target/wasm/release/build/runner/runner.wasm");
         let raw_wasm_bytes = fs::read(&wasm_path)?;
         let wasm_bytes = try_wasm_opt(self.moon_home.as_deref(), raw_wasm_bytes, &self.skills_dir);
+        let (module, artifact) = self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)?;
+        drop(_guard);
+
+        // Validate `skill_run` export and insert into warm cache BEFORE persisting to disk.
+        let skill =
+            self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
         let tmp_wasm = self
             .skills_dir
             .join(format!("{skill_hash}.{}.tmp", std::process::id()));
         if fs::write(&tmp_wasm, &wasm_bytes).is_ok() {
             let _ = fs::rename(&tmp_wasm, &disk_wasm_path);
         }
-        let (module, artifact) = self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)?;
-        drop(_guard);
-
-        let skill =
-            self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
-        let (ret, fuel_used, exec_us) = self.exec_cached_skill(&skill, param, fuel_budget)?;
+        let (ret, trap_kind, fuel_used, exec_us) =
+            self.exec_cached_skill(&skill, param, fuel_budget)?;
+        let ok = trap_kind.is_none();
         Ok(CodeModeExecResult {
-            ok: true,
+            ok,
             cache_hit: false,
             compile_ms,
             exec_us,
-            return_value: ret,
+            return_value: ret.unwrap_or(0),
             fuel_consumed: fuel_used,
             skill_hash,
+            trap_kind,
             diagnostics: None,
         })
     }
@@ -683,7 +695,14 @@ impl CodeModeEngine {
         module: Module,
         mut_global_names: &[String],
     ) -> Result<Arc<CachedJitSkill>> {
+        if let Some(existing) = self.skill_cache.lock().get(skill_hash).cloned() {
+            return Ok(existing);
+        }
         let (slot, initial_mem) = self.instantiate_warm_slot(&module, mut_global_names)?;
+        let mut cache = self.skill_cache.lock();
+        if let Some(existing) = cache.get(skill_hash).cloned() {
+            return Ok(existing);
+        }
         let mut slots = Vec::new();
         let prev = self.total_warm_slots.fetch_add(1, Ordering::Relaxed);
         if prev < MAX_WARM_JIT_SLOTS {
@@ -696,9 +715,7 @@ impl CodeModeEngine {
             initial_mem,
             warm_slots: Mutex::new(slots),
         });
-        self.skill_cache
-            .lock()
-            .insert(skill_hash.to_string(), Arc::clone(&skill));
+        cache.insert(skill_hash.to_string(), Arc::clone(&skill));
         Ok(skill)
     }
 
@@ -707,8 +724,9 @@ impl CodeModeEngine {
         skill: &CachedJitSkill,
         param: i32,
         fuel_budget: u64,
-    ) -> Result<(i32, u64, u64)> {
+    ) -> Result<(Option<i32>, Option<String>, u64, u64)> {
         let t0 = Instant::now();
+        let budget = fuel_budget.max(1);
         let (mut slot, counted_in_pool) = match skill.warm_slots.lock().pop() {
             Some(s) => (s, true),
             None => {
@@ -717,7 +735,7 @@ impl CodeModeEngine {
                     .build();
                 let mut store = Store::new(&self.jit_engine, limits);
                 store.limiter(|l| l);
-                store.set_fuel(fuel_budget.max(10_000))?;
+                store.set_fuel(budget)?;
                 store.set_epoch_deadline(1_000);
                 let instance = self.jit_linker.instantiate(&mut store, &skill.module)?;
                 let func = instance
@@ -741,7 +759,6 @@ impl CodeModeEngine {
             }
         };
 
-        let budget = fuel_budget.max(10_000);
         slot.store.set_fuel(budget)?;
         slot.store.set_epoch_deadline(1_000);
         let start_fuel = slot.store.get_fuel().unwrap_or(budget);
@@ -756,7 +773,8 @@ impl CodeModeEngine {
                 if counted_in_pool {
                     self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
                 }
-                return Err(e.into());
+                let trap = crate::worker::classify_trap(&e);
+                return Ok((None, Some(trap), used, exec_us));
             }
         };
 
@@ -788,7 +806,7 @@ impl CodeModeEngine {
             }
         }
 
-        Ok((ret, used, exec_us))
+        Ok((Some(ret), None, used, exec_us))
     }
 
     pub fn cached_skill_count(&self) -> usize {

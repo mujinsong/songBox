@@ -259,3 +259,35 @@ def test_batched_multi_prompt_grpo_and_vector_autoreset(tmp_path):
     assert info["turns"] == [0, 1]
     assert vec.close() == 2
     assert pool.pool_metrics()["live_envs"] == 0
+
+
+def test_vector_env_freezes_terminated_slots_without_autoreset(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_freeze", num_workers=2)
+    vec = VectorSandboxEnv(pool, num_envs=2, base_seed=55, max_turns=4, autoreset=False)
+    vec.reset()
+
+    # Env 0 terminates immediately via R1 violation; Env 1 advances normally.
+    obs1, r1, t1, tr1, info1 = vec.step(
+        [
+            {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},
+            {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+        ]
+    )
+    assert t1 == [True, False] and tr1 == [False, False]
+    assert r1[0] == -1.0
+    h0_after_done = pool.state_hash(vec.env_ids[0])
+
+    # Subsequent step must NOT step or mutate Env 0 or double-count its reward.
+    obs2, r2, t2, tr2, info2 = vec.step(
+        [
+            {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+            {"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}},
+        ]
+    )
+    assert t2 == [True, False] and tr2 == [False, False]
+    assert r2[0] == 0.0
+    assert obs2[0] == obs1[0]
+    assert info2["outcomes"][0] is None
+    assert info2["turns"] == [1, 2]
+    assert pool.state_hash(vec.env_ids[0]) == h0_after_done
+    assert vec.close() == 2

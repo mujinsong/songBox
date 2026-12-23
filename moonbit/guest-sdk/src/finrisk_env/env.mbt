@@ -32,11 +32,12 @@ pub fn guest_init(ptr : Int32, len : Int32) -> Int32 {
   let mut scenario = "false_positive_refund"
   let mut short_circuit = true
   if len > 0 {
-    let is_empty_obj = len == 2 &&
+    let is_empty_obj = (len == 2 &&
       @sdk.mem_load8_u(ptr) == 123 &&
-      @sdk.mem_load8_u(ptr + 1) == 125
+      @sdk.mem_load8_u(ptr + 1) == 125) ||
+      (len == 1 && @sdk.mem_load8_u(ptr) == 0x80)
     if !is_empty_obj {
-      let raw = @sdk.read_utf8(ptr, len)
+      let raw = @sdk.read_payload_utf8(ptr, len)
       let parsed = @json.parse(raw) catch { _ => Json::null() }
       match parsed {
         Json::Object(m) => {

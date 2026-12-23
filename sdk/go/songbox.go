@@ -26,6 +26,7 @@ type PoolConfig struct {
 	BaseClockMs            uint64 `json:"base_clock_ms,omitempty"`
 	ClockStepDeltaMs       uint64 `json:"clock_step_delta_ms,omitempty"`
 	EagerStateHash         bool   `json:"eager_state_hash,omitempty"`
+	Codec                  string `json:"codec,omitempty"`
 	SkillDir               string `json:"skill_dir,omitempty"`
 	AllowClock             *bool  `json:"allow_clock,omitempty"`
 	AllowRNG               *bool  `json:"allow_rng,omitempty"`
@@ -106,6 +107,7 @@ type CodeModeExecResult struct {
 	ReturnValue  int32                 `json:"return_value"`
 	FuelConsumed uint64                `json:"fuel_consumed"`
 	SkillHash    string                `json:"skill_hash"`
+	TrapKind     *string               `json:"trap_kind"`
 	Diagnostics  *DistilledDiagnostics `json:"diagnostics"`
 }
 
@@ -186,6 +188,15 @@ func (p *Pool) CreateEnvs(count uint64, baseSeed uint64, initConfigJSON string) 
 
 // ResetBatch resets a batch of environments in parallel.
 func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]StepOutcome, error) {
+	if len(envIDs) == 0 {
+		return []StepOutcome{}, nil
+	}
+	if seeds == nil {
+		seeds = []uint64{}
+	}
+	if configs == nil {
+		configs = []string{}
+	}
 	idsB, _ := json.Marshal(envIDs)
 	seedsB, _ := json.Marshal(seeds)
 	cfgsB, _ := json.Marshal(configs)
@@ -209,6 +220,15 @@ func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]
 
 // StepBatch runs parallel vectorized steps across multiple environments.
 func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, fuelBudget uint64) ([]StepOutcome, error) {
+	if len(envIDs) == 0 && len(actions) == 0 {
+		return []StepOutcome{}, nil
+	}
+	if envIDs == nil {
+		envIDs = []uint64{}
+	}
+	if actions == nil {
+		actions = []string{}
+	}
 	idsB, _ := json.Marshal(envIDs)
 	actsB, _ := json.Marshal(actions)
 	cIDs := C.CString(string(idsB))
@@ -338,6 +358,9 @@ func (p *Pool) StateHash(envID uint64) (string, error) {
 
 // StateHashBatch computes BLAKE3 canonical state hashes for a batch of environments in parallel.
 func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
+	if len(envIDs) == 0 {
+		return []string{}, nil
+	}
 	idsB, _ := json.Marshal(envIDs)
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
@@ -367,6 +390,9 @@ func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
 
 // EvaluateBatch runs co-located guest_verify across multiple environments in parallel.
 func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
+	if len(envIDs) == 0 {
+		return []EvalOutcome{}, nil
+	}
 	idsB, _ := json.Marshal(envIDs)
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
@@ -420,6 +446,9 @@ func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
 
 // RemoveEnvs releases a batch of environment handles in shard-grouped order.
 func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
+	if len(envIDs) == 0 {
+		return 0, nil
+	}
 	idsB, _ := json.Marshal(envIDs)
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
@@ -543,6 +572,9 @@ func (c *CodeModeEngine) Close() {
 
 // RegisterSymbols adds known identifiers for Levenshtein typo suggestions.
 func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
+	if len(symbols) == 0 {
+		return nil
+	}
 	b, err := json.Marshal(symbols)
 	if err != nil {
 		return err

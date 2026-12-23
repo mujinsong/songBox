@@ -127,6 +127,8 @@ pub fn mem_write_str_framed(Int32, Int32, String) -> Int32
 
 pub fn read_bytes_from_mem(Int32, Int32) -> Bytes
 
+pub fn read_payload_utf8(Int32, Int32) -> String
+
 pub fn read_utf8(Int32, Int32) -> String
 
 pub fn wasm_memory_pages() -> Int32

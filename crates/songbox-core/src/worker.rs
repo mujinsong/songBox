@@ -587,7 +587,9 @@ impl HotWorker {
     }
 
     /// Surgically zeroes only the MMIO bytes touched during the call (header + input + output
-    /// + bus scratch only if a host bus callback fired).
+    /// + bus scratch only if a host bus callback fired). Clamps scratch zeroing strictly below
+    /// `MMIO_SCRATCH_END` on static-MMIO modules (and `HDR_END` on dynamic-alloc modules) so
+    /// heap allocations returned by `guest_free` are never overwritten.
     fn zero_dirty_mmio(&mut self, in_ptr: i32, in_len: usize, out_ptr: usize, out_len: usize) {
         let bus_touched = self.store.data().bus_touched;
         let data = self.memory.data_mut(&mut self.store);
@@ -596,28 +598,36 @@ impl HotWorker {
         let hdr_end = HDR_END.min(mem_len);
         data[..hdr_end].fill(0);
 
+        let scratch_cap = if self.uses_static_mmio_in_buf {
+            MMIO_SCRATCH_END.min(mem_len)
+        } else {
+            hdr_end
+        };
+
         if in_len > 0 && in_ptr >= 0 {
-            let start = (in_ptr as usize).min(mem_len);
-            let end = start.saturating_add(in_len).min(mem_len);
+            let start = (in_ptr as usize).min(scratch_cap);
+            let end = start.saturating_add(in_len).min(scratch_cap);
             if end > start {
                 data[start..end].fill(0);
             }
         }
 
         if out_len > 0 {
-            let start = out_ptr.min(mem_len);
-            let end = start.saturating_add(out_len).min(mem_len);
+            let start = out_ptr.min(scratch_cap);
+            let end = start.saturating_add(out_len).min(scratch_cap);
             if end > start {
                 data[start..end].fill(0);
             }
         }
 
-        if bus_touched {
-            let bstart = BUS_SCRATCH_START.min(mem_len);
-            let bend = BUS_SCRATCH_END.min(mem_len);
+        if bus_touched && self.uses_static_mmio_in_buf {
+            let bstart = BUS_SCRATCH_START.min(scratch_cap);
+            let bend = BUS_SCRATCH_END.min(scratch_cap);
             if bend > bstart {
                 data[bstart..bend].fill(0);
             }
+        }
+        if bus_touched {
             self.store.data_mut().bus_touched = false;
         }
     }
@@ -928,7 +938,7 @@ impl HotWorker {
         let encoded = self.codec.encode_json_str(payload_json);
         let len = encoded.len() as i32;
 
-        self.store.set_fuel(fuel_budget.max(10_000))?;
+        self.store.set_fuel(fuel_budget.max(1))?;
         self.store.set_epoch_deadline(epoch_deadline_ticks.max(1));
 
         // Clear chunk/page resident stamps BEFORE guest mutates linear memory so any
@@ -973,11 +983,12 @@ impl HotWorker {
         };
 
         if len > 0 {
-            let start = ptr as usize;
-            let end = start + encoded.len();
-            if end > self.memory.data_size(&self.store) {
+            let mem_size = self.memory.data_size(&self.store);
+            let start = if ptr >= 0 { ptr as usize } else { mem_size + 1 };
+            let Some(end) = start.checked_add(encoded.len()).filter(|&e| e <= mem_size) else {
+                self.invalidate_pin();
                 return Err(SongBoxError::ProtocolError("guest_alloc out of bounds".into()));
-            }
+            };
             self.memory.data_mut(&mut self.store)[start..end].copy_from_slice(&encoded);
         }
 
@@ -1010,7 +1021,22 @@ impl HotWorker {
         }
 
         if len > 0 && !use_static_in_buf {
-            let _ = self.fn_free.call(&mut self.store, (ptr, len));
+            if let Err(err) = self.fn_free.call(&mut self.store, (ptr, len)) {
+                let trap_kind = classify_trap(&err);
+                self.invalidate_pin();
+                return Ok(WorkerExecResult {
+                    status: 3,
+                    response_json: format!(
+                        r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
+                        serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"trap\"".into())
+                    ),
+                    prune_branch: false,
+                    fuel_consumed,
+                    memory_bytes: mem_bytes,
+                    trap_kind: Some(trap_kind),
+                    canonical_guest_json: None,
+                });
+            }
         }
         let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
         if commit_outbox_on_ok {
@@ -1020,7 +1046,12 @@ impl HotWorker {
                 self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
             }
         }
-        self.zero_dirty_mmio(ptr, encoded.len(), out_ptr, out_len);
+        let in_zero_len = if use_static_in_buf {
+            encoded.len()
+        } else {
+            0
+        };
+        self.zero_dirty_mmio(ptr, in_zero_len, out_ptr, out_len);
 
         let canonical_guest_json = if eager_state_hash {
             self.read_canonical_guest_state()
@@ -1046,7 +1077,7 @@ enum CallKind {
     Verify,
 }
 
-fn classify_trap(err: &anyhow::Error) -> String {
+pub(crate) fn classify_trap(err: &anyhow::Error) -> String {
     if let Some(trap) = err.downcast_ref::<Trap>() {
         return match trap {
             Trap::OutOfFuel => "OutOfFuel".to_string(),

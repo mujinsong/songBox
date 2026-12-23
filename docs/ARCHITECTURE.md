@@ -40,7 +40,7 @@
 ### 2.2 微秒级三元组快照与分层 CoW 分叉（破局状态不可逆）
 
 - **锁定 `--target wasm` 连续线性内存后端**：MoonBit 在该后端采用编译期 **Perceus 精确引用计数**，无后台追踪式 GC 线程，堆状态紧凑驻留在连续线性内存中，轮次边界调用栈自然归零。
-- **自动导出全部未导出可变 Globals**：编译器通常将影子栈指针与分配器游标存放在未导出的可变 Wasm `Global` 中；`instrument_mutable_globals()` 在编译前利用 `wasmparser` + `wasm-encoder` 扫描 `ImportSection`、`GlobalSection` 与 `ExportSection`，将缺失导出的可变全局变量自动补充为 `__songbox_mut_global_{idx}`，确保快照与恢复 **100% 一致**（`finrisk_env.wasm` 共自动捕获 9 个可变 Globals）。
+- **自动导出全部未导出可变 Globals**：编译器通常将影子栈指针与分配器游标存放在未导出的可变 Wasm `Global` 中；`instrument_mutable_globals()` 在编译前利用 `wasmparser` + `wasm-encoder` 扫描 `ImportSection`、`GlobalSection` 与 `ExportSection`，将缺失导出的可变全局变量自动补充为 `__songbox_mut_global_{idx}`，确保快照与恢复 **100% 一致**（`finrisk_env.wasm` 共自动捕获 11 个可变 Globals）。
 - **原子“三元组快照”契约 (`TripletSnapshot`)**：
   1. `MemorySnapshot`（单调时间戳 `CowChunk<N>` + 独享原地复用 + 无锁零块 CoW）：
      - 每个非零块封装为 `CowChunk<N> { stamp: u64, data: [u8; N] }`（全局单调 64 位版本戳，`ZERO_STAMP_SENTINEL = 1` 表示全零块），热槽位比对 `loaded_*_stamps` 彻底根绝堆分配器 ABA 问题；

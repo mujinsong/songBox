@@ -40,6 +40,7 @@ class CodeModeExecResult:
     fuel_consumed: int
     skill_hash: str
     diagnostics: Optional[DistilledDiagnostics]
+    trap_kind: Optional[str] = None
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "CodeModeExecResult":
@@ -53,6 +54,7 @@ class CodeModeExecResult:
             fuel_consumed=int(d["fuel_consumed"]),
             skill_hash=str(d["skill_hash"]),
             diagnostics=diag,
+            trap_kind=d.get("trap_kind"),
         )
 
 
@@ -135,36 +137,46 @@ class CodeModeEngine:
                 "steps": [],
             }
         pre_snap = pool.snapshot(env_id)
-        exec_res = self.run_script_jit(script_src, param=param, fuel_budget=fuel_budget)
-        if not exec_res.ok:
-            pool.rollback(env_id, pre_snap)
-            return {
-                "ok": False,
-                "stage": "jit_exec",
-                "rolled_back": True,
-                "diagnostics": exec_res.diagnostics,
-                "exec": exec_res,
-                "steps": [],
-            }
-        steps = []
-        for action in actions_builder(exec_res):
-            out = pool.step_transactional(env_id, action, fuel_budget=fuel_budget)
-            steps.append(out)
-            if out.status != 0 or out.trap_kind is not None:
+        try:
+            exec_res = self.run_script_jit(script_src, param=param, fuel_budget=fuel_budget)
+            if not exec_res.ok:
                 pool.rollback(env_id, pre_snap)
                 return {
                     "ok": False,
-                    "stage": "tool_step",
+                    "stage": "jit_exec",
                     "rolled_back": True,
-                    "diagnostics": None,
+                    "trap_kind": exec_res.trap_kind,
+                    "diagnostics": exec_res.diagnostics,
                     "exec": exec_res,
-                    "steps": steps,
+                    "steps": [],
                 }
-        return {
-            "ok": True,
-            "stage": "committed",
-            "rolled_back": False,
-            "diagnostics": diag,
-            "exec": exec_res,
-            "steps": steps,
-        }
+            steps = []
+            try:
+                for action in actions_builder(exec_res):
+                    out = pool.step_transactional(env_id, action, fuel_budget=fuel_budget)
+                    steps.append(out)
+                    if out.status != 0 or out.trap_kind is not None:
+                        pool.rollback(env_id, pre_snap)
+                        return {
+                            "ok": False,
+                            "stage": "tool_step",
+                            "rolled_back": True,
+                            "trap_kind": out.trap_kind,
+                            "diagnostics": None,
+                            "exec": exec_res,
+                            "steps": steps,
+                        }
+            except Exception:
+                pool.rollback(env_id, pre_snap)
+                raise
+            return {
+                "ok": True,
+                "stage": "committed",
+                "rolled_back": False,
+                "trap_kind": None,
+                "diagnostics": diag,
+                "exec": exec_res,
+                "steps": steps,
+            }
+        finally:
+            pool.remove_snapshot(pre_snap)

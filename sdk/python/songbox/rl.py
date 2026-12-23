@@ -375,6 +375,9 @@ class VectorSandboxEnv:
             self.num_envs, base_seed=self.base_seed, init_config=self.init_config
         )
         self._turns: List[int] = [0] * self.num_envs
+        self._terminated: List[bool] = [False] * self.num_envs
+        self._truncated: List[bool] = [False] * self.num_envs
+        self._last_obs: List[Dict[str, Any]] = [{} for _ in range(self.num_envs)]
 
     def reset(
         self,
@@ -394,7 +397,10 @@ class VectorSandboxEnv:
         )
         outcomes = self.pool.reset_batch(self.env_ids, seeds=seed_list, configs=cfg_list)
         self._turns = [0] * self.num_envs
+        self._terminated = [False] * self.num_envs
+        self._truncated = [False] * self.num_envs
         obs = [o.response for o in outcomes]
+        self._last_obs = list(obs)
         return obs, {"env_ids": list(self.env_ids), "outcomes": outcomes}
 
     def step(
@@ -405,37 +411,61 @@ class VectorSandboxEnv:
             raise ValueError(
                 f"expected {self.num_envs} actions, got {len(actions)}"
             )
-        outcomes = self.pool.step_batch(
-            self.env_ids,
-            actions,
-            transactional=self.transactional,
-            fuel_budget=self.fuel_budget,
-        )
-        obs: List[Dict[str, Any]] = []
+        if self.autoreset:
+            active_idx = list(range(self.num_envs))
+        else:
+            active_idx = [
+                i
+                for i in range(self.num_envs)
+                if not (self._terminated[i] or self._truncated[i])
+            ]
+
+        full_batch = len(active_idx) == self.num_envs
+        obs: List[Dict[str, Any]] = list(self._last_obs)
         rewards: List[float] = [0.0] * self.num_envs
-        terminated: List[bool] = [False] * self.num_envs
-        truncated: List[bool] = [False] * self.num_envs
+        terminated: List[bool] = list(self._terminated)
+        truncated: List[bool] = list(self._truncated)
+        outcomes_full: List[Optional[StepOutcome]] = [None] * self.num_envs
         to_eval_indices: List[int] = []
         to_eval_env_ids: List[int] = []
 
-        for i, (act, out) in enumerate(zip(actions, outcomes)):
-            self._turns[i] += 1
-            obs.append(out.response)
-            act_name = _extract_action_name(act, self.terminal_actions)
-            if out.prune_branch:
-                terminated[i] = True
-                rewards[i] = self.pruned_reward
-            elif out.trap_kind is not None:
-                truncated[i] = True
-                rewards[i] = self.pruned_reward
+        if active_idx:
+            if full_batch:
+                step_env_ids = self.env_ids
+                step_actions = actions
             else:
-                if act_name in self.terminal_actions:
+                step_env_ids = [self.env_ids[i] for i in active_idx]
+                step_actions = [actions[i] for i in active_idx]
+
+            active_outcomes = self.pool.step_batch(
+                step_env_ids,
+                step_actions,
+                transactional=self.transactional,
+                fuel_budget=self.fuel_budget,
+            )
+
+            for i, out in zip(active_idx, active_outcomes):
+                act = actions[i]
+                outcomes_full[i] = out
+                self._turns[i] += 1
+                resp = out.response
+                obs[i] = resp
+                self._last_obs[i] = resp
+                act_name = _extract_action_name(act, self.terminal_actions)
+                if out.prune_branch:
                     terminated[i] = True
-                elif self._turns[i] >= self.max_turns:
+                    rewards[i] = self.pruned_reward
+                elif out.trap_kind is not None:
                     truncated[i] = True
-                if terminated[i] or truncated[i]:
-                    to_eval_indices.append(i)
-                    to_eval_env_ids.append(self.env_ids[i])
+                    rewards[i] = self.pruned_reward
+                else:
+                    if act_name in self.terminal_actions:
+                        terminated[i] = True
+                    elif self._turns[i] >= self.max_turns:
+                        truncated[i] = True
+                    if terminated[i] or truncated[i]:
+                        to_eval_indices.append(i)
+                        to_eval_env_ids.append(self.env_ids[i])
 
         eval_map: Dict[int, EvalOutcome] = {}
         if to_eval_env_ids:
@@ -444,8 +474,11 @@ class VectorSandboxEnv:
                 rewards[idx] = float(self.reward_fn(ev))
                 eval_map[idx] = ev
 
+        self._terminated = list(terminated)
+        self._truncated = list(truncated)
+
         info: Dict[str, Any] = {
-            "outcomes": outcomes,
+            "outcomes": outcomes_full,
             "eval_outcomes": eval_map,
             "turns": list(self._turns),
         }
@@ -464,8 +497,12 @@ class VectorSandboxEnv:
                     configs=[self.init_config] * len(done_indices),
                 )
                 for idx, ro in zip(done_indices, reset_outs):
-                    obs[idx] = ro.response
+                    ro_resp = ro.response
+                    obs[idx] = ro_resp
+                    self._last_obs[idx] = ro_resp
                     self._turns[idx] = 0
+                    self._terminated[idx] = False
+                    self._truncated[idx] = False
                 info["turns"] = list(self._turns)
 
         return obs, rewards, terminated, truncated, info
@@ -476,4 +513,7 @@ class VectorSandboxEnv:
         removed = self.pool.remove_envs(self.env_ids)
         self.env_ids = []
         self._turns = []
+        self._terminated = []
+        self._truncated = []
+        self._last_obs = []
         return removed

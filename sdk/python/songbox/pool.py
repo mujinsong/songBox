@@ -26,11 +26,11 @@ class SandboxPool:
         base_clock_ms: int = 1_700_000_000_000,
         clock_step_delta_ms: int = 1_000,
         codec: str = "json",
-        allow_clock: bool = True,
-        allow_rng: bool = True,
-        allow_memfs: bool = True,
-        allow_http: bool = True,
-        allow_outbox: bool = True,
+        allow_clock: Optional[bool] = None,
+        allow_rng: Optional[bool] = None,
+        allow_memfs: Optional[bool] = None,
+        allow_http: Optional[bool] = None,
+        allow_outbox: Optional[bool] = None,
         skill_dir: Optional[str | Path] = None,
         max_trajectory_records: int = 8_192,
         eager_state_hash: bool = False,
@@ -39,11 +39,17 @@ class SandboxPool:
             pol = json.loads(
                 _native.NativeSkillPackage.from_dir(str(skill_dir)).capability_policy_json()
             )
-            allow_clock = bool(pol["allow_clock"])
-            allow_rng = bool(pol["allow_rng"])
-            allow_memfs = bool(pol["allow_memfs"])
-            allow_http = bool(pol["allowed_http_prefixes"])
-            allow_outbox = bool(pol["allow_outbox"])
+            eff_clock = bool(pol["allow_clock"]) if allow_clock is None else bool(allow_clock)
+            eff_rng = bool(pol["allow_rng"]) if allow_rng is None else bool(allow_rng)
+            eff_memfs = bool(pol["allow_memfs"]) if allow_memfs is None else bool(allow_memfs)
+            eff_http = bool(pol["allowed_http_prefixes"]) if allow_http is None else bool(allow_http)
+            eff_outbox = bool(pol["allow_outbox"]) if allow_outbox is None else bool(allow_outbox)
+        else:
+            eff_clock = True if allow_clock is None else bool(allow_clock)
+            eff_rng = True if allow_rng is None else bool(allow_rng)
+            eff_memfs = True if allow_memfs is None else bool(allow_memfs)
+            eff_http = True if allow_http is None else bool(allow_http)
+            eff_outbox = True if allow_outbox is None else bool(allow_outbox)
         self.wasm_path = str(wasm_path)
         self._inner = _native.NativeSandboxPool(
             self.wasm_path,
@@ -56,11 +62,11 @@ class SandboxPool:
             base_clock_ms=base_clock_ms,
             clock_step_delta_ms=clock_step_delta_ms,
             codec=codec,
-            allow_clock=allow_clock,
-            allow_rng=allow_rng,
-            allow_memfs=allow_memfs,
-            allow_http=allow_http,
-            allow_outbox=allow_outbox,
+            allow_clock=eff_clock,
+            allow_rng=eff_rng,
+            allow_memfs=eff_memfs,
+            allow_http=eff_http,
+            allow_outbox=eff_outbox,
             max_trajectory_records=max_trajectory_records,
             eager_state_hash=eager_state_hash,
         )

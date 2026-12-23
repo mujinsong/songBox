@@ -200,10 +200,7 @@ impl PySandboxPool {
         cfg.default_epoch_deadline_ms = default_epoch_deadline_ms;
         cfg.base_clock_ms = base_clock_ms;
         cfg.clock_step_delta_ms = clock_step_delta_ms;
-        cfg.codec = match codec {
-            "msgpack" => AbiCodec::Msgpack,
-            _ => AbiCodec::Json,
-        };
+        cfg.codec = AbiCodec::from_name(codec).map_err(py_err)?;
         cfg.policy = CapabilityPolicy {
             allow_clock,
             allow_rng,

@@ -420,4 +420,48 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || !reloaded.OK || !reloaded.CacheHit || reloaded.ReturnValue != 120025 {
 		t.Fatalf("disk-cache reload RunScriptJIT failed: %+v err=%v", reloaded, err)
 	}
+
+	// CodeMode runtime trap returns OK=false and TrapKind="OutOfFuel" gracefully.
+	loopSrc := "///|\n#export_name(\"skill_run\")\npub fn skill_run(_seed : Int32) -> Int32 {\n  let mut x : Int32 = 0\n  while true {\n    x = x + 1\n  }\n  x\n}\n"
+	loopRes, err := cm.RunScriptJIT(loopSrc, 0, 15_000)
+	if err != nil || loopRes.OK || loopRes.TrapKind == nil || *loopRes.TrapKind != "OutOfFuel" {
+		t.Fatalf("expected graceful OutOfFuel trap from RunScriptJIT, got %+v err=%v", loopRes, err)
+	}
+
+	// Nil slices across Go batch APIs return empty results cleanly without native errors.
+	if res, err := rPool.StepBatch(nil, nil, true, 0); err != nil || len(res) != 0 {
+		t.Fatalf("expected empty StepBatch(nil, nil), got %+v err=%v", res, err)
+	}
+	if hs, err := rPool.StateHashBatch(nil); err != nil || len(hs) != 0 {
+		t.Fatalf("expected empty StateHashBatch(nil), got %+v err=%v", hs, err)
+	}
+	if evs, err := rPool.EvaluateBatch(nil); err != nil || len(evs) != 0 {
+		t.Fatalf("expected empty EvaluateBatch(nil), got %+v err=%v", evs, err)
+	}
+	if n, err := rPool.RemoveEnvs(nil); err != nil || n != 0 {
+		t.Fatalf("expected 0 RemoveEnvs(nil), got %d err=%v", n, err)
+	}
+	if err := cm.RegisterSymbols(nil); err != nil {
+		t.Fatalf("RegisterSymbols(nil) failed: %v", err)
+	}
+
+	// MsgPack codec end-to-end via Go CGO pool.
+	mpPool, err := NewPool(PoolConfig{
+		WasmPath:   wasmPath,
+		CacheDir:   t.TempDir(),
+		NumWorkers: 2,
+		Codec:      "msgpack",
+	})
+	if err != nil {
+		t.Fatalf("NewPool msgpack failed: %v", err)
+	}
+	defer mpPool.Close()
+	mpEnvs, err := mpPool.CreateEnvs(1, 13, "{}")
+	if err != nil {
+		t.Fatalf("msgpack CreateEnvs failed: %v", err)
+	}
+	mpOut, err := mpPool.StepTransactional(mpEnvs[0], `{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`, 0)
+	if err != nil || mpOut.Status != 0 || !strings.Contains(mpOut.ResponseJSON, `"verified":true`) {
+		t.Fatalf("msgpack StepTransactional failed: %+v err=%v", mpOut, err)
+	}
 }

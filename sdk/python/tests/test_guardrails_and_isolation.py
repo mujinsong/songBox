@@ -64,3 +64,17 @@ def test_memory_page_hard_cap(pool):
     assert bomb.trap_kind is not None
     assert bomb.rolled_back is True
     assert pool.state_hash(env_id) == pre_hash
+
+
+def test_strict_low_fuel_budget_not_clamped(pool):
+    [env_id] = pool.create_envs(1, base_seed=66)
+    pre_hash = pool.state_hash(env_id)
+    trap = pool.step_transactional(
+        env_id,
+        {"action": "lookup_customer", "args": {"user_id": "USR-1001"}},
+        fuel_budget=1_000,
+    )
+    assert trap.trap_kind == "OutOfFuel"
+    assert trap.rolled_back is True
+    assert trap.fuel_consumed <= 1_000
+    assert pool.state_hash(env_id) == pre_hash

@@ -617,3 +617,54 @@ test "sdk_json_scanners_and_zero_heap_outbox_parity" {
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "rfc8259_leading_zero_and_msgpack_payload_decode" {
+  let in_buf = FixedArray::make(1024, b'\x00')
+  let in_ptr = @sdk.fixed_bytes_ptr(in_buf)
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+  let fx = @finrisk_core.HostEffects::noop()
+
+  // RFC 8259 rejects leading-zero integers like 0123 and -01, while allowing 0 and -0.
+  let bad_nums : Array[Bytes] = [
+    b"{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":0123}}",
+    b"{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":-01}}",
+  ]
+  let env = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  for raw in bad_nums {
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    assert_true(@finrisk_core.parse_action_mem(in_ptr, n) is Err(_))
+    let (st, _, _) = env.exec_step_mem(in_ptr, n, out_ptr, 8192, 1000L, 0UL, fx)
+    assert_eq(st, @sdk.STATUS_PROTOCOL_ERR)
+  }
+  let zero_ok : Bytes = b"{\"action\":\"__test_inflate_state\",\"args\":{\"kilobytes\":0}}"
+  let zn = @sdk.write_bytes_to_mem(in_ptr, zero_ok)
+  assert_true(@finrisk_core.parse_action_mem(in_ptr, zn) is Ok(_))
+  let neg_zero_ok : Bytes = b"{\"action\":\"__test_inflate_state\",\"args\":{\"kilobytes\":-0}}"
+  let nzn = @sdk.write_bytes_to_mem(in_ptr, neg_zero_ok)
+  assert_true(@finrisk_core.parse_action_mem(in_ptr, nzn) is Ok(_))
+
+  // MessagePack fixmap: {"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}
+  let mp_kyc : Bytes = b"\x82\xa6action\xaaverify_kyc\xa4args\x82\xa7user_id\xa8USR-1001\xa7kyc_pin\xa44829"
+  let mkn = @sdk.write_bytes_to_mem(in_ptr, mp_kyc)
+  let (ms1, mn1, _) = env.exec_step_mem(in_ptr, mkn, out_ptr, 8192, 2000L, 0UL, fx)
+  assert_eq(ms1, @sdk.STATUS_OK)
+  assert_true(@utf8.decode_lossy(slice_fixed_bytes(out_buf, mn1)[:]).contains("\"verified\":true"))
+
+  // MessagePack fixmap with uint32 amount_cents (0xce 0x000109a0 = 68000):
+  // {"action":"issue_refund","args":{"account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000}}
+  let mp_ref : Bytes = b"\x82\xa6action\xacissue_refund\xa4args\x83\xaaaccount_id\xa8ACC-1001\xa8order_id\xa8ORD-9001\xacamount_cents\xce\x00\x01\x09\xa0"
+  let mrn = @sdk.write_bytes_to_mem(in_ptr, mp_ref)
+  match @finrisk_core.parse_action_mem(in_ptr, mrn) {
+    Ok(IssueRefund(account_id~, order_id~, amount_cents~)) => {
+      assert_eq(account_id, "ACC-1001")
+      assert_eq(order_id, "ORD-9001")
+      assert_eq(amount_cents, 68000L)
+    }
+    _ => fail("expected IssueRefund from msgpack")
+  }
+
+  assert_eq(in_buf.length(), 1024)
+  assert_eq(out_buf.length(), 8192)
+}

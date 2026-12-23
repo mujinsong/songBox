@@ -22,42 +22,42 @@
 <text x="434" y="122" fill="#f1f5f9" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">2. Rollout Throughput (steps/s)</text>
 <text x="434" y="140" fill="#94a3b8" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">Higher is better (log10 scale, tx steps)</text>
 <line x1="436" y1="360" x2="764" y2="360" stroke="#334155" stroke-width="1"/>
-<rect x="453.2" y="170.1" width="47.6" height="189.9" rx="5" fill="#06b6d4"/>
-<text x="477.0" y="163.1" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">171,080/s</text>
+<rect x="453.2" y="170.2" width="47.6" height="189.8" rx="5" fill="#06b6d4"/>
+<text x="477.0" y="163.2" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">167,967/s</text>
 <text x="477.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">SongBox</text>
 <text x="477.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Hot pinned)</text>
-<rect x="535.2" y="171.2" width="47.6" height="188.8" rx="5" fill="#10b981"/>
-<text x="559.0" y="164.2" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">159,964/s</text>
+<rect x="535.2" y="173.1" width="47.6" height="186.9" rx="5" fill="#10b981"/>
+<text x="559.0" y="166.1" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">139,030/s</text>
 <text x="559.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">SongBox</text>
 <text x="559.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(10k swap)</text>
-<rect x="617.2" y="212.4" width="47.6" height="147.6" rx="5" fill="#f59e0b"/>
-<text x="641.0" y="205.4" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">11,721/s</text>
+<rect x="617.2" y="210.6" width="47.6" height="149.4" rx="5" fill="#f59e0b"/>
+<text x="641.0" y="203.6" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">12,934/s</text>
 <text x="641.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">Python MP</text>
 <text x="641.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(IPC Pipe)</text>
-<rect x="699.2" y="267.7" width="47.6" height="92.3" rx="5" fill="#ef4444"/>
-<text x="723.0" y="260.7" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">350/s</text>
+<rect x="699.2" y="267.6" width="47.6" height="92.4" rx="5" fill="#ef4444"/>
+<text x="723.0" y="260.6" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">350/s</text>
 <text x="723.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">Docker</text>
 <text x="723.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Ref RPC)</text>
   <rect x="808" y="96" width="368" height="320" rx="12" fill="#131926" stroke="#263248" stroke-width="1"/>
 <text x="826" y="122" fill="#f1f5f9" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">3. State Fork Latency (p50 us)</text>
 <text x="826" y="140" fill="#94a3b8" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">Lower is better (microseconds, log10 scale)</text>
 <line x1="828" y1="360" x2="1156" y2="360" stroke="#334155" stroke-width="1"/>
-<rect x="845.2" y="325.0" width="47.6" height="35.0" rx="5" fill="#06b6d4"/>
-<text x="869.0" y="318.0" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">1.3 us</text>
+<rect x="845.2" y="353.6" width="47.6" height="6.4" rx="5" fill="#06b6d4"/>
+<text x="869.0" y="346.6" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">1.5 us</text>
 <text x="869.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">SongBox</text>
 <text x="869.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(GRPO avg)</text>
-<rect x="927.2" y="333.9" width="47.6" height="26.1" rx="5" fill="#10b981"/>
-<text x="951.0" y="326.9" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">0.7 us</text>
+<rect x="927.2" y="353.8" width="47.6" height="6.2" rx="5" fill="#10b981"/>
+<text x="951.0" y="346.8" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">1.1 us</text>
 <text x="951.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">SongBox</text>
 <text x="951.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Single p50)</text>
-<rect x="1009.2" y="264.3" width="47.6" height="95.7" rx="5" fill="#f59e0b"/>
-<text x="1033.0" y="257.3" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">118 us</text>
+<rect x="1009.2" y="282.5" width="47.6" height="77.5" rx="5" fill="#f59e0b"/>
+<text x="1033.0" y="275.5" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">131 us</text>
 <text x="1033.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">Python MP</text>
 <text x="1033.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Pickle IPC)</text>
-<rect x="1091.2" y="167.6" width="47.6" height="192.4" rx="5" fill="#ef4444"/>
-<text x="1115.0" y="160.6" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">150 ms</text>
+<rect x="1091.2" y="170.3" width="47.6" height="189.7" rx="5" fill="#ef4444"/>
+<text x="1115.0" y="163.3" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">150 ms</text>
 <text x="1115.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">Docker</text>
 <text x="1115.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(CRIU Ref)</text>
   <rect x="24" y="432" width="1152" height="34" rx="8" fill="#172033" stroke="#263248" stroke-width="1"/>
-  <text x="600" y="454" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="600" font-family="ui-monospace, monospace">ComplianceDFA Pruning: 31.2% saved (300/800 pruned T1)  |  Verify hot/cold p50: 4.0/7.0 us  |  CodeMode JIT p50: 1.0 us  |  .wasm: 106.6 KB</text>
+  <text x="600" y="454" text-anchor="middle" fill="#a7f3d0" font-size="12" font-weight="600" font-family="ui-monospace, monospace">ComplianceDFA Pruning: 31.2% saved (300/800 pruned T1)  |  Verify hot/cold p50: 4.0/7.0 us  |  CodeMode JIT p50: 1.0 us  |  .wasm: 111.1 KB</text>
 </svg>

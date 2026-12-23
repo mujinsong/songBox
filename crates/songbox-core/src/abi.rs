@@ -36,6 +36,16 @@ impl Default for AbiCodec {
 }
 
 impl AbiCodec {
+    pub fn from_name(name: &str) -> crate::error::Result<Self> {
+        match name {
+            "json" => Ok(Self::Json),
+            "msgpack" => Ok(Self::Msgpack),
+            other => Err(crate::error::SongBoxError::InvalidArgument(format!(
+                "unsupported codec: {other}"
+            ))),
+        }
+    }
+
     pub fn encode_json_str<'a>(&self, json_str: &'a str) -> std::borrow::Cow<'a, [u8]> {
         match self {
             Self::Json => std::borrow::Cow::Borrowed(json_str.as_bytes()),
@@ -56,6 +66,13 @@ impl AbiCodec {
         match self {
             Self::Json => String::from_utf8_lossy(bytes).into_owned(),
             Self::Msgpack => {
+                if matches!(bytes.first(), Some(b'{' | b'[' | b' ' | b'\t' | b'\r' | b'\n')) {
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        if serde_json::from_str::<serde_json::Value>(s).is_ok() {
+                            return s.to_owned();
+                        }
+                    }
+                }
                 if let Ok(val) = rmp_serde::from_slice::<serde_json::Value>(bytes) {
                     serde_json::to_string(&val).unwrap_or_default()
                 } else {

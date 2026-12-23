@@ -54,7 +54,7 @@ class McpSandboxServer:
         self.fuel_budget = fuel_budget
         self.package = SkillPackage.from_dir(self.skill_dir)
 
-    def handle_request(self, request: str | Dict[str, Any]) -> Dict[str, Any]:
+    def handle_request(self, request: str | Dict[str, Any] | List[Dict[str, Any]]) -> Any:
         return self.pool.handle_mcp_rpc(
             self.skill_dir, self.env_id, request, fuel_budget=self.fuel_budget
         )
@@ -74,6 +74,6 @@ class McpSandboxServer:
                 and str(parsed.get("method", "")).startswith("notifications/")
             )
             resp = self.handle_request(line)
-            if not is_notification:
+            if not is_notification and not (isinstance(resp, list) and len(resp) == 0):
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()
