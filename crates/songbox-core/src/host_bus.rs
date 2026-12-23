@@ -130,6 +130,7 @@ pub struct HostCtx {
     pub memfs: Arc<BTreeMap<String, Arc<[u8]>>>,
     pub memfs_bytes: usize,
     pub http_stubs: Arc<SemanticStubRegistry>,
+    pub http_stubs_version: u64,
     pub outbox: Vec<OutboxEvent>,
     pub committed_outbox_cursor: usize,
     pub policy: Arc<CapabilityPolicy>,
@@ -151,6 +152,7 @@ impl HostCtx {
             memfs: Arc::new(BTreeMap::new()),
             memfs_bytes: 0,
             http_stubs,
+            http_stubs_version: 0,
             outbox: Vec::new(),
             committed_outbox_cursor: 0,
             policy,
@@ -178,6 +180,7 @@ impl HostCtx {
         if !Arc::ptr_eq(&self.http_stubs, &src.http_stubs) {
             self.http_stubs = Arc::clone(&src.http_stubs);
         }
+        self.http_stubs_version = src.http_stubs_version;
         if !Arc::ptr_eq(&self.policy, &src.policy) {
             self.policy = Arc::clone(&src.policy);
         }
@@ -277,10 +280,10 @@ impl HostCtx {
         let committed_len = self.committed_outbox_cursor.min(self.outbox.len());
         hasher.update(&(committed_len as u64).to_le_bytes());
         for ev in &self.outbox[..committed_len] {
+            hasher.update(&(ev.topic.len() as u64).to_le_bytes());
             hasher.update(ev.topic.as_bytes());
-            hasher.update(b"|");
+            hasher.update(&(ev.payload_json.len() as u64).to_le_bytes());
             hasher.update(ev.payload_json.as_bytes());
-            hasher.update(b"\n");
         }
     }
 }

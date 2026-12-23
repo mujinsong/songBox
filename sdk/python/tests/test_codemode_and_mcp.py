@@ -411,3 +411,28 @@ pub fn skill_run(_seed : Int32) -> Int32 {
     assert exec_res.trap_kind == "OutOfFuel"
     assert script_path.read_bytes() == original_bytes
 
+    import pytest
+
+    with pytest.raises(ValueError, match="max_rounds"):
+        cm.self_heal_loop(loop_script, lambda src, _d: src, max_rounds=0)
+
+    # Verify MCP allowlist rejects undeclared tools with -32602.
+    restricted_dir = tmp_path / "r_mcp"
+    restricted_dir.mkdir()
+    (restricted_dir / "SKILL.md").write_text(
+        "---\nname: r\nversion: 0.1.0\ndescription: R\ncapabilities:\n  - clock\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n",
+        encoding="utf-8",
+    )
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r_mcp_pool", num_workers=2)
+    [env_id] = pool.create_envs(1, base_seed=1)
+    srv = McpSandboxServer(pool, restricted_dir, env_id)
+    bad = srv.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {"name": "unfreeze_account", "arguments": {"account_id": "ACC-1001"}},
+        }
+    )
+    assert bad["error"]["code"] == -32602
+

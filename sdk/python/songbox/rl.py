@@ -358,7 +358,7 @@ class VectorSandboxEnv:
         num_envs: int,
         *,
         base_seed: int = 42,
-        init_config: Optional[Dict[str, Any]] = None,
+        init_config: Optional[str | Dict[str, Any]] = None,
         max_turns: int = 12,
         terminal_actions: Sequence[str] = ("submit_resolution",),
         reward_fn: Optional[RewardFn] = None,
@@ -471,7 +471,7 @@ class VectorSandboxEnv:
                     truncated[i] = True
                     rewards[i] = self.pruned_reward
                 else:
-                    if act_name in self.terminal_actions:
+                    if out.status == 0 and act_name in self.terminal_actions:
                         terminated[i] = True
                     elif self._turns[i] >= self.max_turns:
                         truncated[i] = True
@@ -518,6 +518,12 @@ class VectorSandboxEnv:
                 info["turns"] = list(self._turns)
 
         return obs, rewards, terminated, truncated, info
+
+    def __enter__(self) -> "VectorSandboxEnv":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def close(self) -> int:
         if not self.env_ids:

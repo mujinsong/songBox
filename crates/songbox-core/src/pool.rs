@@ -331,6 +331,7 @@ pub struct SandboxPool {
     snapshots: Box<[RwLock<HashMap<u64, Arc<TripletSnapshot>>>; SNAP_SHARDS]>,
     skill_cache: RwLock<HashMap<PathBuf, Arc<crate::mcp_bridge::SkillPackage>>>,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
+    stubs_version: AtomicU64,
     policy: Arc<CapabilityPolicy>,
     next_env_id: AtomicU64,
     next_snap_id: AtomicU64,
@@ -339,6 +340,21 @@ pub struct SandboxPool {
 
 impl SandboxPool {
     pub fn new(config: PoolConfig) -> Result<Self> {
+        if config.num_workers == 0 {
+            return Err(SongBoxError::InvalidArgument(
+                "num_workers must be at least 1".into(),
+            ));
+        }
+        if config.default_fuel_budget == 0 {
+            return Err(SongBoxError::InvalidArgument(
+                "default_fuel_budget must be at least 1".into(),
+            ));
+        }
+        if config.default_epoch_deadline_ms == 0 {
+            return Err(SongBoxError::InvalidArgument(
+                "default_epoch_deadline_ms must be at least 1".into(),
+            ));
+        }
         if config.max_memory_bytes < WASM_PAGE_SIZE {
             return Err(SongBoxError::InvalidArgument(format!(
                 "max_memory_bytes ({}) must be at least one Wasm page ({WASM_PAGE_SIZE})",
@@ -361,13 +377,14 @@ impl SandboxPool {
         let epoch_ticker = EpochTicker::start(engine.clone(), 1);
         let policy = Arc::new(config.policy.clone());
         let http_stubs = Arc::new(SemanticStubRegistry::new());
-        let default_ctx = HostCtx::new(
+        let mut default_ctx = HostCtx::new(
             0,
             config.base_clock_ms,
             config.clock_step_delta_ms,
             Arc::clone(&http_stubs),
             Arc::clone(&policy),
         );
+        default_ctx.http_stubs_version = 1;
 
         let mut workers = Vec::with_capacity(config.num_workers.max(1));
         for _ in 0..config.num_workers.max(1) {
@@ -408,6 +425,7 @@ impl SandboxPool {
             snapshots: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
             skill_cache: RwLock::new(HashMap::new()),
             http_stubs: RwLock::new(http_stubs),
+            stubs_version: AtomicU64::new(1),
             policy,
             next_env_id: AtomicU64::new(1),
             next_snap_id: AtomicU64::new(1),
@@ -427,10 +445,12 @@ impl SandboxPool {
         let mut next = (**guard).clone();
         next.register(endpoint, query_json, response_json);
         *guard = Arc::new(next);
+        self.stubs_version.fetch_add(1, Ordering::Release);
     }
 
-    fn current_stubs(&self) -> Arc<SemanticStubRegistry> {
-        Arc::clone(&self.http_stubs.read())
+    fn current_stubs_versioned(&self) -> (Arc<SemanticStubRegistry>, u64) {
+        let guard = self.http_stubs.read();
+        (Arc::clone(&guard), self.stubs_version.load(Ordering::Acquire))
     }
 
     /// Creates `count` live environments sharing the precompiled `.cwasm` mmap and CoW chunks.
@@ -443,14 +463,15 @@ impl SandboxPool {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let stubs = self.current_stubs();
-        let base_ctx = HostCtx::new(
+        let (stubs, stubs_ver) = self.current_stubs_versioned();
+        let mut base_ctx = HostCtx::new(
             base_seed,
             self.config.base_clock_ms,
             self.config.clock_step_delta_ms,
             stubs,
             Arc::clone(&self.policy),
         );
+        base_ctx.http_stubs_version = stubs_ver;
         let template = {
             let lease = self.workers.acquire(0);
             let mut w = lease.worker();
@@ -539,13 +560,15 @@ impl SandboxPool {
             )));
         }
         self.telemetry.record_batch();
-        let stubs = self.current_stubs();
+        let (stubs, stubs_ver) = self.current_stubs_versioned();
         let eager = self.config.eager_state_hash;
         if env_ids.len() == 1 {
             let env_id = env_ids[0];
             let seed = seeds.first().copied().unwrap_or(0);
             let cfg_json = config_jsons.first().map(String::as_str).unwrap_or("{}");
-            return Ok(vec![self.reset_one(env_id, seed, cfg_json, &stubs, eager)?]);
+            return Ok(vec![self.reset_one(
+                env_id, seed, cfg_json, &stubs, stubs_ver, eager,
+            )?]);
         }
         let threads = self.rayon_pool.current_num_threads();
         if env_ids.len() < PAR_RESET_THRESHOLD || threads <= 1 {
@@ -555,7 +578,7 @@ impl SandboxPool {
                 .map(|(i, &env_id)| {
                     let seed = seeds.get(i).copied().unwrap_or(i as u64);
                     let cfg_json = config_jsons.get(i).map(String::as_str).unwrap_or("{}");
-                    self.reset_one(env_id, seed, cfg_json, &stubs, eager)
+                    self.reset_one(env_id, seed, cfg_json, &stubs, stubs_ver, eager)
                 })
                 .collect();
         }
@@ -579,7 +602,7 @@ impl SandboxPool {
                 .par_iter()
                 .with_min_len(min_len)
                 .map(|(env_id, seed, cfg_json)| {
-                    self.reset_one(*env_id, *seed, cfg_json, &stubs, eager)
+                    self.reset_one(*env_id, *seed, cfg_json, &stubs, stubs_ver, eager)
                 })
                 .collect()
         });
@@ -593,17 +616,19 @@ impl SandboxPool {
         seed: u64,
         cfg_json: &str,
         stubs: &Arc<SemanticStubRegistry>,
+        stubs_ver: u64,
         eager: bool,
     ) -> Result<StepOutcome> {
         let t0 = Instant::now();
         let env_arc = self.get_env_arc(env_id)?;
-        let host_ctx = HostCtx::new(
+        let mut host_ctx = HostCtx::new(
             seed,
             self.config.base_clock_ms,
             self.config.clock_step_delta_ms,
             Arc::clone(stubs),
             Arc::clone(&self.policy),
         );
+        host_ctx.http_stubs_version = stubs_ver;
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
         self.telemetry.record_worker_miss();
@@ -940,6 +965,12 @@ impl SandboxPool {
                 self.telemetry.record_worker_miss();
             }
             w.restore_triplet(env_id, prev_gen, prev_snap.as_ref().unwrap())?;
+        }
+
+        let cur_stubs_ver = self.stubs_version.load(Ordering::Acquire);
+        if w.host_ctx_stubs_version() != cur_stubs_ver {
+            let (stubs, ver) = self.current_stubs_versioned();
+            w.set_http_stubs(stubs, ver);
         }
 
         let exec = w.call_step(action_json, fuel, epoch_ms, eager)?;
@@ -1429,6 +1460,9 @@ impl SandboxPool {
     pub fn drain_outbox(&self, env_id: u64) -> Result<Vec<OutboxEvent>> {
         let env_arc = self.get_env_arc(env_id)?;
         let mut env = env_arc.lock();
+        if env.state.host_ctx.outbox.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut host_ctx = env.state.host_ctx.clone();
         let events = host_ctx.drain_outbox();
         let next = env.state.clone_with_host_ctx(host_ctx);
@@ -1485,7 +1519,7 @@ impl SandboxPool {
         PoolMetrics {
             live_envs,
             stored_snapshots,
-            worker_slots: self.config.num_workers,
+            worker_slots: self.workers.slots.len(),
             wasm_bytes_len: self.artifact.wasm_bytes_len,
             cwasm_bytes_len: self.artifact.cwasm_bytes_len,
             cwasm_cache_hit: self.artifact.cache_hit,
@@ -1566,8 +1600,9 @@ impl SandboxPool {
     }
 
     pub fn import_snapshot(&self, blob: &[u8]) -> Result<u64> {
-        let stubs = self.current_stubs();
-        let snap = TripletSnapshot::from_sparse_bytes(blob, stubs, Arc::clone(&self.policy))?;
+        let (stubs, stubs_ver) = self.current_stubs_versioned();
+        let mut snap = TripletSnapshot::from_sparse_bytes(blob, stubs, Arc::clone(&self.policy))?;
+        snap.host_ctx.http_stubs_version = stubs_ver;
         if snap.memory.total_logical_bytes() > self.config.max_memory_bytes {
             return Err(SongBoxError::ProtocolError(format!(
                 "snapshot memory {} exceeds pool max_memory_bytes {}",

@@ -255,6 +255,13 @@ impl SkillPackage {
         }
         let has_id = req.get("id").is_some();
         let id = req.get("id").cloned().unwrap_or(Value::Null);
+        if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'" }
+            }));
+        }
         let Some(method) = req.get("method").and_then(Value::as_str).filter(|m| !m.is_empty())
         else {
             return Some(json!({
@@ -263,6 +270,15 @@ impl SkillPackage {
                 "error": { "code": -32600, "message": "Invalid Request: missing method" }
             }));
         };
+        if let Some(p) = req.get("params") {
+            if !(p.is_object() || p.is_array() || p.is_null()) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: expected object or array" }
+                }));
+            }
+        }
         let params = req.get("params").cloned().unwrap_or(json!({}));
 
         let resp = match method {
@@ -280,7 +296,7 @@ impl SkillPackage {
                 "id": id,
                 "result": {},
             }),
-            m if m.starts_with("notifications/") => {
+            m if m.starts_with("notifications/") || m == "initialized" => {
                 if !has_id {
                     if is_batch {
                         return None;
@@ -299,10 +315,59 @@ impl SkillPackage {
                 "result": self.to_mcp_tools(),
             }),
             "tools/call" => {
-                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                if let Some(p) = req.get("params") {
+                    if !p.is_null() && !p.is_object() {
+                        return if !has_id && is_batch {
+                            None
+                        } else {
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: expected JSON object" }
+                            }))
+                        };
+                    }
+                }
+                let tool_name = params.get("name").and_then(Value::as_str);
+                let Some(valid_name) = tool_name
+                    .filter(|n| !n.is_empty() && self.tools.iter().any(|t| t.name == *n))
+                else {
+                    return if !has_id && is_batch {
+                        None
+                    } else {
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32602,
+                                "message": format!(
+                                    "Invalid params: tool '{}' is not declared in SKILL.md",
+                                    tool_name.unwrap_or("")
+                                )
+                            }
+                        }))
+                    };
+                };
+                if let Some(a) = params.get("arguments") {
+                    if !a.is_null() && !a.is_object() {
+                        return if !has_id && is_batch {
+                            None
+                        } else {
+                            Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": "Invalid params: arguments must be a JSON object" }
+                            }))
+                        };
+                    }
+                }
+                let args = params
+                    .get("arguments")
+                    .filter(|a| a.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 let action_json = json!({
-                    "action": tool_name,
+                    "action": valid_name,
                     "args": args,
                 })
                 .to_string();
@@ -343,7 +408,11 @@ impl SkillPackage {
                 "error": { "code": -32601, "message": format!("Method not found: {other}") }
             }),
         };
-        Some(resp)
+        if is_batch && !has_id {
+            None
+        } else {
+            Some(resp)
+        }
     }
 }
 

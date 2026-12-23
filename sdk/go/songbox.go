@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"unsafe"
 )
 
@@ -160,16 +162,34 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 	return &Pool{ptr: ptr}, nil
 }
 
+func (p *Pool) checkOpen() error {
+	if p == nil || p.ptr == nil {
+		return errors.New("songbox: pool is closed or nil")
+	}
+	return nil
+}
+
+func (c *CodeModeEngine) checkOpen() error {
+	if c == nil || c.ptr == nil {
+		return errors.New("songbox: codemode engine is closed or nil")
+	}
+	return nil
+}
+
 // Close destroys the underlying native SandboxPool.
 func (p *Pool) Close() {
-	if p.ptr != nil {
-		C.songbox_pool_destroy(p.ptr)
-		p.ptr = nil
+	if p == nil || p.ptr == nil {
+		return
 	}
+	C.songbox_pool_destroy(p.ptr)
+	p.ptr = nil
 }
 
 // CreateEnvs creates `count` live CoW environments sharing the mmap'd .cwasm module.
 func (p *Pool) CreateEnvs(count uint64, baseSeed uint64, initConfigJSON string) ([]uint64, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	if initConfigJSON == "" {
 		initConfigJSON = "{}"
 	}
@@ -188,6 +208,9 @@ func (p *Pool) CreateEnvs(count uint64, baseSeed uint64, initConfigJSON string) 
 
 // ResetBatch resets a batch of environments in parallel.
 func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	if len(envIDs) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -220,6 +243,9 @@ func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]
 
 // StepBatch runs parallel vectorized steps across multiple environments.
 func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, fuelBudget uint64) ([]StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	if len(envIDs) == 0 && len(actions) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -253,6 +279,9 @@ func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, 
 
 // StepBatchSameAction broadcasts one action JSON across raw uint64 envIDs without marshaling ID/action arrays.
 func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transactional bool, fuelBudget uint64) ([]StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	if len(envIDs) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -282,6 +311,9 @@ func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transacti
 
 // StepTransactional runs a single step with automatic microsecond rollback on trap.
 func (p *Pool) StepTransactional(envID uint64, actionJSON string, fuelBudget uint64) (StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return StepOutcome{}, err
+	}
 	cAct := C.CString(actionJSON)
 	defer C.free(unsafe.Pointer(cAct))
 	raw := C.songbox_step_transactional(p.ptr, C.uint64_t(envID), cAct, C.uint64_t(fuelBudget))
@@ -297,6 +329,9 @@ func (p *Pool) StepTransactional(envID uint64, actionJSON string, fuelBudget uin
 
 // Snapshot captures an atomic (Memory, Globals, HostCtx) TripletSnapshot.
 func (p *Pool) Snapshot(envID uint64) (uint64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
 	id := uint64(C.songbox_snapshot(p.ptr, C.uint64_t(envID)))
 	if id == 0 {
 		return 0, lastError()
@@ -306,6 +341,9 @@ func (p *Pool) Snapshot(envID uint64) (uint64, error) {
 
 // Fork spawns a new environment from a snapshot ID.
 func (p *Pool) Fork(snapshotID uint64, seedOffset *uint64) (uint64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
 	hasOffset := C.int32_t(0)
 	offset := C.uint64_t(0)
 	if seedOffset != nil {
@@ -321,6 +359,9 @@ func (p *Pool) Fork(snapshotID uint64, seedOffset *uint64) (uint64, error) {
 
 // ForkN spawns `count` sibling environments from a snapshot ID in one call.
 func (p *Pool) ForkN(snapshotID uint64, count uint64, seedOffset *uint64) ([]uint64, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	hasOffset := C.int32_t(0)
 	offset := C.uint64_t(0)
 	if seedOffset != nil {
@@ -340,6 +381,9 @@ func (p *Pool) ForkN(snapshotID uint64, count uint64, seedOffset *uint64) ([]uin
 
 // Rollback restores an environment to a previously captured snapshot.
 func (p *Pool) Rollback(envID uint64, snapshotID uint64) error {
+	if err := p.checkOpen(); err != nil {
+		return err
+	}
 	rc := C.songbox_rollback(p.ptr, C.uint64_t(envID), C.uint64_t(snapshotID))
 	if rc != 0 {
 		return lastError()
@@ -349,6 +393,9 @@ func (p *Pool) Rollback(envID uint64, snapshotID uint64) error {
 
 // StateHash returns the O(1) BLAKE3 canonical state hash hex string.
 func (p *Pool) StateHash(envID uint64) (string, error) {
+	if err := p.checkOpen(); err != nil {
+		return "", err
+	}
 	raw := C.songbox_state_hash(p.ptr, C.uint64_t(envID))
 	if raw == nil {
 		return "", lastError()
@@ -358,6 +405,9 @@ func (p *Pool) StateHash(envID uint64) (string, error) {
 
 // StateHashBatch computes BLAKE3 canonical state hashes for a batch of environments in parallel.
 func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	if len(envIDs) == 0 {
 		return []string{}, nil
 	}
@@ -377,6 +427,9 @@ func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
 
 // Evaluate invokes the co-located guest_verify evaluator in linear memory.
 func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return EvalOutcome{}, err
+	}
 	raw := C.songbox_evaluate(p.ptr, C.uint64_t(envID))
 	if raw == nil {
 		return EvalOutcome{}, lastError()
@@ -390,6 +443,9 @@ func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
 
 // EvaluateBatch runs co-located guest_verify across multiple environments in parallel.
 func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	if len(envIDs) == 0 {
 		return []EvalOutcome{}, nil
 	}
@@ -409,6 +465,9 @@ func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
 
 // RegisterHTTPStub registers a semantic HTTP stub response on the deterministic host bus.
 func (p *Pool) RegisterHTTPStub(endpoint string, queryJSON string, responseJSON string) error {
+	if err := p.checkOpen(); err != nil {
+		return err
+	}
 	cEp := C.CString(endpoint)
 	cQuery := C.CString(queryJSON)
 	cResp := C.CString(responseJSON)
@@ -424,6 +483,9 @@ func (p *Pool) RegisterHTTPStub(endpoint string, queryJSON string, responseJSON 
 
 // SnapshotStats returns adaptive CoW memory deduplication metrics for a snapshot ID.
 func (p *Pool) SnapshotStats(snapshotID uint64) (SnapshotStats, error) {
+	if err := p.checkOpen(); err != nil {
+		return SnapshotStats{}, err
+	}
 	raw := C.songbox_snapshot_stats(p.ptr, C.uint64_t(snapshotID))
 	if raw == nil {
 		return SnapshotStats{}, lastError()
@@ -437,6 +499,9 @@ func (p *Pool) SnapshotStats(snapshotID uint64) (SnapshotStats, error) {
 
 // RemoveEnv releases one environment handle from the sharded pool table.
 func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
+	if err := p.checkOpen(); err != nil {
+		return false, err
+	}
 	rc := C.songbox_remove_env(p.ptr, C.uint64_t(envID))
 	if rc < 0 {
 		return false, lastError()
@@ -446,6 +511,9 @@ func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
 
 // RemoveEnvs releases a batch of environment handles in shard-grouped order.
 func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
 	if len(envIDs) == 0 {
 		return 0, nil
 	}
@@ -461,6 +529,9 @@ func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
 
 // RemoveSnapshot releases a stored snapshot handle from the sharded snapshot table.
 func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
+	if err := p.checkOpen(); err != nil {
+		return false, err
+	}
 	rc := C.songbox_remove_snapshot(p.ptr, C.uint64_t(snapshotID))
 	if rc < 0 {
 		return false, lastError()
@@ -470,17 +541,26 @@ func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
 
 // ExportSnapshot serializes a snapshot as a sparse zero-suppressed SBSN v1 binary blob.
 func (p *Pool) ExportSnapshot(snapshotID uint64) ([]byte, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
 	var outLen C.size_t
 	raw := C.songbox_export_snapshot(p.ptr, C.uint64_t(snapshotID), &outLen)
 	if raw == nil {
 		return nil, lastError()
 	}
 	defer C.songbox_bytes_free(raw, outLen)
+	if uint64(outLen) > math.MaxInt32 {
+		return nil, errors.New("songbox: snapshot exceeds 2 GiB")
+	}
 	return C.GoBytes(unsafe.Pointer(raw), C.int(outLen)), nil
 }
 
 // ImportSnapshot validates and imports an SBSN v1 snapshot blob into this pool.
 func (p *Pool) ImportSnapshot(blob []byte) (uint64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
 	if len(blob) == 0 {
 		return 0, errors.New("songbox: empty snapshot blob")
 	}
@@ -515,6 +595,9 @@ func ExportMCPTools(skillDir string) (string, error) {
 
 // ExportSkillMBTI extracts a compact MoonBit .mbti contract from a SKILL.md directory.
 func ExportSkillMBTI(skillDir string, pkgName string) (GeneratedContract, error) {
+	if strings.TrimSpace(pkgName) == "" {
+		pkgName = "songbox/skill"
+	}
 	cDir := C.CString(skillDir)
 	cPkg := C.CString(pkgName)
 	defer C.free(unsafe.Pointer(cDir))
@@ -564,14 +647,18 @@ func NewCodeModeEngine(cfg CodeModeConfig) (*CodeModeEngine, error) {
 
 // Close destroys the underlying native CodeModeEngine.
 func (c *CodeModeEngine) Close() {
-	if c.ptr != nil {
-		C.songbox_codemode_destroy(c.ptr)
-		c.ptr = nil
+	if c == nil || c.ptr == nil {
+		return
 	}
+	C.songbox_codemode_destroy(c.ptr)
+	c.ptr = nil
 }
 
 // RegisterSymbols adds known identifiers for Levenshtein typo suggestions.
 func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
 	if len(symbols) == 0 {
 		return nil
 	}
@@ -589,6 +676,9 @@ func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
 
 // CheckAndDistill runs warm `moon check --output-json` and distills static errors.
 func (c *CodeModeEngine) CheckAndDistill(scriptSrc string) (DistilledDiagnostics, error) {
+	if err := c.checkOpen(); err != nil {
+		return DistilledDiagnostics{}, err
+	}
 	cs := C.CString(scriptSrc)
 	defer C.free(unsafe.Pointer(cs))
 	raw := C.songbox_codemode_check_and_distill(c.ptr, cs)
@@ -604,6 +694,9 @@ func (c *CodeModeEngine) CheckAndDistill(scriptSrc string) (DistilledDiagnostics
 
 // RunScriptJIT compiles/promotes scriptSrc to .cwasm and executes skill_run(param).
 func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget uint64) (CodeModeExecResult, error) {
+	if err := c.checkOpen(); err != nil {
+		return CodeModeExecResult{}, err
+	}
 	cs := C.CString(scriptSrc)
 	defer C.free(unsafe.Pointer(cs))
 	raw := C.songbox_codemode_run_jit(c.ptr, cs, C.int32_t(param), C.uint64_t(fuelBudget))
@@ -619,7 +712,7 @@ func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget 
 
 // CachedSkillCount returns the number of JIT skills cached in memory.
 func (c *CodeModeEngine) CachedSkillCount() uint64 {
-	if c.ptr == nil {
+	if c == nil || c.ptr == nil {
 		return 0
 	}
 	return uint64(C.songbox_codemode_cached_count(c.ptr))
@@ -627,6 +720,9 @@ func (c *CodeModeEngine) CachedSkillCount() uint64 {
 
 // HandleMCPRPC serves one MCP JSON-RPC 2.0 request against a sandboxed env.
 func (p *Pool) HandleMCPRPC(skillDir string, envID uint64, requestJSON string, fuelBudget uint64) (string, error) {
+	if err := p.checkOpen(); err != nil {
+		return "", err
+	}
 	cDir := C.CString(skillDir)
 	cReq := C.CString(requestJSON)
 	defer C.free(unsafe.Pointer(cDir))
@@ -640,6 +736,9 @@ func (p *Pool) HandleMCPRPC(skillDir string, envID uint64, requestJSON string, f
 
 // MetricsJSON returns pool and OpenTelemetry metrics as JSON.
 func (p *Pool) MetricsJSON() (string, error) {
+	if err := p.checkOpen(); err != nil {
+		return "", err
+	}
 	raw := C.songbox_pool_metrics(p.ptr)
 	if raw == nil {
 		return "", lastError()

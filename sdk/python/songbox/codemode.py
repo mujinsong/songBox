@@ -103,6 +103,8 @@ class CodeModeEngine:
         max_rounds: int = 3,
         fuel_budget: int = 2_000_000,
     ) -> Tuple[CodeModeExecResult, List[DistilledDiagnostics]]:
+        if max_rounds <= 0:
+            raise ValueError("max_rounds must be positive")
         history: List[DistilledDiagnostics] = []
         src = initial_src
         for _ in range(max_rounds):

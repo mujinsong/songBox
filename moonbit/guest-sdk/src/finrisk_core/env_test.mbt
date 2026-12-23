@@ -755,3 +755,143 @@ test "exact_i64_and_escaped_outbox_parity" {
     _ => fail("expected JSON object outbox payload")
   }
 }
+
+///|
+test "r3_otp_account_ttl_overflow_dup_keys_and_otp_canonical" {
+  let fx = @finrisk_core.HostEffects::noop()
+  let in_buf = FixedArray::make(1024, b'\x00')
+  let in_ptr = @sdk.fixed_bytes_ptr(in_buf)
+  let out_buf = FixedArray::make(8192, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+
+  // 1. OTP verified for bystander ACC-2002 must NOT satisfy R3 for ACC-1001 across all 4 entrypoints.
+  let e_step = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let e_utf8 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let e_mem = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let e_exec = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(e_step.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(e_step.step(RequestOtpChallenge(account_id="ACC-2002"), 1000L, 42UL, fx))
+  ignore(e_step.step(VerifyOtpChallenge(account_id="ACC-2002", otp_code=e_step.last_otp_hint), 2000L, 0UL, fx))
+  ignore(e_utf8.step_utf8(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(e_utf8.step_utf8(RequestOtpChallenge(account_id="ACC-2002"), 1000L, 42UL, fx))
+  ignore(e_utf8.step_utf8(VerifyOtpChallenge(account_id="ACC-2002", otp_code=e_utf8.last_otp_hint), 2000L, 0UL, fx))
+  ignore(e_mem.step_to_mem(out_ptr, 8192, VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(e_mem.step_to_mem(out_ptr, 8192, RequestOtpChallenge(account_id="ACC-2002"), 1000L, 42UL, fx))
+  ignore(e_mem.step_to_mem(out_ptr, 8192, VerifyOtpChallenge(account_id="ACC-2002", otp_code=e_mem.last_otp_hint), 2000L, 0UL, fx))
+  ignore(e_exec.step_to_mem(out_ptr, 8192, VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(e_exec.step_to_mem(out_ptr, 8192, RequestOtpChallenge(account_id="ACC-2002"), 1000L, 42UL, fx))
+  ignore(e_exec.step_to_mem(out_ptr, 8192, VerifyOtpChallenge(account_id="ACC-2002", otp_code=e_exec.last_otp_hint), 2000L, 0UL, fx))
+
+  let refund_big = @finrisk_core.AgentAction::IssueRefund(
+    account_id="ACC-1001",
+    order_id="ORD-9001",
+    amount_cents=68000L,
+  )
+  let (st1, _, pr1) = e_step.step(refund_big, 3000L, 0UL, fx)
+  let (st2, _, pr2) = e_utf8.step_utf8(refund_big, 3000L, 0UL, fx)
+  let (st3, _, pr3) = e_mem.step_to_mem(out_ptr, 8192, refund_big, 3000L, 0UL, fx)
+  let ref_json : Bytes = b"{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":68000}}"
+  let rn = @sdk.write_bytes_to_mem(in_ptr, ref_json)
+  let (st4, _, pr4) = e_exec.exec_step_mem(in_ptr, rn, out_ptr, 8192, 3000L, 0UL, fx)
+  assert_eq(st1, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_eq(st2, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_eq(st3, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_eq(st4, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_true(pr1 && pr2 && pr3 && pr4)
+
+  // 2. Expired OTP (> 300_000 ms TTL) fails R3 across all 4 entrypoints.
+  let t_step = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let t_utf8 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let t_mem = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let t_exec = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  for env in [t_step, t_utf8, t_mem, t_exec] {
+    ignore(env.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+    ignore(env.step(RequestOtpChallenge(account_id="ACC-1001"), 1000L, 77UL, fx))
+    ignore(env.step(VerifyOtpChallenge(account_id="ACC-1001", otp_code=env.last_otp_hint), 2000L, 0UL, fx))
+  }
+  let (es1, _, _) = t_step.step(refund_big, 301001L, 0UL, fx)
+  let (es2, _, _) = t_utf8.step_utf8(refund_big, 301001L, 0UL, fx)
+  let (es3, _, _) = t_mem.step_to_mem(out_ptr, 8192, refund_big, 301001L, 0UL, fx)
+  let rn2 = @sdk.write_bytes_to_mem(in_ptr, ref_json)
+  let (es4, _, _) = t_exec.exec_step_mem(in_ptr, rn2, out_ptr, 8192, 301001L, 0UL, fx)
+  assert_eq(es1, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_eq(es2, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_eq(es3, @sdk.STATUS_COMPLIANCE_VIOLATION)
+  assert_eq(es4, @sdk.STATUS_COMPLIANCE_VIOLATION)
+
+  // 3. Overflow-safe partial refund check: 10000L + 9223372036854775800L must return INVALID_AMOUNT.
+  let ov_env = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(ov_env.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(ov_env.step(RequestOtpChallenge(account_id="ACC-1001"), 1000L, 88UL, fx))
+  ignore(ov_env.step(VerifyOtpChallenge(account_id="ACC-1001", otp_code=ov_env.last_otp_hint), 2000L, 0UL, fx))
+  let (p1, _, _) = ov_env.step(IssueRefund(account_id="ACC-1001", order_id="ORD-9001", amount_cents=10000L), 3000L, 0UL, fx)
+  assert_eq(p1, @sdk.STATUS_OK)
+  let ov_act = @finrisk_core.AgentAction::IssueRefund(
+    account_id="ACC-1001",
+    order_id="ORD-9001",
+    amount_cents=9223372036854775800L,
+  )
+  let (ov1, _, _) = ov_env.step(ov_act, 4000L, 0UL, fx)
+  let (ov2, _, _) = ov_env.step_utf8(ov_act, 4000L, 0UL, fx)
+  let (ov3, _, _) = ov_env.step_to_mem(out_ptr, 8192, ov_act, 4000L, 0UL, fx)
+  let ov_raw : Bytes = b"{\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":9223372036854775800}}"
+  let ovn = @sdk.write_bytes_to_mem(in_ptr, ov_raw)
+  let (ov4, _, _) = ov_env.exec_step_mem(in_ptr, ovn, out_ptr, 8192, 4000L, 0UL, fx)
+  assert_eq(ov1, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(ov2, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(ov3, @sdk.STATUS_DOMAIN_ERR)
+  assert_eq(ov4, @sdk.STATUS_DOMAIN_ERR)
+
+  // 4. Duplicate JSON keys rejected across all parsers; shadowed top-level+args stays valid.
+  let dup_samples : Array[Bytes] = [
+    b"{\"action\":\"lookup_customer\",\"args\":{\"user_id\":\"USR-1001\",\"user_id\":\"USR-2002\"}}",
+    b"{\"action\":\"lookup_customer\",\"action\":\"verify_kyc\",\"args\":{\"user_id\":\"USR-1001\"}}",
+  ]
+  for raw in dup_samples {
+    assert_true(@finrisk_core.parse_action(@utf8.decode_lossy(raw[:])) is Err(_))
+    assert_true(@finrisk_core.parse_action_utf8(raw) is Err(_))
+    let n = @sdk.write_bytes_to_mem(in_ptr, raw)
+    assert_true(@finrisk_core.parse_action_mem(in_ptr, n) is Err(_))
+    let (ds, _, _) = ov_env.exec_step_mem(in_ptr, n, out_ptr, 8192, 5000L, 0UL, fx)
+    assert_eq(ds, @sdk.STATUS_PROTOCOL_ERR)
+  }
+  let shadow_ok : Bytes = b"{\"action\":\"lookup_customer\",\"user_id\":\"BAD\",\"args\":{\"user_id\":\"USR-1001\"}}"
+  let sn = @sdk.write_bytes_to_mem(in_ptr, shadow_ok)
+  assert_true(@finrisk_core.parse_action_mem(in_ptr, sn) is Ok(_))
+
+  // 5. Full signed Int64 range in @sdk.json_scan_i64_end_mem / json_decode_i64_mem.
+  let max_s : Bytes = b"9223372036854775807"
+  let mn = @sdk.write_bytes_to_mem(in_ptr, max_s)
+  let me = @sdk.json_scan_i64_end_mem(in_ptr, in_ptr + mn)
+  assert_eq(me, in_ptr + mn)
+  assert_eq(@sdk.json_decode_i64_mem(in_ptr, me), 9223372036854775807L)
+  let min_s : Bytes = b"-9223372036854775808"
+  let min_n = @sdk.write_bytes_to_mem(in_ptr, min_s)
+  let min_e = @sdk.json_scan_i64_end_mem(in_ptr, in_ptr + min_n)
+  assert_eq(min_e, in_ptr + min_n)
+  assert_eq(@sdk.json_decode_i64_mem(in_ptr, min_e), -9223372036854775808L)
+  let over_pos : Bytes = b"9223372036854775808"
+  let opn = @sdk.write_bytes_to_mem(in_ptr, over_pos)
+  assert_eq(@sdk.json_scan_i64_end_mem(in_ptr, in_ptr + opn), -1)
+  let over_neg : Bytes = b"-9223372036854775809"
+  let onn = @sdk.write_bytes_to_mem(in_ptr, over_neg)
+  assert_eq(@sdk.json_scan_i64_end_mem(in_ptr, in_ptr + onn), -1)
+
+  // 6. Canonical state includes otp.account_id and matches between encode_canonical_bytes & write_canonical_to_mem.
+  let c1 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let c2 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(c1.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(c1.step(RequestOtpChallenge(account_id="ACC-1001"), 1000L, 123UL, fx))
+  ignore(c2.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  ignore(c2.step(RequestOtpChallenge(account_id="ACC-2002"), 1000L, 123UL, fx))
+  let cb1 = c1.encode_canonical_bytes()
+  let cb2 = c2.encode_canonical_bytes()
+  assert_not_eq(cb1, cb2)
+  let cm1 = c1.write_canonical_to_mem(out_ptr, 8192)
+  assert_eq(slice_fixed_bytes(out_buf, cm1), cb1)
+  let cm2 = c2.write_canonical_to_mem(out_ptr, 8192)
+  assert_eq(slice_fixed_bytes(out_buf, cm2), cb2)
+
+  assert_eq(in_buf.length(), 1024)
+  assert_eq(out_buf.length(), 8192)
+}

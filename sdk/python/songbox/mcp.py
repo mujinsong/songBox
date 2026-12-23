@@ -70,8 +70,10 @@ class McpSandboxServer:
                 parsed = None
             is_notification = (
                 isinstance(parsed, dict)
+                and parsed.get("jsonrpc") == "2.0"
+                and isinstance(parsed.get("method"), str)
+                and bool(parsed.get("method"))
                 and "id" not in parsed
-                and str(parsed.get("method", "")).startswith("notifications/")
             )
             resp = self.handle_request(line)
             if not is_notification and not (isinstance(resp, list) and len(resp) == 0):

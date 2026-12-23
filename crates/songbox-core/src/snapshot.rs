@@ -648,6 +648,12 @@ impl TripletSnapshot {
         for g in globals {
             g.hash_into(&mut h);
         }
+        h.update(&host_ctx.logical_clock_ms.to_le_bytes());
+        h.update(&host_ctx.clock_step_delta_ms.to_le_bytes());
+        h.update(&host_ctx.rng_seed.to_le_bytes());
+        h.update(&host_ctx.rng.get_seed());
+        h.update(&host_ctx.rng.get_stream().to_le_bytes());
+        h.update(&host_ctx.rng.get_word_pos().to_le_bytes());
         host_ctx.update_canonical_hash(&mut h);
         *h.finalize().as_bytes()
     }
@@ -975,6 +981,7 @@ impl TripletSnapshot {
             memfs: Arc::new(memfs_map),
             memfs_bytes,
             http_stubs,
+            http_stubs_version: 0,
             committed_outbox_cursor: outbox.len(),
             outbox,
             policy,

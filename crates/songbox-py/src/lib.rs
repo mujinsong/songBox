@@ -192,7 +192,7 @@ impl PySandboxPool {
         let mut cfg = PoolConfig::new(wasm_path);
         cfg.cache_dir = PathBuf::from(cache_dir);
         if let Some(w) = num_workers {
-            cfg.num_workers = w.max(1);
+            cfg.num_workers = w;
         }
         cfg.max_memory_bytes = max_memory_bytes;
         cfg.keep_resident_bytes = keep_resident_bytes;
@@ -291,86 +291,100 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
-        // Fast path for homogeneous `[act] * N` / `(act,) * N` broadcasts: scan pointers only
-        // and pass a single `&str` without allocating `spans` or `act_refs`.
-        if let Ok(py_list) = actions.downcast::<PyList>() {
+        // Fast path for homogeneous `[act] * N` / `(act,) * N` broadcasts (str or dict):
+        // scan pointer identity only and serialize once without per-element arena copies.
+        let homogeneous_first: Option<Bound<'_, PyAny>> = if let Ok(py_list) =
+            actions.downcast::<PyList>()
+        {
             let len = py_list.len();
             if len > 0 {
-                if let Ok(first_str) = py_list.get_item(0)?.downcast::<PyString>() {
-                    let first_ptr = first_str.as_ptr();
-                    let all_same = py_list.iter().skip(1).all(|item| item.as_ptr() == first_ptr);
-                    if all_same {
-                        if len != env_ids.len() {
-                            return Err(py_err("env_ids and actions lengths must match"));
-                        }
-                        let single_act = first_str.to_cow()?.into_owned();
-                        let res = py
-                            .allow_threads(|| {
-                                self.inner.step_batch_same_action(
-                                    &env_ids,
-                                    &single_act,
-                                    transactional,
-                                    fuel_budget,
-                                    epoch_deadline_ms,
-                                )
-                            })
-                            .map_err(py_err)?;
-                        return Ok(res.into_iter().map(PyStepOutcome::from).collect());
+                let first = py_list.get_item(0)?;
+                let first_ptr = first.as_ptr();
+                if py_list.iter().skip(1).all(|item| item.as_ptr() == first_ptr) {
+                    if len != env_ids.len() {
+                        return Err(py_err("env_ids and actions lengths must match"));
                     }
+                    Some(first)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
         } else if let Ok(py_tuple) = actions.downcast::<PyTuple>() {
             let len = py_tuple.len();
             if len > 0 {
-                if let Ok(first_str) = py_tuple.get_item(0)?.downcast::<PyString>() {
-                    let first_ptr = first_str.as_ptr();
-                    let all_same = py_tuple
-                        .iter()
-                        .skip(1)
-                        .all(|item| item.as_ptr() == first_ptr);
-                    if all_same {
-                        if len != env_ids.len() {
-                            return Err(py_err("env_ids and actions lengths must match"));
-                        }
-                        let single_act = first_str.to_cow()?.into_owned();
-                        let res = py
-                            .allow_threads(|| {
-                                self.inner.step_batch_same_action(
-                                    &env_ids,
-                                    &single_act,
-                                    transactional,
-                                    fuel_budget,
-                                    epoch_deadline_ms,
-                                )
-                            })
-                            .map_err(py_err)?;
-                        return Ok(res.into_iter().map(PyStepOutcome::from).collect());
+                let first = py_tuple.get_item(0)?;
+                let first_ptr = first.as_ptr();
+                if py_tuple
+                    .iter()
+                    .skip(1)
+                    .all(|item| item.as_ptr() == first_ptr)
+                {
+                    if len != env_ids.len() {
+                        return Err(py_err("env_ids and actions lengths must match"));
                     }
+                    Some(first)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+
+        if let Some(first) = homogeneous_first {
+            let single_act = if let Ok(py_str) = first.downcast::<PyString>() {
+                py_str.to_cow()?.into_owned()
+            } else {
+                let json_mod = py.import("json")?;
+                let kw = PyDict::new(py);
+                kw.set_item("separators", (",", ":"))?;
+                json_mod
+                    .getattr("dumps")?
+                    .call((first,), Some(&kw))?
+                    .extract()?
+            };
+            let res = py
+                .allow_threads(|| {
+                    self.inner.step_batch_same_action(
+                        &env_ids,
+                        &single_act,
+                        transactional,
+                        fuel_budget,
+                        epoch_deadline_ms,
+                    )
+                })
+                .map_err(py_err)?;
+            return Ok(res.into_iter().map(PyStepOutcome::from).collect());
         }
 
         // Pack all distinct action strings into one contiguous arena buffer to eliminate
         // per-element `Arc<str>` allocations and atomic refcount traffic on large batches.
+        // Hold a strong `Bound<'_, PyString>` reference to the last cached string so lazy
+        // generators cannot trigger CPython pymalloc pointer-reuse ABA corruption.
         let mut arena = String::with_capacity(env_ids.len().min(64) * 64);
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(env_ids.len());
-        let mut last_ptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut last_str: Option<Py<PyString>> = None;
         let mut last_span: (usize, usize) = (0, 0);
         let mut json_dumps: Option<Bound<'_, PyAny>> = None;
         let mut dumps_kw: Option<Bound<'_, PyDict>> = None;
 
         let mut push_item = |item: Bound<'_, PyAny>| -> PyResult<()> {
-            let ptr = item.as_ptr();
-            if ptr == last_ptr {
-                spans.push(last_span);
-                return Ok(());
+            if let Some(ref prev) = last_str {
+                if item.as_ptr() == prev.as_ptr() {
+                    spans.push(last_span);
+                    return Ok(());
+                }
             }
             if let Ok(py_str) = item.downcast::<PyString>() {
                 let s = py_str.to_cow()?;
                 let start = arena.len();
                 arena.push_str(s.as_ref());
                 let span = (start, arena.len());
-                last_ptr = ptr;
+                last_str = Some(py_str.clone().unbind());
                 last_span = span;
                 spans.push(span);
             } else {
@@ -389,7 +403,7 @@ impl PySandboxPool {
                 let start = arena.len();
                 arena.push_str(&dumped);
                 spans.push((start, arena.len()));
-                last_ptr = std::ptr::null_mut();
+                last_str = None;
             }
             Ok(())
         };

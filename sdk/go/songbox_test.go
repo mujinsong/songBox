@@ -476,4 +476,11 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if _, err := mpPool.ResetBatch(mpEnvs, []uint64{1, 2}, []string{"{}"}); err == nil {
 		t.Fatalf("expected error for mismatched ResetBatch seeds length")
 	}
+	if defMBTI, err := ExportSkillMBTI(skillDir, ""); err != nil || !strings.Contains(defMBTI.MBTI, `package "songbox/skill"`) {
+		t.Fatalf("expected default package songbox/skill for empty pkgName, got %+v err=%v", defMBTI, err)
+	}
+	mpPool.Close()
+	if _, err := mpPool.CreateEnvs(1, 1, "{}"); err == nil {
+		t.Fatalf("expected error calling CreateEnvs on closed Pool")
+	}
 }

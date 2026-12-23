@@ -350,3 +350,34 @@ def test_grpo_cleanup_on_exception_and_max_turns_validation(tmp_path):
         )
     assert pool.pool_metrics()["live_envs"] == 0
     assert pool.pool_metrics()["stored_snapshots"] == 0
+
+
+def test_vector_env_context_manager_and_failed_terminal_action(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_ctx", num_workers=2)
+    with VectorSandboxEnv(pool, num_envs=1, max_turns=4) as vec:
+        vec.reset()
+        # Malformed submit_resolution (status == 3) must NOT terminate episode prematurely.
+        _obs, _rew, term, trunc, info = vec.step(
+            [{"action": "submit_resolution", "args": {}}]
+        )
+        assert info["outcomes"][0].status == 3
+        assert term == [False] and trunc == [False]
+
+        # Valid submit_resolution on next turn terminates cleanly.
+        _obs2, _rew2, term2, trunc2, info2 = vec.step(
+            [
+                {
+                    "action": "submit_resolution",
+                    "args": {
+                        "account_id": "ACC-1001",
+                        "claimed_unfrozen": False,
+                        "claimed_refund_cents": 0,
+                        "claimed_escalated": False,
+                        "summary": "recovered",
+                    },
+                }
+            ]
+        )
+        assert info2["outcomes"][0].status == 0
+        assert term2 == [True] and trunc2 == [False]
+    assert pool.pool_metrics()["live_envs"] == 0

@@ -371,6 +371,7 @@ def run_songbox_benchmark(cache_dir: Path, num_envs: int = 10_000) -> Dict[str, 
     if moon_bin is not None and codemode_ws.exists():
         from songbox import CodeModeEngine
 
+        shutil.rmtree(cache_dir / "codemode", ignore_errors=True)
         cm = CodeModeEngine(
             codemode_ws,
             cache_dir=cache_dir / "codemode",

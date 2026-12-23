@@ -162,6 +162,57 @@ pub struct CodeModeExecResult {
     pub diagnostics: Option<DistilledDiagnostics>,
 }
 
+fn sanitize_mbt_ident(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() || s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        s.insert(0, '_');
+    }
+    if matches!(
+        s.as_str(),
+        "type"
+            | "match"
+            | "fn"
+            | "let"
+            | "mut"
+            | "in"
+            | "for"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "if"
+            | "else"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "pub"
+            | "priv"
+            | "readonly"
+            | "import"
+            | "test"
+            | "guard"
+            | "try"
+            | "catch"
+            | "raise"
+            | "true"
+            | "false"
+    ) {
+        s.push('_');
+    }
+    s
+}
+
 /// Converts JSON Schema / MCP tool definitions into compact MoonBit `.mbti` interface
 /// signatures and MoonBit stub bindings to minimize LLM prompt tokens.
 pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContract {
@@ -171,7 +222,11 @@ pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContra
     let mut known_symbols = Vec::new();
 
     for tool in tools {
+        let tool_ident = sanitize_mbt_ident(&tool.name);
         known_symbols.push(tool.name.clone());
+        if tool_ident != tool.name {
+            known_symbols.push(tool_ident.clone());
+        }
         let props = tool
             .input_schema
             .get("properties")
@@ -187,20 +242,33 @@ pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContra
         let mut stub_params = Vec::new();
         if let Some(map) = props {
             for (k, v) in map {
+                let k_ident = sanitize_mbt_ident(k);
                 known_symbols.push(k.clone());
+                if k_ident != *k {
+                    known_symbols.push(k_ident.clone());
+                }
                 let ty = json_type_to_mbt(v.get("type").and_then(Value::as_str));
                 let is_req = required.contains(&k.as_str());
                 let mbt_ty = if is_req { ty.to_string() } else { format!("{ty}?") };
-                sig_params.push(format!("{k}: {mbt_ty}"));
-                stub_params.push(format!("{k} : {mbt_ty}"));
+                sig_params.push(format!("{k_ident}: {mbt_ty}"));
+                stub_params.push(format!("{k_ident} : {mbt_ty}"));
             }
         }
         let ret = tool.returns.as_deref().unwrap_or("Result[String, String]");
-        mbti.push_str(&format!("fn {}({}) -> {ret}\n", tool.name, sig_params.join(", ")));
+        let doc_comment = if tool.description.is_empty() {
+            "///|\n".to_string()
+        } else {
+            tool.description
+                .lines()
+                .map(|line| format!("///| {line}\n"))
+                .collect::<String>()
+        };
+        mbti.push_str(&format!(
+            "fn {tool_ident}({}) -> {ret}\n",
+            sig_params.join(", ")
+        ));
         stubs.push_str(&format!(
-            "///| {}\npub fn {}({}) -> {ret} {{\n  abort(\"host_bridge\")\n}}\n\n",
-            tool.description,
-            tool.name,
+            "{doc_comment}pub fn {tool_ident}({}) -> {ret} {{\n  abort(\"host_bridge\")\n}}\n\n",
             stub_params.join(", ")
         ));
     }
@@ -827,10 +895,16 @@ impl CodeModeEngine {
                 }
                 None => true,
             };
+            let mut globals_ok = true;
             if mem_ok {
                 for (g, val) in &slot.globals {
-                    let _ = g.set(&mut slot.store, val.clone());
+                    if g.set(&mut slot.store, val.clone()).is_err() {
+                        globals_ok = false;
+                        break;
+                    }
                 }
+            }
+            if mem_ok && globals_ok {
                 skill.warm_slots.lock().push(slot);
             } else {
                 self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);

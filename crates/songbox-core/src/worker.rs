@@ -395,6 +395,24 @@ impl HotWorker {
     }
 
     #[inline]
+    pub fn host_ctx_stubs_version(&self) -> u64 {
+        self.store.data().host_ctx.http_stubs_version
+    }
+
+    #[inline]
+    pub fn set_http_stubs(
+        &mut self,
+        stubs: Arc<crate::host_bus::SemanticStubRegistry>,
+        version: u64,
+    ) {
+        let ctx = &mut self.store.data_mut().host_ctx;
+        if !Arc::ptr_eq(&ctx.http_stubs, &stubs) {
+            ctx.http_stubs = stubs;
+        }
+        ctx.http_stubs_version = version;
+    }
+
+    #[inline]
     fn clear_loaded_stamps(&mut self) {
         self.loaded_small_stamps.clear();
         self.loaded_page_stamps.clear();
@@ -753,23 +771,23 @@ impl HotWorker {
         )
     }
 
-    fn read_canonical_guest_state(&mut self) -> Option<Vec<u8>> {
+    fn try_read_canonical_guest_state(
+        &mut self,
+    ) -> std::result::Result<Option<Vec<u8>>, anyhow::Error> {
         if self.fn_canonical.is_none() {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         self.clear_loaded_stamps();
         let _ = self.store.set_fuel(1_000_000);
         self.store.set_epoch_deadline(50);
         let Some(ref fn_canon) = self.fn_canonical else {
-            return Some(Vec::new());
+            return Ok(Some(Vec::new()));
         };
-        if fn_canon.call(&mut self.store, ()).is_err() {
-            return None;
-        }
+        fn_canon.call(&mut self.store, ())?;
         let (bytes, out_ptr, out_len) = {
             let data = self.memory.data(&self.store);
             if data.len() < HDR_END {
-                return None;
+                return Ok(None);
             }
             let read_u32 = |off: usize| -> u32 {
                 u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
@@ -778,12 +796,16 @@ impl HotWorker {
             let out_len = read_u32(HDR_OUT_LEN) as usize;
             let bytes = match out_ptr.checked_add(out_len) {
                 Some(end) if end <= data.len() => data[out_ptr..end].to_vec(),
-                _ => return None,
+                _ => return Ok(None),
             };
             (bytes, out_ptr, out_len)
         };
         self.zero_dirty_mmio(0, 0, out_ptr, out_len);
-        Some(bytes)
+        Ok(Some(bytes))
+    }
+
+    fn read_canonical_guest_state(&mut self) -> Option<Vec<u8>> {
+        self.try_read_canonical_guest_state().ok().flatten()
     }
 
     /// Computes canonical guest state bytes on demand when `state_hash()` is called on an uncached snapshot.
@@ -941,10 +963,26 @@ impl HotWorker {
         eager_state_hash: bool,
     ) -> Result<WorkerExecResult> {
         let encoded = self.codec.encode_json_str(payload_json);
+        if encoded.len() > i32::MAX as usize || encoded.len() > self.max_memory_bytes {
+            if commit_outbox_on_ok {
+                self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+            }
+            return Ok(WorkerExecResult {
+                status: 3,
+                response_json: r#"{"ok":false,"err":"INPUT_TOO_LARGE"}"#.to_string(),
+                prune_branch: false,
+                fuel_consumed: 0,
+                memory_bytes: self.memory.data_size(&self.store),
+                trap_kind: None,
+                canonical_guest_json: None,
+            });
+        }
         let len = encoded.len() as i32;
 
-        self.store.set_fuel(fuel_budget.max(1))?;
+        let effective_budget = fuel_budget.max(1);
+        self.store.set_fuel(effective_budget)?;
         self.store.set_epoch_deadline(epoch_deadline_ticks.max(1));
+        let start_fuel = self.store.get_fuel().unwrap_or(effective_budget);
 
         // Clear chunk/page resident stamps BEFORE guest mutates linear memory so any
         // subsequent restore/rollback is guaranteed bit-exact.
@@ -959,11 +997,16 @@ impl HotWorker {
             match self.fn_alloc.call(&mut self.store, len) {
                 Ok(p) if p >= 0 => p,
                 Ok(_) => {
+                    if commit_outbox_on_ok {
+                        self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+                    }
+                    self.zero_dirty_mmio(0, 0, 0, 0);
+                    let remaining_fuel = self.store.get_fuel().unwrap_or(0);
                     return Ok(WorkerExecResult {
                         status: 3,
                         response_json: r#"{"ok":false,"err":"INPUT_TOO_LARGE"}"#.to_string(),
                         prune_branch: false,
-                        fuel_consumed: 0,
+                        fuel_consumed: start_fuel.saturating_sub(remaining_fuel),
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: None,
                         canonical_guest_json: None,
@@ -971,12 +1014,16 @@ impl HotWorker {
                 }
                 Err(e) => {
                     let trap_kind = classify_trap(&e);
+                    let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+                    if commit_outbox_on_ok {
+                        self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+                    }
                     self.invalidate_pin();
                     return Ok(WorkerExecResult {
                         status: 3,
                         response_json: format!(r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}"}}"#),
                         prune_branch: false,
-                        fuel_consumed: fuel_budget,
+                        fuel_consumed: start_fuel.saturating_sub(remaining_fuel),
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: Some(trap_kind),
                         canonical_guest_json: None,
@@ -997,19 +1044,21 @@ impl HotWorker {
             self.memory.data_mut(&mut self.store)[start..end].copy_from_slice(&encoded);
         }
 
-        let start_fuel = self.store.get_fuel().unwrap_or(fuel_budget);
         let call_res = match kind {
             CallKind::Init => self.fn_init.call(&mut self.store, (ptr, len)),
             CallKind::Step => self.fn_step.call(&mut self.store, (ptr, len)),
             CallKind::Verify => self.fn_verify.call(&mut self.store, (ptr, len)),
         };
-        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-        let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
         let mem_bytes = self.memory.data_size(&self.store);
         self.dirty_high_water = self.dirty_high_water.max(mem_bytes);
 
         if let Err(err) = call_res {
             let trap_kind = classify_trap(&err);
+            let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+            let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
+            if commit_outbox_on_ok {
+                self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+            }
             self.invalidate_pin();
             return Ok(WorkerExecResult {
                 status: 3,
@@ -1028,6 +1077,11 @@ impl HotWorker {
         if len > 0 && !use_static_in_buf {
             if let Err(err) = self.fn_free.call(&mut self.store, (ptr, len)) {
                 let trap_kind = classify_trap(&err);
+                let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+                let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
+                if commit_outbox_on_ok {
+                    self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+                }
                 self.invalidate_pin();
                 return Ok(WorkerExecResult {
                     status: 3,
@@ -1043,6 +1097,8 @@ impl HotWorker {
                 });
             }
         }
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
         let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
         if commit_outbox_on_ok {
             if status == 0 {
@@ -1059,7 +1115,29 @@ impl HotWorker {
         self.zero_dirty_mmio(ptr, in_zero_len, out_ptr, out_len);
 
         let canonical_guest_json = if eager_state_hash {
-            self.read_canonical_guest_state()
+            match self.try_read_canonical_guest_state() {
+                Ok(opt) => opt,
+                Err(err) => {
+                    let trap_kind = classify_trap(&err);
+                    if commit_outbox_on_ok {
+                        self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+                    }
+                    self.invalidate_pin();
+                    return Ok(WorkerExecResult {
+                        status: 3,
+                        response_json: format!(
+                            r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
+                            serde_json::to_string(&err.to_string())
+                                .unwrap_or_else(|_| "\"trap\"".into())
+                        ),
+                        prune_branch: false,
+                        fuel_consumed,
+                        memory_bytes: mem_bytes,
+                        trap_kind: Some(trap_kind),
+                        canonical_guest_json: None,
+                    });
+                }
+            }
         } else {
             None
         };

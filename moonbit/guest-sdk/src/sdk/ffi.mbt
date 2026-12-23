@@ -594,18 +594,23 @@ pub fn json_scan_quoted_end_mem(pos : Int32, end : Int32) -> Int32 {
 ///|
 pub fn json_scan_i64_end_mem(pos : Int32, end : Int32) -> Int32 {
   let mut i = pos
+  let mut neg = false
   if i < end && mem_load8_u(i) == 45 {
+    neg = true
     i = i + 1
   }
   let dstart = i
-  let mut acc = 0L
+  let max_div : UInt64 = 922337203685477580UL
+  let max_rem : UInt64 = if neg { 8UL } else { 7UL }
+  let mut acc : UInt64 = 0UL
   while i < end {
     let c = mem_load8_u(i)
     if c >= 48 && c <= 57 {
-      if acc > 900000000000000000L {
+      let d = (c - 48).to_uint64()
+      if acc > max_div || (acc == max_div && d > max_rem) {
         return -1
       }
-      acc = acc * 10L + (c - 48).to_int64()
+      acc = acc * 10UL + d
       i = i + 1
     } else if c == 46 || c == 101 || c == 69 {
       return -1
@@ -630,13 +635,17 @@ pub fn json_decode_i64_mem(pos : Int32, num_end : Int32) -> Int64 {
     neg = true
     i = i + 1
   }
-  let mut acc = 0L
+  let mut acc : UInt64 = 0UL
   while i < num_end {
     let c = mem_load8_u(i)
-    acc = acc * 10L + (c - 48).to_int64()
+    acc = acc * 10UL + (c - 48).to_uint64()
     i = i + 1
   }
-  if neg { -acc } else { acc }
+  if neg {
+    (0UL - acc).reinterpret_as_int64()
+  } else {
+    acc.reinterpret_as_int64()
+  }
 }
 
 ///|

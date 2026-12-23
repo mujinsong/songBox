@@ -416,3 +416,99 @@ fn test_snapshot_import_validation_and_policy_guards() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round3_stub_propagation_raw_hash_codemode_and_mcp_allowlist() {
+    let cache_dir = temp_cache_dir("round3");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+
+    // 1. Env created BEFORE register_http_stub must observe the late-registered stub.
+    let [e0] = pool.create_envs(1, 55, "{}").unwrap().try_into().unwrap();
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        r#"{"risk_tier":"low","flag":"late_stub"}"#,
+    );
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let detail = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(
+        detail.response_json.contains("late_stub"),
+        "expected late-registered stub in response, got: {}",
+        detail.response_json
+    );
+
+    // 2. Canonical state hash stays RNG-invariant; raw memory hash distinguishes distinct RNG seeds.
+    let snap = pool.snapshot(e0).unwrap();
+    let b0 = pool.fork(snap, Some(100)).unwrap();
+    let b1 = pool.fork(snap, Some(200)).unwrap();
+    assert_eq!(
+        pool.state_hash_hex(b0).unwrap(),
+        pool.state_hash_hex(b1).unwrap()
+    );
+    assert_ne!(
+        pool.memory_hash_hex(b0).unwrap(),
+        pool.memory_hash_hex(b1).unwrap()
+    );
+
+    // 3. schema_to_mbti sanitizes keywords/hyphens and prefixes every description line with `///| `.
+    let gen = schema_to_mbti(
+        "songbox/sanitize",
+        &[ToolContract {
+            name: "fetch-item".into(),
+            description: "Line 1\nLine 2".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string" },
+                    "account-id": { "type": "string" }
+                },
+                "required": ["type", "account-id"]
+            }),
+            returns: Some("String".into()),
+        }],
+    );
+    assert!(gen.moonbit_stubs.contains("///| Line 1\n///| Line 2\n"));
+    assert!(gen.mbti.contains("fn fetch_item("));
+    assert!(gen.mbti.contains("type_: String"));
+    assert!(gen.mbti.contains("account_id: String"));
+
+    // 4. MCP bridge enforces SKILL.md tool allowlist (-32602) and jsonrpc == "2.0" (-32600).
+    let restricted = SkillPackage::parse_skill_md(
+        "---\nname: mini\nversion: 0.1.0\ndescription: Mini\ncapabilities:\n  - clock\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n",
+    )
+    .unwrap();
+    let undeclared: serde_json::Value = serde_json::from_str(&restricted.handle_mcp_rpc(
+        &pool,
+        e0,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unfreeze_account","arguments":{"account_id":"ACC-1001"}}}"#,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(undeclared["error"]["code"], -32602);
+    let bad_ver: serde_json::Value = serde_json::from_str(&restricted.handle_mcp_rpc(
+        &pool,
+        e0,
+        r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(bad_ver["error"]["code"], -32600);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

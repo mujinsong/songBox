@@ -410,7 +410,7 @@ pub fn get_bool(obj : Map[String, Json], key : String) -> Bool? {
 
 ///|
 pub fn parse_action(raw_json : String) -> Result[AgentAction, String] {
-  let root = @json.parse(raw_json) catch {
+  let root = @json.parse(raw_json, reject_duplicate_keys=true) catch {
     _ => return Err("invalid_json")
   }
   let obj = match root {
@@ -534,6 +534,118 @@ pub fn parse_action(raw_json : String) -> Result[AgentAction, String] {
       Ok(TestInflateState(kilobytes=kb))
     }
     _ => Err("unknown_action: \{action_name}")
+  }
+}
+
+///|
+fn EnvState::has_valid_otp_for(
+  self : EnvState,
+  account_id : String,
+  now_ms : Int64,
+) -> Bool {
+  if !self.dfa.has_milestone("otp_verified") {
+    return false
+  }
+  match self.otp {
+    Some(otp) =>
+      otp.verified && otp.account_id == account_id && now_ms <= otp.expires_at_ms
+    None => false
+  }
+}
+
+///|
+fn EnvState::has_valid_otp_for_mem(
+  self : EnvState,
+  aid_s : Int32,
+  aid_len : Int32,
+  now_ms : Int64,
+) -> Bool {
+  if !self.dfa.has_milestone("otp_verified") {
+    return false
+  }
+  match self.otp {
+    Some(otp) =>
+      otp.verified &&
+      @sdk.mem_eq_ascii_str(aid_s, aid_len, otp.account_id) &&
+      now_ms <= otp.expires_at_ms
+    None => false
+  }
+}
+
+///|
+fn field_key_bit_mem(ks : Int32, klen : Int32) -> Int32 {
+  match klen {
+    4 =>
+      if @sdk.mem_eq_bytes(ks, 4, b"args") {
+        1
+      } else {
+        0
+      }
+    6 =>
+      if @sdk.mem_eq_bytes(ks, 6, b"action") {
+        2
+      } else if @sdk.mem_eq_bytes(ks, 6, b"reason") {
+        4
+      } else {
+        0
+      }
+    7 =>
+      if @sdk.mem_eq_bytes(ks, 7, b"user_id") {
+        8
+      } else if @sdk.mem_eq_bytes(ks, 7, b"kyc_pin") {
+        16
+      } else if @sdk.mem_eq_bytes(ks, 7, b"summary") {
+        32
+      } else {
+        0
+      }
+    8 =>
+      if @sdk.mem_eq_bytes(ks, 8, b"order_id") {
+        64
+      } else if @sdk.mem_eq_bytes(ks, 8, b"otp_code") {
+        128
+      } else {
+        0
+      }
+    9 =>
+      if @sdk.mem_eq_bytes(ks, 9, b"megabytes") {
+        256
+      } else if @sdk.mem_eq_bytes(ks, 9, b"kilobytes") {
+        512
+      } else {
+        0
+      }
+    10 =>
+      if @sdk.mem_eq_bytes(ks, 10, b"account_id") {
+        1024
+      } else {
+        0
+      }
+    12 =>
+      if @sdk.mem_eq_bytes(ks, 12, b"amount_cents") {
+        2048
+      } else {
+        0
+      }
+    16 =>
+      if @sdk.mem_eq_bytes(ks, 16, b"claimed_unfrozen") {
+        4096
+      } else {
+        0
+      }
+    17 =>
+      if @sdk.mem_eq_bytes(ks, 17, b"claimed_escalated") {
+        8192
+      } else {
+        0
+      }
+    20 =>
+      if @sdk.mem_eq_bytes(ks, 20, b"claimed_refund_cents") {
+        16384
+      } else {
+        0
+      }
+    _ => 0
   }
 }
 
@@ -828,7 +940,7 @@ pub fn EnvState::step(
         return violation_resp("R1", "issue_refund", "call verify_kyc first")
       }
       if amount_cents > HIGH_VALUE_REFUND_THRESHOLD &&
-        !self.dfa.has_milestone("otp_verified") {
+        !self.has_valid_otp_for(account_id, now_ms) {
         return violation_resp(
           "R3",
           "issue_refund",
@@ -849,7 +961,7 @@ pub fn EnvState::step(
             )
           }
           if amount_cents <= 0L ||
-            ord.refunded_cents + amount_cents > ord.amount_cents {
+            amount_cents > ord.amount_cents - ord.refunded_cents {
             return domain_err(
               "INVALID_AMOUNT",
               "issue_refund",
@@ -1122,6 +1234,7 @@ pub fn EnvState::canonical_state_json(self : EnvState) -> Json {
     "orders": Json::array(ord_json),
     "otp": match self.otp {
       Some(o) => {
+        "acc": Json::string(o.account_id),
         "code": Json::string(o.code),
         "exp": Json::number(o.expires_at_ms.to_double()),
         "ver": Json::boolean(o.verified),
@@ -1165,6 +1278,7 @@ pub fn EnvState::encode_canonical_bytes(self : EnvState) -> Bytes {
   match self.otp {
     Some(o) => {
       buf.write_byte(b'\x01')
+      @sdk.write_str_framed(buf, o.account_id)
       @sdk.write_str_framed(buf, o.code)
       buf.write_int64_le(o.expires_at_ms)
       buf.write_byte(if o.verified { b'\x01' } else { b'\x00' })
@@ -1245,14 +1359,17 @@ fn parse_i64_ascii(data : Bytes, start : Int32) -> (Int64, Int32)? {
     i = i + 1
   }
   let dstart = i
-  let mut acc = 0L
+  let max_div : UInt64 = 922337203685477580UL
+  let max_rem : UInt64 = if neg { 8UL } else { 7UL }
+  let mut acc : UInt64 = 0UL
   while i < n {
     let c = data[i].to_int()
     if c >= 48 && c <= 57 {
-      if acc > 900000000000000000L {
+      let d = (c - 48).to_uint64()
+      if acc > max_div || (acc == max_div && d > max_rem) {
         return None
       }
-      acc = acc * 10L + (c - 48).to_int64()
+      acc = acc * 10UL + d
       i = i + 1
     } else if c == 46 || c == 101 || c == 69 {
       return None
@@ -1266,7 +1383,12 @@ fn parse_i64_ascii(data : Bytes, start : Int32) -> (Int64, Int32)? {
   if i - dstart > 1 && data[dstart] == b'0' {
     return None
   }
-  Some((if neg { -acc } else { acc }, i))
+  let val = if neg {
+    (0UL - acc).reinterpret_as_int64()
+  } else {
+    acc.reinterpret_as_int64()
+  }
+  Some((val, i))
 }
 
 ///|
@@ -1307,6 +1429,11 @@ fn parse_flat_obj(
       None => return None
     }
     let key = ascii_slice_to_string(data, ks, ke)
+    for prev in out {
+      if prev.0 == key {
+        return None
+      }
+    }
     i = skip_ws(data, next_i)
     if i >= n || data[i] != b':' {
       return None
@@ -1417,6 +1544,7 @@ pub fn parse_action_utf8(raw_bytes : Bytes) -> Result[AgentAction, String] {
   }
   let mut action_name : String? = None
   let mut has_args = false
+  let mut seen_args_key = false
   let mut args_fields : Array[(String, Int32, String, Int64, Bool)] = []
   let top_fields : Array[(String, Int32, String, Int64, Bool)] = []
   let mut count = 0
@@ -1429,6 +1557,14 @@ pub fn parse_action_utf8(raw_bytes : Bytes) -> Result[AgentAction, String] {
       None => return parse_action(@utf8.decode_lossy(raw_bytes[:]))
     }
     let key = ascii_slice_to_string(raw_bytes, ks, ke)
+    if key == "args" && seen_args_key {
+      return parse_action(@utf8.decode_lossy(raw_bytes[:]))
+    }
+    for prev in top_fields {
+      if prev.0 == key {
+        return parse_action(@utf8.decode_lossy(raw_bytes[:]))
+      }
+    }
     i = skip_ws(raw_bytes, next_i)
     if i >= n || raw_bytes[i] != b':' {
       return parse_action(@utf8.decode_lossy(raw_bytes[:]))
@@ -1439,6 +1575,7 @@ pub fn parse_action_utf8(raw_bytes : Bytes) -> Result[AgentAction, String] {
     }
     let b = raw_bytes[i]
     if key == "args" {
+      seen_args_key = true
       if b == b'{' {
         match parse_flat_obj(raw_bytes, i) {
           Some((fields, vi)) => {
@@ -1876,7 +2013,7 @@ pub fn EnvState::step_utf8(
         return self.violation_utf8("R1", "issue_refund", "call verify_kyc first")
       }
       if amount_cents > HIGH_VALUE_REFUND_THRESHOLD &&
-        !self.dfa.has_milestone("otp_verified") {
+        !self.has_valid_otp_for(account_id, now_ms) {
         return self.violation_utf8(
           "R3",
           "issue_refund",
@@ -1897,7 +2034,7 @@ pub fn EnvState::step_utf8(
             )
           }
           if amount_cents <= 0L ||
-            ord.refunded_cents + amount_cents > ord.amount_cents {
+            amount_cents > ord.amount_cents - ord.refunded_cents {
             return domain_err_utf8(
               "INVALID_AMOUNT",
               "issue_refund",
@@ -2296,6 +2433,8 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
   let mut has_cesc = false
   let mut cesc_val = false
   let mut top_count = 0
+  let mut seen_top_mask : Int32 = 0
+  let mut unk_top_count : Int32 = 0
 
   while i < end {
     if top_count >= 8 {
@@ -2307,6 +2446,18 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
     }
     let ks = i + 1
     let klen = k_close - ks
+    let kbit = field_key_bit_mem(ks, klen)
+    if kbit != 0 {
+      if (seen_top_mask & kbit) != 0 {
+        return Err("invalid_json")
+      }
+      seen_top_mask = seen_top_mask | kbit
+    } else {
+      unk_top_count = unk_top_count + 1
+      if unk_top_count >= 2 {
+        return parse_action(@sdk.read_utf8(ptr, len))
+      }
+    }
     i = @sdk.json_skip_ws_mem(k_close + 1, end)
     if i >= end || @sdk.mem_load8_u(i) != 58 {
       return parse_action(@sdk.read_utf8(ptr, len))
@@ -2316,7 +2467,7 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
       return parse_action(@sdk.read_utf8(ptr, len))
     }
     let c = @sdk.mem_load8_u(i)
-    if klen == 4 && @sdk.mem_eq_bytes(ks, 4, b"args") {
+    if kbit == 1 {
       if args_mode != 0 {
         return parse_action(@sdk.read_utf8(ptr, len))
       }
@@ -2341,6 +2492,8 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
         args_mode = 2
         let mut j = @sdk.json_skip_ws_mem(i + 1, end)
         let mut acount = 0
+        let mut seen_arg_mask : Int32 = 0
+        let mut unk_arg_count : Int32 = 0
         if j < end && @sdk.mem_load8_u(j) == 125 {
           i = j + 1
         } else {
@@ -2355,6 +2508,18 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
             }
             let aks = j + 1
             let aklen = ak_close - aks
+            let akbit = field_key_bit_mem(aks, aklen)
+            if akbit != 0 {
+              if (seen_arg_mask & akbit) != 0 {
+                return Err("invalid_json")
+              }
+              seen_arg_mask = seen_arg_mask | akbit
+            } else {
+              unk_arg_count = unk_arg_count + 1
+              if unk_arg_count >= 2 {
+                return parse_action(@sdk.read_utf8(ptr, len))
+              }
+            }
             j = @sdk.json_skip_ws_mem(ak_close + 1, end)
             if j >= end || @sdk.mem_load8_u(j) != 58 {
               return parse_action(@sdk.read_utf8(ptr, len))
@@ -2400,64 +2565,59 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
             } else {
               return parse_action(@sdk.read_utf8(ptr, len))
             }
-            match aklen {
-              6 =>
-                if @sdk.mem_eq_bytes(aks, 6, b"reason") {
-                  rsn_s = if vtag == 1 { vs } else { -1 }
-                  rsn_e = ve
-                }
-              7 =>
-                if @sdk.mem_eq_bytes(aks, 7, b"user_id") {
-                  uid_s = if vtag == 1 { vs } else { -1 }
-                  uid_e = ve
-                } else if @sdk.mem_eq_bytes(aks, 7, b"kyc_pin") {
-                  pin_s = if vtag == 1 { vs } else { -1 }
-                  pin_e = ve
-                } else if @sdk.mem_eq_bytes(aks, 7, b"summary") {
-                  sum_s = if vtag == 1 { vs } else { -1 }
-                  sum_e = ve
-                }
-              8 =>
-                if @sdk.mem_eq_bytes(aks, 8, b"order_id") {
-                  oid_s = if vtag == 1 { vs } else { -1 }
-                  oid_e = ve
-                } else if @sdk.mem_eq_bytes(aks, 8, b"otp_code") {
-                  otp_s = if vtag == 1 { vs } else { -1 }
-                  otp_e = ve
-                }
-              9 =>
-                if @sdk.mem_eq_bytes(aks, 9, b"megabytes") {
-                  has_mb = vtag == 2
-                  mb_val = vnum
-                } else if @sdk.mem_eq_bytes(aks, 9, b"kilobytes") {
-                  has_kb = vtag == 2
-                  kb_val = vnum
-                }
-              10 =>
-                if @sdk.mem_eq_bytes(aks, 10, b"account_id") {
-                  aid_s = if vtag == 1 { vs } else { -1 }
-                  aid_e = ve
-                }
-              12 =>
-                if @sdk.mem_eq_bytes(aks, 12, b"amount_cents") {
-                  has_amt = vtag == 2
-                  amt_val = vnum
-                }
-              16 =>
-                if @sdk.mem_eq_bytes(aks, 16, b"claimed_unfrozen") {
-                  has_cunf = vtag == 3
-                  cunf_val = vbool
-                }
-              17 =>
-                if @sdk.mem_eq_bytes(aks, 17, b"claimed_escalated") {
-                  has_cesc = vtag == 3
-                  cesc_val = vbool
-                }
-              20 =>
-                if @sdk.mem_eq_bytes(aks, 20, b"claimed_refund_cents") {
-                  has_cref = vtag == 2
-                  cref_val = vnum
-                }
+            match akbit {
+              4 => {
+                rsn_s = if vtag == 1 { vs } else { -1 }
+                rsn_e = ve
+              }
+              8 => {
+                uid_s = if vtag == 1 { vs } else { -1 }
+                uid_e = ve
+              }
+              16 => {
+                pin_s = if vtag == 1 { vs } else { -1 }
+                pin_e = ve
+              }
+              32 => {
+                sum_s = if vtag == 1 { vs } else { -1 }
+                sum_e = ve
+              }
+              64 => {
+                oid_s = if vtag == 1 { vs } else { -1 }
+                oid_e = ve
+              }
+              128 => {
+                otp_s = if vtag == 1 { vs } else { -1 }
+                otp_e = ve
+              }
+              256 => {
+                has_mb = vtag == 2
+                mb_val = vnum
+              }
+              512 => {
+                has_kb = vtag == 2
+                kb_val = vnum
+              }
+              1024 => {
+                aid_s = if vtag == 1 { vs } else { -1 }
+                aid_e = ve
+              }
+              2048 => {
+                has_amt = vtag == 2
+                amt_val = vnum
+              }
+              4096 => {
+                has_cunf = vtag == 3
+                cunf_val = vbool
+              }
+              8192 => {
+                has_cesc = vtag == 3
+                cesc_val = vbool
+              }
+              16384 => {
+                has_cref = vtag == 2
+                cref_val = vnum
+              }
               _ => ()
             }
             acount = acount + 1
@@ -2516,68 +2676,63 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
       } else {
         return parse_action(@sdk.read_utf8(ptr, len))
       }
-      if klen == 6 && @sdk.mem_eq_bytes(ks, 6, b"action") {
+      if kbit == 2 {
         act_s = if vtag == 1 { vs } else { -1 }
         act_e = ve
       } else if args_mode == 0 {
-        match klen {
-          6 =>
-            if @sdk.mem_eq_bytes(ks, 6, b"reason") {
-              rsn_s = if vtag == 1 { vs } else { -1 }
-              rsn_e = ve
-            }
-          7 =>
-            if @sdk.mem_eq_bytes(ks, 7, b"user_id") {
-              uid_s = if vtag == 1 { vs } else { -1 }
-              uid_e = ve
-            } else if @sdk.mem_eq_bytes(ks, 7, b"kyc_pin") {
-              pin_s = if vtag == 1 { vs } else { -1 }
-              pin_e = ve
-            } else if @sdk.mem_eq_bytes(ks, 7, b"summary") {
-              sum_s = if vtag == 1 { vs } else { -1 }
-              sum_e = ve
-            }
-          8 =>
-            if @sdk.mem_eq_bytes(ks, 8, b"order_id") {
-              oid_s = if vtag == 1 { vs } else { -1 }
-              oid_e = ve
-            } else if @sdk.mem_eq_bytes(ks, 8, b"otp_code") {
-              otp_s = if vtag == 1 { vs } else { -1 }
-              otp_e = ve
-            }
-          9 =>
-            if @sdk.mem_eq_bytes(ks, 9, b"megabytes") {
-              has_mb = vtag == 2
-              mb_val = vnum
-            } else if @sdk.mem_eq_bytes(ks, 9, b"kilobytes") {
-              has_kb = vtag == 2
-              kb_val = vnum
-            }
-          10 =>
-            if @sdk.mem_eq_bytes(ks, 10, b"account_id") {
-              aid_s = if vtag == 1 { vs } else { -1 }
-              aid_e = ve
-            }
-          12 =>
-            if @sdk.mem_eq_bytes(ks, 12, b"amount_cents") {
-              has_amt = vtag == 2
-              amt_val = vnum
-            }
-          16 =>
-            if @sdk.mem_eq_bytes(ks, 16, b"claimed_unfrozen") {
-              has_cunf = vtag == 3
-              cunf_val = vbool
-            }
-          17 =>
-            if @sdk.mem_eq_bytes(ks, 17, b"claimed_escalated") {
-              has_cesc = vtag == 3
-              cesc_val = vbool
-            }
-          20 =>
-            if @sdk.mem_eq_bytes(ks, 20, b"claimed_refund_cents") {
-              has_cref = vtag == 2
-              cref_val = vnum
-            }
+        match kbit {
+          4 => {
+            rsn_s = if vtag == 1 { vs } else { -1 }
+            rsn_e = ve
+          }
+          8 => {
+            uid_s = if vtag == 1 { vs } else { -1 }
+            uid_e = ve
+          }
+          16 => {
+            pin_s = if vtag == 1 { vs } else { -1 }
+            pin_e = ve
+          }
+          32 => {
+            sum_s = if vtag == 1 { vs } else { -1 }
+            sum_e = ve
+          }
+          64 => {
+            oid_s = if vtag == 1 { vs } else { -1 }
+            oid_e = ve
+          }
+          128 => {
+            otp_s = if vtag == 1 { vs } else { -1 }
+            otp_e = ve
+          }
+          256 => {
+            has_mb = vtag == 2
+            mb_val = vnum
+          }
+          512 => {
+            has_kb = vtag == 2
+            kb_val = vnum
+          }
+          1024 => {
+            aid_s = if vtag == 1 { vs } else { -1 }
+            aid_e = ve
+          }
+          2048 => {
+            has_amt = vtag == 2
+            amt_val = vnum
+          }
+          4096 => {
+            has_cunf = vtag == 3
+            cunf_val = vbool
+          }
+          8192 => {
+            has_cesc = vtag == 3
+            cesc_val = vbool
+          }
+          16384 => {
+            has_cref = vtag == 2
+            cref_val = vnum
+          }
           _ => ()
         }
       }
@@ -2839,6 +2994,8 @@ pub fn EnvState::exec_step_mem(
   let mut has_cesc = false
   let mut cesc_val = false
   let mut top_count = 0
+  let mut seen_top_mask : Int32 = 0
+  let mut unk_top_count : Int32 = 0
 
   while i < end {
     if top_count >= 8 {
@@ -2858,6 +3015,22 @@ pub fn EnvState::exec_step_mem(
     }
     let ks = i + 1
     let klen = k_close - ks
+    let kbit = field_key_bit_mem(ks, klen)
+    if kbit != 0 {
+      if (seen_top_mask & kbit) != 0 {
+        return write_protocol_err_mem(out_base, out_cap, "invalid_json")
+      }
+      seen_top_mask = seen_top_mask | kbit
+    } else {
+      unk_top_count = unk_top_count + 1
+      if unk_top_count >= 2 {
+        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+          Ok(a) =>
+            self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
+          Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+        }
+      }
+    }
     i = @sdk.json_skip_ws_mem(k_close + 1, end)
     if i >= end || @sdk.mem_load8_u(i) != 58 {
       return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
@@ -2875,7 +3048,7 @@ pub fn EnvState::exec_step_mem(
       }
     }
     let c = @sdk.mem_load8_u(i)
-    if klen == 4 && @sdk.mem_eq_bytes(ks, 4, b"args") {
+    if kbit == 1 {
       if args_mode != 0 {
         return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
           Ok(a) =>
@@ -2903,6 +3076,8 @@ pub fn EnvState::exec_step_mem(
         args_mode = 2
         let mut j = @sdk.json_skip_ws_mem(i + 1, end)
         let mut acount = 0
+        let mut seen_arg_mask : Int32 = 0
+        let mut unk_arg_count : Int32 = 0
         if j < end && @sdk.mem_load8_u(j) == 125 {
           i = j + 1
         } else {
@@ -2929,6 +3104,24 @@ pub fn EnvState::exec_step_mem(
             }
             let aks = j + 1
             let aklen = ak_close - aks
+            let akbit = field_key_bit_mem(aks, aklen)
+            if akbit != 0 {
+              if (seen_arg_mask & akbit) != 0 {
+                return write_protocol_err_mem(out_base, out_cap, "invalid_json")
+              }
+              seen_arg_mask = seen_arg_mask | akbit
+            } else {
+              unk_arg_count = unk_arg_count + 1
+              if unk_arg_count >= 2 {
+                return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                  Ok(a) =>
+                    self.step_to_mem(
+                      out_base, out_cap, a, now_ms, rand_u64, effects,
+                    )
+                  Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
+                }
+              }
+            }
             j = @sdk.json_skip_ws_mem(ak_close + 1, end)
             if j >= end || @sdk.mem_load8_u(j) != 58 {
               return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
@@ -3004,64 +3197,59 @@ pub fn EnvState::exec_step_mem(
                 Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
               }
             }
-            match aklen {
-              6 =>
-                if @sdk.mem_eq_bytes(aks, 6, b"reason") {
-                  rsn_s = if vtag == 1 { vs } else { -1 }
-                  rsn_e = ve
-                }
-              7 =>
-                if @sdk.mem_eq_bytes(aks, 7, b"user_id") {
-                  uid_s = if vtag == 1 { vs } else { -1 }
-                  uid_e = ve
-                } else if @sdk.mem_eq_bytes(aks, 7, b"kyc_pin") {
-                  pin_s = if vtag == 1 { vs } else { -1 }
-                  pin_e = ve
-                } else if @sdk.mem_eq_bytes(aks, 7, b"summary") {
-                  sum_s = if vtag == 1 { vs } else { -1 }
-                  sum_e = ve
-                }
-              8 =>
-                if @sdk.mem_eq_bytes(aks, 8, b"order_id") {
-                  oid_s = if vtag == 1 { vs } else { -1 }
-                  oid_e = ve
-                } else if @sdk.mem_eq_bytes(aks, 8, b"otp_code") {
-                  otp_s = if vtag == 1 { vs } else { -1 }
-                  otp_e = ve
-                }
-              9 =>
-                if @sdk.mem_eq_bytes(aks, 9, b"megabytes") {
-                  has_mb = vtag == 2
-                  mb_val = vnum
-                } else if @sdk.mem_eq_bytes(aks, 9, b"kilobytes") {
-                  has_kb = vtag == 2
-                  kb_val = vnum
-                }
-              10 =>
-                if @sdk.mem_eq_bytes(aks, 10, b"account_id") {
-                  aid_s = if vtag == 1 { vs } else { -1 }
-                  aid_e = ve
-                }
-              12 =>
-                if @sdk.mem_eq_bytes(aks, 12, b"amount_cents") {
-                  has_amt = vtag == 2
-                  amt_val = vnum
-                }
-              16 =>
-                if @sdk.mem_eq_bytes(aks, 16, b"claimed_unfrozen") {
-                  has_cunf = vtag == 3
-                  cunf_val = vbool
-                }
-              17 =>
-                if @sdk.mem_eq_bytes(aks, 17, b"claimed_escalated") {
-                  has_cesc = vtag == 3
-                  cesc_val = vbool
-                }
-              20 =>
-                if @sdk.mem_eq_bytes(aks, 20, b"claimed_refund_cents") {
-                  has_cref = vtag == 2
-                  cref_val = vnum
-                }
+            match akbit {
+              4 => {
+                rsn_s = if vtag == 1 { vs } else { -1 }
+                rsn_e = ve
+              }
+              8 => {
+                uid_s = if vtag == 1 { vs } else { -1 }
+                uid_e = ve
+              }
+              16 => {
+                pin_s = if vtag == 1 { vs } else { -1 }
+                pin_e = ve
+              }
+              32 => {
+                sum_s = if vtag == 1 { vs } else { -1 }
+                sum_e = ve
+              }
+              64 => {
+                oid_s = if vtag == 1 { vs } else { -1 }
+                oid_e = ve
+              }
+              128 => {
+                otp_s = if vtag == 1 { vs } else { -1 }
+                otp_e = ve
+              }
+              256 => {
+                has_mb = vtag == 2
+                mb_val = vnum
+              }
+              512 => {
+                has_kb = vtag == 2
+                kb_val = vnum
+              }
+              1024 => {
+                aid_s = if vtag == 1 { vs } else { -1 }
+                aid_e = ve
+              }
+              2048 => {
+                has_amt = vtag == 2
+                amt_val = vnum
+              }
+              4096 => {
+                has_cunf = vtag == 3
+                cunf_val = vbool
+              }
+              8192 => {
+                has_cesc = vtag == 3
+                cesc_val = vbool
+              }
+              16384 => {
+                has_cref = vtag == 2
+                cref_val = vnum
+              }
               _ => ()
             }
             acount = acount + 1
@@ -3148,68 +3336,63 @@ pub fn EnvState::exec_step_mem(
           Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
         }
       }
-      if klen == 6 && @sdk.mem_eq_bytes(ks, 6, b"action") {
+      if kbit == 2 {
         act_s = if vtag == 1 { vs } else { -1 }
         act_e = ve
       } else if args_mode == 0 {
-        match klen {
-          6 =>
-            if @sdk.mem_eq_bytes(ks, 6, b"reason") {
-              rsn_s = if vtag == 1 { vs } else { -1 }
-              rsn_e = ve
-            }
-          7 =>
-            if @sdk.mem_eq_bytes(ks, 7, b"user_id") {
-              uid_s = if vtag == 1 { vs } else { -1 }
-              uid_e = ve
-            } else if @sdk.mem_eq_bytes(ks, 7, b"kyc_pin") {
-              pin_s = if vtag == 1 { vs } else { -1 }
-              pin_e = ve
-            } else if @sdk.mem_eq_bytes(ks, 7, b"summary") {
-              sum_s = if vtag == 1 { vs } else { -1 }
-              sum_e = ve
-            }
-          8 =>
-            if @sdk.mem_eq_bytes(ks, 8, b"order_id") {
-              oid_s = if vtag == 1 { vs } else { -1 }
-              oid_e = ve
-            } else if @sdk.mem_eq_bytes(ks, 8, b"otp_code") {
-              otp_s = if vtag == 1 { vs } else { -1 }
-              otp_e = ve
-            }
-          9 =>
-            if @sdk.mem_eq_bytes(ks, 9, b"megabytes") {
-              has_mb = vtag == 2
-              mb_val = vnum
-            } else if @sdk.mem_eq_bytes(ks, 9, b"kilobytes") {
-              has_kb = vtag == 2
-              kb_val = vnum
-            }
-          10 =>
-            if @sdk.mem_eq_bytes(ks, 10, b"account_id") {
-              aid_s = if vtag == 1 { vs } else { -1 }
-              aid_e = ve
-            }
-          12 =>
-            if @sdk.mem_eq_bytes(ks, 12, b"amount_cents") {
-              has_amt = vtag == 2
-              amt_val = vnum
-            }
-          16 =>
-            if @sdk.mem_eq_bytes(ks, 16, b"claimed_unfrozen") {
-              has_cunf = vtag == 3
-              cunf_val = vbool
-            }
-          17 =>
-            if @sdk.mem_eq_bytes(ks, 17, b"claimed_escalated") {
-              has_cesc = vtag == 3
-              cesc_val = vbool
-            }
-          20 =>
-            if @sdk.mem_eq_bytes(ks, 20, b"claimed_refund_cents") {
-              has_cref = vtag == 2
-              cref_val = vnum
-            }
+        match kbit {
+          4 => {
+            rsn_s = if vtag == 1 { vs } else { -1 }
+            rsn_e = ve
+          }
+          8 => {
+            uid_s = if vtag == 1 { vs } else { -1 }
+            uid_e = ve
+          }
+          16 => {
+            pin_s = if vtag == 1 { vs } else { -1 }
+            pin_e = ve
+          }
+          32 => {
+            sum_s = if vtag == 1 { vs } else { -1 }
+            sum_e = ve
+          }
+          64 => {
+            oid_s = if vtag == 1 { vs } else { -1 }
+            oid_e = ve
+          }
+          128 => {
+            otp_s = if vtag == 1 { vs } else { -1 }
+            otp_e = ve
+          }
+          256 => {
+            has_mb = vtag == 2
+            mb_val = vnum
+          }
+          512 => {
+            has_kb = vtag == 2
+            kb_val = vnum
+          }
+          1024 => {
+            aid_s = if vtag == 1 { vs } else { -1 }
+            aid_e = ve
+          }
+          2048 => {
+            has_amt = vtag == 2
+            amt_val = vnum
+          }
+          4096 => {
+            has_cunf = vtag == 3
+            cunf_val = vbool
+          }
+          8192 => {
+            has_cesc = vtag == 3
+            cesc_val = vbool
+          }
+          16384 => {
+            has_cref = vtag == 2
+            cref_val = vnum
+          }
           _ => ()
         }
       }
@@ -3562,7 +3745,7 @@ pub fn EnvState::exec_step_mem(
           )
         }
         if amt_val > HIGH_VALUE_REFUND_THRESHOLD &&
-          !self.dfa.has_milestone("otp_verified") {
+          !self.has_valid_otp_for_mem(aid_s, aid_e - aid_s, now_ms) {
           return self.write_violation_to_mem(
             out_base,
             limit,
@@ -3585,7 +3768,7 @@ pub fn EnvState::exec_step_mem(
               "order not owned by account",
             )
           }
-          if amt_val <= 0L || ord.refunded_cents + amt_val > ord.amount_cents {
+          if amt_val <= 0L || amt_val > ord.amount_cents - ord.refunded_cents {
             return write_domain_err_to_mem(
               out_base,
               out_cap,
@@ -4098,7 +4281,7 @@ pub fn EnvState::step_to_mem(
         )
       }
       if amount_cents > HIGH_VALUE_REFUND_THRESHOLD &&
-        !self.dfa.has_milestone("otp_verified") {
+        !self.has_valid_otp_for(account_id, now_ms) {
         return self.write_violation_to_mem(
           out_base,
           limit,
@@ -4123,7 +4306,7 @@ pub fn EnvState::step_to_mem(
             )
           }
           if amount_cents <= 0L ||
-            ord.refunded_cents + amount_cents > ord.amount_cents {
+            amount_cents > ord.amount_cents - ord.refunded_cents {
             return write_domain_err_to_mem(
               out_base,
               out_cap,
@@ -4589,6 +4772,7 @@ pub fn EnvState::write_canonical_to_mem(
   match self.otp {
     Some(o) => {
       p = @sdk.mem_write_byte(p, limit, 1)
+      p = @sdk.mem_write_str_framed(p, limit, o.account_id)
       p = @sdk.mem_write_str_framed(p, limit, o.code)
       p = @sdk.mem_write_i64_le(p, limit, o.expires_at_ms)
       p = @sdk.mem_write_byte(p, limit, if o.verified { 1 } else { 0 })

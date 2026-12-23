@@ -62,6 +62,9 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
         let cfg_str = read_c_str(config_json, "config_json")?;
         let val: serde_json::Value =
             serde_json::from_str(cfg_str).map_err(|e| format!("invalid config json: {e}"))?;
+        if !val.is_object() {
+            return Err("config_json must be a JSON object".to_string());
+        }
         let wasm_path = val
             .get("wasm_path")
             .and_then(|v| v.as_str())
@@ -84,6 +87,23 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
                 .ok_or_else(|| "max_memory_bytes must be a positive integer".to_string())?;
             cfg.max_memory_bytes = m as usize;
         }
+        if let Some(v) = val.get("keep_resident_bytes") {
+            if !v.is_null() {
+                cfg.keep_resident_bytes = v
+                    .as_u64()
+                    .ok_or_else(|| "keep_resident_bytes must be a non-negative integer".to_string())?
+                    as usize;
+            }
+        }
+        if let Some(v) = val.get("max_trajectory_records") {
+            if !v.is_null() {
+                cfg.max_trajectory_records = v
+                    .as_u64()
+                    .ok_or_else(|| {
+                        "max_trajectory_records must be a non-negative integer".to_string()
+                    })? as usize;
+            }
+        }
         if let Some(v) = val.get("default_fuel_budget") {
             let f = v
                 .as_u64()
@@ -98,14 +118,26 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
                 .ok_or_else(|| "default_epoch_deadline_ms must be a positive integer".to_string())?;
             cfg.default_epoch_deadline_ms = e;
         }
-        if let Some(c) = val.get("base_clock_ms").and_then(|v| v.as_u64()) {
-            cfg.base_clock_ms = c;
+        if let Some(v) = val.get("base_clock_ms") {
+            if !v.is_null() {
+                cfg.base_clock_ms = v
+                    .as_u64()
+                    .ok_or_else(|| "base_clock_ms must be a non-negative integer".to_string())?;
+            }
         }
-        if let Some(d) = val.get("clock_step_delta_ms").and_then(|v| v.as_u64()) {
-            cfg.clock_step_delta_ms = d;
+        if let Some(v) = val.get("clock_step_delta_ms") {
+            if !v.is_null() {
+                cfg.clock_step_delta_ms = v.as_u64().ok_or_else(|| {
+                    "clock_step_delta_ms must be a non-negative integer".to_string()
+                })?;
+            }
         }
-        if let Some(e) = val.get("eager_state_hash").and_then(|v| v.as_bool()) {
-            cfg.eager_state_hash = e;
+        if let Some(v) = val.get("eager_state_hash") {
+            if !v.is_null() {
+                cfg.eager_state_hash = v
+                    .as_bool()
+                    .ok_or_else(|| "eager_state_hash must be a boolean".to_string())?;
+            }
         }
         if let Some(c) = val.get("codec").and_then(|v| v.as_str()) {
             cfg.codec = AbiCodec::from_name(c).map_err(|e| e.to_string())?;
@@ -115,26 +147,49 @@ pub unsafe extern "C" fn songbox_pool_create(config_json: *const c_char) -> *mut
                 cfg = cfg.with_skill_dir(skill_dir).map_err(|e| e.to_string())?;
             }
         }
-        if let Some(b) = val.get("allow_clock").and_then(|v| v.as_bool()) {
-            cfg.policy.allow_clock = b;
+        if let Some(v) = val.get("allow_clock") {
+            if !v.is_null() {
+                cfg.policy.allow_clock = v
+                    .as_bool()
+                    .ok_or_else(|| "allow_clock must be a boolean".to_string())?;
+            }
         }
-        if let Some(b) = val.get("allow_rng").and_then(|v| v.as_bool()) {
-            cfg.policy.allow_rng = b;
+        if let Some(v) = val.get("allow_rng") {
+            if !v.is_null() {
+                cfg.policy.allow_rng = v
+                    .as_bool()
+                    .ok_or_else(|| "allow_rng must be a boolean".to_string())?;
+            }
         }
-        if let Some(b) = val.get("allow_memfs").and_then(|v| v.as_bool()) {
-            cfg.policy.allow_memfs = b;
-            cfg.policy.max_memfs_bytes = if b { 512 * 1024 } else { 0 };
+        if let Some(v) = val.get("allow_memfs") {
+            if !v.is_null() {
+                let b = v
+                    .as_bool()
+                    .ok_or_else(|| "allow_memfs must be a boolean".to_string())?;
+                cfg.policy.allow_memfs = b;
+                cfg.policy.max_memfs_bytes = if b { 512 * 1024 } else { 0 };
+            }
         }
-        if let Some(b) = val.get("allow_http").and_then(|v| v.as_bool()) {
-            cfg.policy.allowed_http_prefixes = if b {
-                vec!["/".to_string()]
-            } else {
-                Vec::new()
-            };
+        if let Some(v) = val.get("allow_http") {
+            if !v.is_null() {
+                let b = v
+                    .as_bool()
+                    .ok_or_else(|| "allow_http must be a boolean".to_string())?;
+                cfg.policy.allowed_http_prefixes = if b {
+                    vec!["/".to_string()]
+                } else {
+                    Vec::new()
+                };
+            }
         }
-        if let Some(b) = val.get("allow_outbox").and_then(|v| v.as_bool()) {
-            cfg.policy.allow_outbox = b;
-            cfg.policy.max_outbox_entries = if b { 128 } else { 0 };
+        if let Some(v) = val.get("allow_outbox") {
+            if !v.is_null() {
+                let b = v
+                    .as_bool()
+                    .ok_or_else(|| "allow_outbox must be a boolean".to_string())?;
+                cfg.policy.allow_outbox = b;
+                cfg.policy.max_outbox_entries = if b { 128 } else { 0 };
+            }
         }
         let pool = SandboxPool::new(cfg).map_err(|e| e.to_string())?;
         Ok::<_, String>(Box::into_raw(Box::new(SongBoxPool(pool))))
@@ -875,7 +930,12 @@ pub unsafe extern "C" fn songbox_skill_to_mbti(
         let pkg_s = if pkg_name.is_null() {
             "songbox/skill"
         } else {
-            read_c_str(pkg_name, "pkg_name")?
+            let s = read_c_str(pkg_name, "pkg_name")?;
+            if s.trim().is_empty() {
+                "songbox/skill"
+            } else {
+                s
+            }
         };
         let pkg = SkillPackage::load_from_dir(dir).map_err(|e| e.to_string())?;
         serde_json::to_string(&pkg.to_mbti(pkg_s)).map_err(|e| e.to_string())

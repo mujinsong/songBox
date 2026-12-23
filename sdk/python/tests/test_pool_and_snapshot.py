@@ -342,5 +342,32 @@ def test_memfs_bytes_roundtrip_str_configs_and_pool_validation(tmp_path):
     assert pool.remove_env(e2) is True
 
 
+def test_num_workers_zero_dict_broadcast_and_generator_aba(tmp_path):
+    with pytest.raises(RuntimeError, match="num_workers"):
+        SandboxPool(WASM_PATH, cache_dir=tmp_path / "zero_w", num_workers=0)
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "gen_cache", num_workers=2)
+    ids = pool.create_envs(4, base_seed=300)
+
+    # Homogeneous [dict] * N and (dict,) * N fast-path broadcast.
+    lk_dict = {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+    outs_list = pool.step_batch(ids, [lk_dict] * 4)
+    assert [o.status for o in outs_list] == [0, 0, 0, 0]
+    outs_tup = pool.step_batch(ids, (lk_dict,) * 4)
+    assert [o.status for o in outs_tup] == [0, 0, 0, 0]
+
+    # Generator yielding fresh distinct strings must not hit pymalloc pointer-reuse ABA.
+    gen_actions = (
+        json.dumps({"action": "lookup_customer", "args": {"user_id": uid}})
+        for uid in ("USR-1001", "USR-2002", "USR-3003")
+    )
+    outs_gen = pool.step_batch(ids[:3], gen_actions)
+    assert [o.response["data"]["user_id"] for o in outs_gen] == [
+        "USR-1001",
+        "USR-2002",
+        "USR-3003",
+    ]
+
+
 
 
