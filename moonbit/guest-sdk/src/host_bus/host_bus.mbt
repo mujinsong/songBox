@@ -160,7 +160,8 @@ pub fn http_call_mem(
   let mut p = @sdk.mem_write_raw(base, limit, b"{\"endpoint\":")
   p = @sdk.mem_write_json_str(p, limit, endpoint)
   p = @sdk.mem_write_raw(p, limit, b",\"query\":")
-  if query_len < 0 || p + query_len + 1 > limit {
+  let rem = limit - p
+  if query_len < 0 || rem <= 0 || query_len > rem - 1 {
     return (-1, -1)
   }
   if query_len > 0 {

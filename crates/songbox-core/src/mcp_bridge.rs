@@ -301,11 +301,15 @@ impl SkillPackage {
         };
         if let Some(p) = req.get("params") {
             if !(p.is_object() || p.is_array() || p.is_null()) {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": "Invalid params: expected object or array" }
-                }));
+                return if !has_id && is_batch {
+                    None
+                } else {
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: expected object or array" }
+                    }))
+                };
             }
         }
         let params = req.get("params").cloned().unwrap_or(json!({}));

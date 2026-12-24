@@ -22,7 +22,7 @@ pub fn abi_alloc(size : Int32) -> Int32 {
     cur = IN_BUF_BASE
   }
   let aligned = (cur + 7) & -8
-  if aligned + size <= IN_BUF_BASE + IN_BUF_CAP {
+  if size <= IN_BUF_BASE + IN_BUF_CAP - aligned {
     mem_store32(HDR_ALLOC_CURSOR, aligned + size)
     aligned
   } else if size <= IN_BUF_CAP {

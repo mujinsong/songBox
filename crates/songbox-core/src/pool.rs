@@ -1181,6 +1181,12 @@ impl SandboxPool {
                     exec.prune_branch,
                     rolled_back,
                 );
+                self.telemetry.record_batch_summary(
+                    1,
+                    exec.fuel_consumed,
+                    u64::from(exec.trap_kind.is_some()),
+                    u64::from(exec.prune_branch),
+                );
             }
         }
 
@@ -1227,7 +1233,7 @@ impl SandboxPool {
         count: usize,
         branch_seed_offset: Option<u64>,
     ) -> Result<Vec<u64>> {
-        let base_snap = self.get_snap_arc(snapshot_id)?;
+        let (base_snap, snap_step_idx) = self.get_snap_entry(snapshot_id)?;
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -1259,7 +1265,7 @@ impl SandboxPool {
                 Arc::new(Mutex::new(EnvRecord {
                     state: snap,
                     generation: 1,
-                    step_idx: 0,
+                    step_idx: snap_step_idx,
                 })),
             );
             out.push(env_id);
@@ -1295,7 +1301,7 @@ impl SandboxPool {
                     Arc::new(Mutex::new(EnvRecord {
                         state: snap,
                         generation: 1,
-                        step_idx: 0,
+                        step_idx: snap_step_idx,
                     })),
                 ));
                 out.push(env_id);
@@ -1337,13 +1343,13 @@ impl SandboxPool {
         let canon_bytes = {
             let lease = self.workers.acquire(env_id);
             let mut w = lease.worker();
-            self.sync_worker_stubs(&mut w);
             if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
                 self.telemetry.record_worker_hit();
             } else {
                 self.telemetry.record_worker_miss();
                 w.restore_triplet(env_id, gen, &snap)?;
             }
+            self.sync_worker_stubs(&mut w);
             match w.try_compute_canonical_and_repin(env_id, gen, &snap) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => {
@@ -1443,9 +1449,9 @@ impl SandboxPool {
                                         }
                                     }
                                 } else {
-                                    self.sync_worker_stubs(&mut w);
                                     self.telemetry.record_worker_miss();
                                     w.restore_triplet(id, gen, &snap)?;
+                                    self.sync_worker_stubs(&mut w);
                                     match w.try_compute_canonical_guest_state() {
                                         Ok(Some(bytes)) => bytes,
                                         Ok(None) => {
@@ -1499,13 +1505,13 @@ impl SandboxPool {
         let cached_hash = snap.canonical_state_hash.get().copied();
         let lease = self.workers.acquire(env_id);
         let mut w = lease.worker();
-        self.sync_worker_stubs(&mut w);
         if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
             self.telemetry.record_worker_hit();
         } else {
             self.telemetry.record_worker_miss();
             w.restore_triplet(env_id, gen, &snap)?;
         }
+        self.sync_worker_stubs(&mut w);
         let exec = w.call_verify_and_repin(
             env_id,
             gen,
@@ -1577,11 +1583,11 @@ impl SandboxPool {
                             (Arc::clone(&env.state), env.generation)
                         };
                         let cached_hash = snap.canonical_state_hash.get().copied();
-                        self.sync_worker_stubs(&mut w);
                         let exec = if w.pinned_env_id == Some(env_id)
                             && w.pinned_generation == gen
                         {
                             self.telemetry.record_worker_hit();
+                            self.sync_worker_stubs(&mut w);
                             w.call_verify_and_repin(
                                 env_id,
                                 gen,
@@ -1593,6 +1599,7 @@ impl SandboxPool {
                         } else {
                             self.telemetry.record_worker_miss();
                             w.restore_triplet(env_id, gen, &snap)?;
+                            self.sync_worker_stubs(&mut w);
                             w.call_verify(
                                 self.config.default_fuel_budget,
                                 self.config.default_epoch_deadline_ms,

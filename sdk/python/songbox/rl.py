@@ -235,12 +235,18 @@ class GRPOGroupRunner:
                             p_env_ids.append(root_ids[p_idx])
                             p_acts.append(px[t])
                     if p_env_ids:
-                        self.pool.step_batch(
+                        prefix_outs = self.pool.step_batch(
                             p_env_ids,
                             p_acts,
                             transactional=transactional,
                             fuel_budget=fuel_budget,
                         )
+                        for o in prefix_outs:
+                            if o.status != 0 or o.trap_kind is not None:
+                                raise RuntimeError(
+                                    f"prefix step failed for env {o.env_id} "
+                                    f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
+                                )
 
             branch_matrix: List[List[int]] = []
             for p_idx, root_id in enumerate(root_ids):
@@ -433,6 +439,10 @@ class VectorSandboxEnv:
                     f"reset_batch failed for env {o.env_id} "
                     f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
                 )
+        if seeds is not None and seed_list:
+            self._next_seed = max(self._next_seed, max(int(s) for s in seed_list) + 1)
+        else:
+            self._next_seed = self.base_seed + self.num_envs
         self._turns = [0] * self.num_envs
         self._terminated = [False] * self.num_envs
         self._truncated = [False] * self.num_envs

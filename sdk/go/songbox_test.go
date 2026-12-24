@@ -553,4 +553,26 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if _, err := ExportMCPTools(inlineDir); err != nil {
 		t.Fatalf("ExportMCPTools inline failed: %v", err)
 	}
+
+	// Round 6: SchemaToMBTI parameter deduplication and MCP batch notification with invalid params.
+	dedupContract, err := SchemaToMBTI("songbox/r6", `[{"name":"lookup","description":"Lookup","input_schema":{"type":"object","properties":{"user-id":{"type":"string"},"user_id":{"type":"string"}},"required":["user-id","user_id"]},"returns":"String"}]`)
+	if err != nil {
+		t.Fatalf("SchemaToMBTI dedup failed: %v", err)
+	}
+	if !strings.Contains(dedupContract.MBTI, "user_id: String") || !strings.Contains(dedupContract.MBTI, "user_id_2: String") {
+		t.Fatalf("expected deduplicated user_id and user_id_2 in MBTI, got: %s", dedupContract.MBTI)
+	}
+	notifBatchRaw, err := iPool.HandleMCPRPC(
+		inlineDir,
+		zEnvs[0],
+		`[{"jsonrpc":"2.0","method":"notifications/progress","params":"bad"},{"jsonrpc":"2.0","id":11,"method":"ping"}]`,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("HandleMCPRPC round6 batch failed: %v", err)
+	}
+	var notifBatch []map[string]any
+	if err := json.Unmarshal([]byte(notifBatchRaw), &notifBatch); err != nil || len(notifBatch) != 1 || int(notifBatch[0]["id"].(float64)) != 11 {
+		t.Fatalf("expected only ping response id=11, got %s err=%v", notifBatchRaw, err)
+	}
 }

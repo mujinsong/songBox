@@ -450,3 +450,39 @@ def test_round5_reset_batch_failure_raises_in_rl_helpers(tmp_path):
         with pytest.raises(RuntimeError, match="reset_batch failed"):
             vec.reset(configs=[{"scenari0": "high_risk_aml"}])
 
+
+def test_round6_prefix_failure_and_autoreset_seed_monotonicity(tmp_path):
+    import pytest
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r6_rl", num_workers=2)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+
+    with pytest.raises(RuntimeError, match="prefix step failed"):
+        runner.rollout_batch_groups(
+            [{"scenario": "false_positive_refund"}],
+            group_size=2,
+            policy_fn=lambda _p, _b, _t, _o: None,
+            prefix_actions_fn=lambda _p, _c: [{"action": "bogus_prefix_tool", "args": {}}],
+            max_turns=1,
+            cleanup_branches=True,
+        )
+    metrics = pool.pool_metrics()
+    assert metrics["live_envs"] == 0
+    assert metrics["stored_snapshots"] == 0
+
+    with VectorSandboxEnv(pool, num_envs=2, base_seed=10, max_turns=2, autoreset=True) as vec:
+        vec.reset(seeds=[500, 501])
+        assert vec._next_seed >= 502
+        prev_next = vec._next_seed
+        obs, _rew, term, _trunc, _info = vec.step(
+            [
+                {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},  # R1 done -> autoreset
+                {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+            ]
+        )
+        assert term == [True, False]
+        assert obs[0]["ok"] is True
+        assert vec._next_seed == prev_next + 1
+        assert obs[0]["init_seed_lo"] != 500
+        assert obs[0]["init_seed_lo"] != 501
+

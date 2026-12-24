@@ -908,3 +908,141 @@ pub fn skill_run(seed : Int32) -> Int32 {
     let _ = std::fs::remove_dir_all(&ws_copy);
     let _ = std::fs::remove_dir_all(&cm_cache);
 }
+
+#[test]
+fn test_round6_fork_step_idx_moon_mod_hash_mbti_dedup_and_mcp_batch_notif() {
+    let cache_dir = temp_cache_dir("round6");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+
+    // 1. fork() and fork_n() preserve parent snapshot step_idx in TrajectoryRecord.
+    let [e0] = pool.create_envs(1, 42, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let snap = pool.snapshot(e0).unwrap();
+    let b_one = pool.fork(snap, Some(10)).unwrap();
+    let b_many = pool.fork_n(snap, 2, Some(20)).unwrap();
+    let _ = pool.drain_trajectories();
+    for bid in [b_one, b_many[0], b_many[1]] {
+        pool.step_transactional(
+            bid,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let trajs = pool.drain_trajectories();
+    assert_eq!(trajs.len(), 3);
+    assert!(
+        trajs.iter().all(|t| t.step_idx == 3),
+        "expected step_idx == 3 on forked branches, got {:?}",
+        trajs.iter().map(|t| t.step_idx).collect::<Vec<_>>()
+    );
+
+    // 2. Modifying moon.mod invalidates CodeModeEngine skill_hash and triggers recompile.
+    let ws_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../moonbit/codemode-workspace");
+    let ws_copy = temp_cache_dir("round6-ws");
+    copy_dir_no_target(&ws_src, &ws_copy);
+    let cm_cache = temp_cache_dir("round6-cm");
+    let local_moon =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon/bin/moon");
+    let (moon_bin, moon_home) = if local_moon.exists() {
+        (
+            local_moon,
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon")),
+        )
+    } else {
+        (
+            PathBuf::from("moon"),
+            std::env::var_os("MOON_HOME").map(PathBuf::from),
+        )
+    };
+    let script = r#"///|
+#export_name("skill_run")
+pub fn skill_run(seed : Int32) -> Int32 {
+  seed + 42
+}
+"#;
+    let cm1 = CodeModeEngine::new(&ws_copy, &cm_cache, &moon_bin, moon_home.clone()).unwrap();
+    let r1 = cm1.run_script_jit(script, 1, 2_000_000).unwrap();
+    assert!(r1.ok && !r1.cache_hit);
+
+    let mod_file = ws_copy.join("moon.mod");
+    let mut mod_src = std::fs::read_to_string(&mod_file).unwrap();
+    mod_src.push_str("\n// round6 moon.mod change\n");
+    std::fs::write(&mod_file, mod_src).unwrap();
+
+    let cm2 = CodeModeEngine::new(&ws_copy, &cm_cache, &moon_bin, moon_home).unwrap();
+    let r2 = cm2.run_script_jit(script, 2, 2_000_000).unwrap();
+    assert!(r2.ok && !r2.cache_hit);
+    assert_ne!(r1.skill_hash, r2.skill_hash);
+
+    // 3. schema_to_mbti deduplicates colliding sanitized parameter/tool names & escapes keywords.
+    let gen = schema_to_mbti(
+        "songbox/dedup",
+        &[
+            ToolContract {
+                name: "get-item".into(),
+                description: "First".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "user-id": { "type": "string" },
+                        "user_id": { "type": "string" },
+                        "const": { "type": "string" },
+                        "extern": { "type": "string" }
+                    },
+                    "required": ["user-id", "user_id", "const", "extern"]
+                }),
+                returns: Some("String".into()),
+            },
+            ToolContract {
+                name: "get_item".into(),
+                description: "Second".into(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                returns: Some("String".into()),
+            },
+        ],
+    );
+    assert!(gen.mbti.contains("fn get_item("), "got: {}", gen.mbti);
+    assert!(gen.mbti.contains("fn get_item_2("), "got: {}", gen.mbti);
+    assert!(gen.mbti.contains("user_id: String"), "got: {}", gen.mbti);
+    assert!(gen.mbti.contains("user_id_2: String"), "got: {}", gen.mbti);
+    assert!(gen.mbti.contains("const_: String"), "got: {}", gen.mbti);
+    assert!(gen.mbti.contains("extern_: String"), "got: {}", gen.mbti);
+
+    // 4. MCP batch array omits notification with invalid scalar params.
+    let skill = SkillPackage::parse_skill_md(
+        "---\nname: r6\nversion: 0.1.0\ndescription: R6\ncapabilities:\n  - clock\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n",
+    )
+    .unwrap();
+    let batch_raw = skill.handle_mcp_rpc(
+        &pool,
+        e0,
+        r#"[{"jsonrpc":"2.0","method":"notifications/progress","params":"bad"},{"jsonrpc":"2.0","id":7,"method":"ping"}]"#,
+        None,
+    );
+    let batch: serde_json::Value = serde_json::from_str(&batch_raw).unwrap();
+    let arr = batch.as_array().expect("expected batch array");
+    assert_eq!(arr.len(), 1, "expected only ping response, got {batch_raw}");
+    assert_eq!(arr[0]["id"], 7);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = std::fs::remove_dir_all(&ws_copy);
+    let _ = std::fs::remove_dir_all(&cm_cache);
+}

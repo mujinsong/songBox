@@ -750,6 +750,10 @@ impl HotWorker {
         }
         snap.memory
             .repair_dirty_tail(self.memory.data_mut(&mut self.store), clean_prefix);
+        if self.mut_globals.len() != snap.globals.len() {
+            self.invalidate_pin();
+            return;
+        }
         for (g_handle, g_val) in self.mut_globals.iter().zip(snap.globals.iter()) {
             if g_handle.set(&mut self.store, g_val.to_val()).is_err() {
                 self.invalidate_pin();

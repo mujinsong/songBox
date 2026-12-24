@@ -11,7 +11,8 @@ from pathlib import Path
 from songbox import GRPOGroupRunner, SandboxPool
 
 ROOT = Path(__file__).resolve().parents[1]
-WASM_PATH = ROOT / "artifacts/finrisk_env.wasm"
+_BUILT_WASM = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
+WASM_PATH = _BUILT_WASM if _BUILT_WASM.exists() else ROOT / "artifacts/finrisk_env.wasm"
 
 ACT_VERIFY_KYC = json.dumps(
     {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},

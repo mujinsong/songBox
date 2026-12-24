@@ -181,7 +181,7 @@ pub fn mem_write_byte(pos : Int32, limit : Int32, b : Int32) -> Int32 {
 
 ///|
 pub fn mem_write_i32_le(pos : Int32, limit : Int32, v : Int32) -> Int32 {
-  if pos + 4 <= limit {
+  if pos <= limit && limit - pos >= 4 {
     mem_store32(pos, v)
     pos + 4
   } else {
@@ -198,7 +198,7 @@ pub fn mem_write_i32_le(pos : Int32, limit : Int32, v : Int32) -> Int32 {
 
 ///|
 pub fn mem_write_i64_le(pos : Int32, limit : Int32, v : Int64) -> Int32 {
-  if pos + 8 <= limit {
+  if pos <= limit && limit - pos >= 8 {
     mem_store64(pos, v)
     pos + 8
   } else {
@@ -259,7 +259,7 @@ pub fn mem_write_json_i64(pos : Int32, limit : Int32, val : Int64) -> Int32 {
   if p >= limit {
     return p
   }
-  if p + 20 <= limit {
+  if limit - p >= 20 {
     let start = p
     let mut x = v
     while x > 0L {
@@ -313,7 +313,7 @@ pub fn mem_write_json_str(pos : Int32, limit : Int32, s : String) -> Int32 {
     }
   }
   if simple {
-    if pos + len + 2 <= limit {
+    if pos <= limit && limit - pos >= 2 && len <= limit - pos - 2 {
       let mut p = pos
       mem_store8(p, 34)
       p = p + 1
@@ -613,7 +613,7 @@ pub fn json_skip_ws_mem(pos : Int32, end : Int32) -> Int32 {
 ///|
 pub fn json_match_lit_mem(pos : Int32, end : Int32, lit : Bytes) -> Bool {
   let ln = lit.length()
-  if pos + ln > end {
+  if pos > end || ln > end - pos {
     return false
   }
   mem_eq_bytes(pos, ln, lit)
@@ -705,7 +705,7 @@ extern "wasm" fn bits_i64_to_f64(bits : Int64) -> Double =
 
 ///|
 fn mp_read_u16_be(cur : Ref[Int32], end : Int32) -> Int32 {
-  if cur.val + 2 > end {
+  if cur.val > end || end - cur.val < 2 {
     return -1
   }
   let p = cur.val
@@ -715,7 +715,7 @@ fn mp_read_u16_be(cur : Ref[Int32], end : Int32) -> Int32 {
 
 ///|
 fn mp_read_u32_be_i64(cur : Ref[Int32], end : Int32) -> Int64 {
-  if cur.val + 4 > end {
+  if cur.val > end || end - cur.val < 4 {
     return -1L
   }
   let p = cur.val
@@ -728,7 +728,7 @@ fn mp_read_u32_be_i64(cur : Ref[Int32], end : Int32) -> Int64 {
 
 ///|
 fn mp_read_u64_be(cur : Ref[Int32], end : Int32) -> UInt64? {
-  if cur.val + 8 > end {
+  if cur.val > end || end - cur.val < 8 {
     return None
   }
   let p = cur.val
@@ -755,7 +755,7 @@ fn mp_decode_str_len(tag : Int32, cur : Ref[Int32], end : Int32) -> Int32 {
     return tag & 0x1f
   }
   if tag == 0xd9 {
-    if cur.val + 1 > end {
+    if cur.val >= end {
       return -1
     }
     let n = mem_load8_u(cur.val)
@@ -882,7 +882,7 @@ fn msgpack_decode_to_buf(
         None => false
       }
     0xcc => {
-      if cur.val + 1 > end {
+      if cur.val >= end {
         return false
       }
       let v = mem_load8_u(cur.val)
@@ -919,7 +919,7 @@ fn msgpack_decode_to_buf(
         None => false
       }
     0xd0 => {
-      if cur.val + 1 > end {
+      if cur.val >= end {
         return false
       }
       let raw = mem_load8_u(cur.val)

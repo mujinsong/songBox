@@ -1142,3 +1142,25 @@ test "r5_unclosed_trailing_comma_and_otp_clock_clamp" {
   assert_eq(in_buf.length(), 1024)
   assert_eq(out_buf.length(), 8192)
 }
+
+///|
+test "r6_int32_bounds_overflow_guards" {
+  @sdk.abi_reset_header()
+  assert_eq(@sdk.abi_alloc(2147483647), -1)
+  assert_eq(@sdk.mem_load32(@sdk.HDR_ALLOC_CURSOR), @sdk.IN_BUF_BASE)
+  assert_eq(@sdk.abi_alloc(2147483600), -1)
+  assert_eq(@sdk.mem_load32(@sdk.HDR_ALLOC_CURSOR), @sdk.IN_BUF_BASE)
+  assert_eq(@sdk.abi_alloc(64), @sdk.IN_BUF_BASE)
+  assert_eq(@sdk.mem_load32(@sdk.HDR_ALLOC_CURSOR), @sdk.IN_BUF_BASE + 64)
+
+  let buf = FixedArray::make(64, b'\x00')
+  let ptr = @sdk.fixed_bytes_ptr(buf)
+  let limit = ptr + 8
+  assert_eq(@sdk.mem_write_i32_le(limit, limit, 42), limit)
+  assert_eq(@sdk.mem_write_i64_le(limit, limit, 42L), limit)
+  assert_eq(@sdk.mem_write_json_str(limit, limit, "hello"), limit)
+  assert_false(@sdk.json_match_lit_mem(limit, ptr + 4, b"abc"))
+  let n_s = @sdk.mem_write_json_str(ptr, ptr + 5, "abcdef")
+  assert_eq(n_s, ptr + 5)
+  assert_eq(buf.length(), 64)
+}

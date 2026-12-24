@@ -423,6 +423,23 @@ def test_round5_unknown_init_key_and_empty_reset_lists(tmp_path):
     assert bad_step.status == 3
 
 
+def test_round6_fork_preserves_trajectory_step_idx(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r6_cache", num_workers=2)
+    [env_id] = pool.create_envs(1, base_seed=17)
+    pool.step_transactional(
+        env_id, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+    )
+    snap_id = pool.snapshot(env_id)
+    branch_id = pool.fork(snap_id, branch_seed_offset=100)
+    pool.drain_trajectories()
+    pool.step_transactional(
+        branch_id, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+    )
+    trajs = pool.drain_trajectories()
+    assert len(trajs) == 1
+    assert trajs[0]["step_idx"] == 2
+
+
 
 
 
