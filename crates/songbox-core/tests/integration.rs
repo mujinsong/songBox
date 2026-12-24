@@ -1130,7 +1130,7 @@ fn test_round7_12kb_http_stub_codemode_e4021_e4032_e4033_eager_memfs_traj_and_sk
             std::env::var_os("MOON_HOME").map(PathBuf::from),
         )
     };
-    let cm = CodeModeEngine::new(ws, &cm_cache, moon_bin, moon_home).unwrap();
+    let cm = CodeModeEngine::new(&ws, &cm_cache, moon_bin.clone(), moon_home.clone()).unwrap();
     let d4021 = cm
         .check_and_distill(
             "///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_acount(\"ACC-1001\") {\n    Some(a) => a.balance_cents.to_int()\n    None => 0\n  }\n}\n",
@@ -1164,6 +1164,51 @@ fn test_round7_12kb_http_stub_codemode_e4021_e4032_e4033_eager_memfs_traj_and_sk
     assert_eq!(skill.tools[1].input_schema["properties"]["note"]["type"], "string");
     assert_eq!(skill.tools[1].input_schema["properties"]["tag"]["type"], "string");
 
+    // 5. Concurrent CodeModeEngine instances targeting the same workspace share a mutex.
+    let cm_cache_a = temp_cache_dir("round7-cm-race-a");
+    let cm_cache_b = temp_cache_dir("round7-cm-race-b");
+    let ws_a = ws.clone();
+    let ws_b = ws.clone();
+    let mb_a = moon_bin.clone();
+    let mh_a = moon_home.clone();
+    let ca = cm_cache_a.clone();
+    let cb = cm_cache_b.clone();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let bar_a = barrier.clone();
+    let bar_b = barrier;
+    let th_invalid = std::thread::spawn(move || {
+        let eng = CodeModeEngine::new(&ws_a, &ca, mb_a, mh_a).unwrap();
+        bar_a.wait();
+        for _ in 0..3 {
+            let diag = eng
+                .check_and_distill(
+                    "///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_acount(\"ACC-1001\") {\n    Some(a) => a.balance_cents.to_int()\n    None => 0\n  }\n}\n",
+                )
+                .unwrap();
+            assert!(
+                !diag.ok && diag.compact_prompt.contains("get_account"),
+                "concurrent invalid check raced, got: {}",
+                diag.compact_prompt
+            );
+        }
+    });
+    let th_valid = std::thread::spawn(move || {
+        let eng = CodeModeEngine::new(&ws_b, &cb, moon_bin, moon_home).unwrap();
+        bar_b.wait();
+        let res = eng
+            .run_script_jit(
+                "///|\n#export_name(\"skill_run\")\npub fn skill_run(seed : Int32) -> Int32 {\n  seed + 9\n}\n",
+                33,
+                200_000,
+            )
+            .unwrap();
+        assert!(res.ok && res.return_value == 42, "concurrent valid jit failed: {res:?}");
+    });
+    th_invalid.join().unwrap();
+    th_valid.join().unwrap();
+
     let _ = std::fs::remove_dir_all(&cache_dir);
     let _ = std::fs::remove_dir_all(&cm_cache);
+    let _ = std::fs::remove_dir_all(&cm_cache_a);
+    let _ = std::fs::remove_dir_all(&cm_cache_b);
 }

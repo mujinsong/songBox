@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wasmtime::{
     Config, Engine, Global, InstanceAllocationStrategy, Linker, Memory, Module,
@@ -18,6 +18,14 @@ use wasmtime::{
 
 const MAX_WARM_JIT_SLOTS: usize = 16;
 static NEXT_CM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn shared_workspace_lock(workspace_dir: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 struct ScriptRestoreGuard {
     path: PathBuf,
@@ -671,7 +679,7 @@ pub struct CodeModeEngine {
     skill_cache: Mutex<HashMap<String, Arc<CachedJitSkill>>>,
     total_warm_slots: AtomicUsize,
     known_symbols: Mutex<Vec<String>>,
-    workspace_lock: Mutex<()>,
+    workspace_lock: Arc<Mutex<()>>,
 }
 
 impl CodeModeEngine {
@@ -731,6 +739,7 @@ impl CodeModeEngine {
         ];
 
         let workspace_fingerprint = compute_workspace_fingerprint(&workspace_dir);
+        let workspace_lock = shared_workspace_lock(&workspace_dir);
         Ok(Self {
             workspace_dir,
             workspace_fingerprint,
@@ -744,7 +753,7 @@ impl CodeModeEngine {
             skill_cache: Mutex::new(HashMap::new()),
             total_warm_slots: AtomicUsize::new(0),
             known_symbols: Mutex::new(default_symbols),
-            workspace_lock: Mutex::new(()),
+            workspace_lock,
         })
     }
 
@@ -971,6 +980,7 @@ impl CodeModeEngine {
         let raw_wasm_bytes = fs::read(&wasm_path)?;
         let wasm_bytes = try_wasm_opt(self.moon_home.as_deref(), raw_wasm_bytes, &self.skills_dir);
         let (module, artifact) = self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)?;
+        drop(_restore);
         drop(_guard);
 
         // Validate `skill_run` export and insert into warm cache BEFORE persisting to disk.
