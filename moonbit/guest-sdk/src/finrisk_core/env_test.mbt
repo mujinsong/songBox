@@ -1164,3 +1164,77 @@ test "r6_int32_bounds_overflow_guards" {
   assert_eq(n_s, ptr + 5)
   assert_eq(buf.length(), 64)
 }
+
+///|
+test "r7_dup_key_stub_parity_and_large_http_mem_fallback" {
+  let out_buf = FixedArray::make(16384, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+
+  // 1. Duplicate-key JSON stub must be wrapped consistently as a string across all 3 entrypoints.
+  let dup_stub = "{\"flag\":\"a\",\"flag\":\"b\"}"
+  let dup_bytes = @utf8.encode(dup_stub)
+  let stub_buf = FixedArray::make(256, b'\x00')
+  let stub_ptr = @sdk.fixed_bytes_ptr(stub_buf)
+  let dup_len = @sdk.write_bytes_to_mem(stub_ptr, dup_bytes)
+  let fx_str : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok(dup_stub) },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(_t, _d) { true },
+    emit_outbox_mem: None,
+    http_call_mem: None,
+    fs_write_mem: None,
+  }
+  let fx_mm : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok(dup_stub) },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(_t, _d) { true },
+    emit_outbox_mem: None,
+    http_call_mem: Some(fn(_e, _qp, _ql) { (stub_ptr, dup_len) }),
+    fs_write_mem: Some(fn(_p, _dp, _dl) { true }),
+  }
+  let e1 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let e2 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  let e3 = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  for ex in [e1, e2, e3] {
+    ignore(ex.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_str))
+  }
+  let act = @finrisk_core.AgentAction::GetAccountRiskDetail(account_id="ACC-1001")
+  let (s1, j1, p1) = e1.step(act, 200L, 0UL, fx_str)
+  let (s2, b2, p2) = e2.step_utf8(act, 200L, 0UL, fx_str)
+  let (s3, n3, p3) = e3.step_to_mem(out_ptr, 16384, act, 200L, 0UL, fx_mm)
+  assert_eq(s1, @sdk.STATUS_OK)
+  assert_eq(s2, @sdk.STATUS_OK)
+  assert_eq(s3, @sdk.STATUS_OK)
+  assert_eq(p1, p2)
+  assert_eq(p1, p3)
+  assert_eq(@json.parse(@utf8.decode_lossy(b2[:])), j1)
+  assert_eq(@json.parse(@utf8.decode_lossy(slice_fixed_bytes(out_buf, n3)[:])), j1)
+
+  // 2. When http_call_mem returns (-2, -2) for a > 8 KiB stub, step_to_mem falls back cleanly.
+  let pad = String::make(11980, 'x')
+  let big_stub = "{\"flag\":\"big\",\"p\":\"" + pad + "\"}"
+  let audits_mem : Array[String] = []
+  let fx_big : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Ok(big_stub) },
+    fs_write: fn(p, d) {
+      audits_mem.push(p + "=" + d)
+      true
+    },
+    emit_outbox: fn(_t, _d) { true },
+    emit_outbox_mem: None,
+    http_call_mem: Some(fn(_e, _qp, _ql) { (-2, -2) }),
+    fs_write_mem: Some(fn(_p, _dp, _dl) { false }),
+  }
+  let e_big = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(e_big.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx_big))
+  let (sb, nb, _) = e_big.step_to_mem(out_ptr, 16384, act, 200L, 0UL, fx_big)
+  assert_eq(sb, @sdk.STATUS_OK)
+  let out_str = @utf8.decode_lossy(slice_fixed_bytes(out_buf, nb)[:])
+  assert_true(out_str.contains("\"flag\":\"big\""))
+  assert_true(out_str.length() > 12000)
+  assert_eq(audits_mem.length(), 1)
+  assert_true(audits_mem[0].length() > 12000)
+
+  assert_eq(stub_buf.length(), 256)
+  assert_eq(out_buf.length(), 16384)
+}

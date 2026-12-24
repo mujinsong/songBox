@@ -466,7 +466,14 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
             .to_string();
         (s, d)
     } else {
-        ("{}", after_name.to_string())
+        (
+            "{}",
+            after_name
+                .trim_start_matches('—')
+                .trim_start_matches('-')
+                .trim()
+                .to_string(),
+        )
     };
 
     if let Ok(mut schema_val) = serde_json::from_str::<Value>(schema_str) {
@@ -499,17 +506,31 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
         if let Some((k, v)) = p.split_once(':') {
             let raw_key = k.trim();
             let (key_clean, key_opt) = match raw_key.strip_suffix('?') {
-                Some(stripped) => (stripped.trim().trim_matches('"'), true),
-                None => (raw_key.trim_matches('"'), false),
+                Some(stripped) => (unquote_yaml_scalar(stripped), true),
+                None => {
+                    let unquoted = unquote_yaml_scalar(raw_key);
+                    match unquoted.strip_suffix('?') {
+                        Some(inner) => (inner.trim().to_string(), true),
+                        None => (unquoted, false),
+                    }
+                }
             };
             let raw_val = v.trim();
             let (val_clean, val_opt) = match raw_val.strip_suffix('?') {
-                Some(stripped) => (stripped.trim().trim_matches('"'), true),
-                None => (raw_val.trim_matches('"'), false),
+                Some(stripped) => (unquote_yaml_scalar(stripped), true),
+                None => {
+                    let unquoted = unquote_yaml_scalar(raw_val);
+                    match unquoted.strip_suffix('?') {
+                        Some(inner) => (inner.trim().to_string(), true),
+                        None => (unquoted, false),
+                    }
+                }
             };
-            let key = key_clean.to_string();
-            let json_ty = match val_clean {
-                "string" | "integer" | "number" | "boolean" | "array" | "object" => val_clean,
+            let key = key_clean;
+            let json_ty = match val_clean.as_str() {
+                "string" | "integer" | "number" | "boolean" | "array" | "object" => {
+                    val_clean.as_str()
+                }
                 "int" | "i64" | "i32" => "integer",
                 "float" | "f64" | "f32" | "double" => "number",
                 "bool" => "boolean",

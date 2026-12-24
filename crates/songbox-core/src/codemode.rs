@@ -374,18 +374,75 @@ fn nearest_symbol<'a>(needle: &str, candidates: &'a [String]) -> Option<&'a str>
     best.map(|(_, s)| s)
 }
 
-fn extract_suspect_token(msg: &str) -> Option<String> {
-    for marker in ["has no field ", "identifier ", "unbound value ", "method "] {
+fn strip_pkg_and_collect_ident(raw: &str) -> Option<String> {
+    let mut rest = raw.trim_start_matches('`').trim_start_matches('\'');
+    if let Some(after_at) = rest.strip_prefix('@') {
+        if let Some(dot_pos) = after_at.find('.') {
+            let pkg_part = &after_at[..dot_pos];
+            if !pkg_part.is_empty()
+                && pkg_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/')
+            {
+                rest = &after_at[dot_pos + 1..];
+            }
+        }
+    }
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+fn extract_suspect_token(msg: &str, known_symbols: &[String]) -> Option<String> {
+    for fields_marker in [
+        "There is no record definition with the fields: ",
+        "with the fields: ",
+    ] {
+        if let Some(pos) = msg.find(fields_marker) {
+            let rest = &msg[pos + fields_marker.len()..];
+            for part in rest.split(',') {
+                let cleaned = part
+                    .trim()
+                    .trim_matches('`')
+                    .trim_matches('\'')
+                    .trim_end_matches('.');
+                let token: String = cleaned
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !token.is_empty() && !known_symbols.iter().any(|s| s == &token) {
+                    return Some(token);
+                }
+            }
+            return None;
+        }
+    }
+    for marker in [
+        "has no field ",
+        "identifier ",
+        "unbound value ",
+        "Value ",
+        "value ",
+        "method ",
+    ] {
         if let Some(pos) = msg.find(marker) {
             let rest = &msg[pos + marker.len()..];
-            let token: String = rest
-                .trim_start_matches('`')
-                .trim_start_matches('\'')
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
-            if !token.is_empty() {
-                return Some(token);
+            if let Some(tok) = strip_pkg_and_collect_ident(rest) {
+                return Some(tok);
+            }
+        }
+    }
+    if msg.contains("undefined") || msg.contains("not found") {
+        if let Some(pos) = msg.find("The type ") {
+            let rest = &msg[pos + "The type ".len()..];
+            if let Some(tok) = strip_pkg_and_collect_ident(rest) {
+                return Some(tok);
             }
         }
     }
@@ -425,7 +482,7 @@ pub fn distill_moon_json_output(
             .unwrap_or("")
             .to_string();
 
-        let suggestion = extract_suspect_token(&raw_message)
+        let suggestion = extract_suspect_token(&raw_message, known_symbols)
             .and_then(|tok| nearest_symbol(&tok, known_symbols))
             .map(|near| format!("did you mean `{near}`?"))
             .or_else(|| {
@@ -480,7 +537,7 @@ pub fn distill_moon_json_output(
     // Compress all static errors into a concise, high-signal LLM repair prompt.
     let mut parts = Vec::with_capacity(items.len());
     for it in &items {
-        let short_msg = if let Some(tok) = extract_suspect_token(&it.raw_message) {
+        let short_msg = if let Some(tok) = extract_suspect_token(&it.raw_message, known_symbols) {
             format!("unknown `{tok}`")
         } else {
             it.raw_message

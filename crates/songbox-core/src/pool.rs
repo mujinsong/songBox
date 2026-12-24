@@ -1049,7 +1049,7 @@ impl SandboxPool {
         let prev_gen = env.generation;
         let prev_step_idx = env.step_idx;
         let record_traj = inline_telemetry && self.telemetry.record_trajectories_enabled();
-        let prev_hash_hex = if record_traj {
+        let mut prev_hash_hex = if record_traj {
             opt_hex_hash(env.state.canonical_state_hash.get())
         } else {
             String::new()
@@ -1065,6 +1065,9 @@ impl SandboxPool {
                 self.telemetry.record_worker_miss();
             }
             w.restore_triplet(env_id, prev_gen, &env.state)?;
+        }
+        if record_traj && eager && prev_hash_hex.is_empty() {
+            prev_hash_hex = self.ensure_eager_hashes(w, env_id, prev_gen, &env.state).0;
         }
 
         self.sync_worker_stubs(w);
@@ -1661,6 +1664,13 @@ impl SandboxPool {
         let ok = host_ctx.fs_write(path.to_string(), data.to_vec());
         if ok {
             let next = env.state.clone_with_host_ctx(host_ctx);
+            if self.config.eager_state_hash {
+                let _ = next.raw_memory_hash.set(TripletSnapshot::compute_raw_memory_hash(
+                    &next.memory,
+                    &next.globals,
+                    &next.host_ctx,
+                ));
+            }
             env.state = Arc::new(next);
             env.generation = env.generation.wrapping_add(1);
         }
@@ -1676,6 +1686,13 @@ impl SandboxPool {
         let mut host_ctx = env.state.host_ctx.clone();
         let events = host_ctx.drain_outbox();
         let next = env.state.clone_with_host_ctx(host_ctx);
+        if self.config.eager_state_hash {
+            let _ = next.raw_memory_hash.set(TripletSnapshot::compute_raw_memory_hash(
+                &next.memory,
+                &next.globals,
+                &next.host_ctx,
+            ));
+        }
         env.state = Arc::new(next);
         env.generation = env.generation.wrapping_add(1);
         Ok(events)

@@ -1046,3 +1046,124 @@ pub fn skill_run(seed : Int32) -> Int32 {
     let _ = std::fs::remove_dir_all(&ws_copy);
     let _ = std::fs::remove_dir_all(&cm_cache);
 }
+
+#[test]
+fn test_round7_12kb_http_stub_codemode_e4021_e4032_e4033_eager_memfs_traj_and_skill_opt_quotes() {
+    let cache_dir = temp_cache_dir("round7");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    cfg.eager_state_hash = true;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+
+    // 1. 12,000-byte HTTP stub (> 8 KiB BUS_RESP_CAP, < 32 KiB OUT_BUF_CAP) delivers full stub & audit log.
+    let pad = "x".repeat(11_980);
+    let big_stub = format!(r#"{{"flag":"big12k","p":"{pad}"}}"#);
+    assert!(big_stub.len() >= 12_000 && big_stub.len() < 16_384);
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        &big_stub,
+    );
+    let [e0] = pool.create_envs(1, 77, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let det = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(det.status, 0);
+    assert!(
+        det.response_json.contains("big12k") && det.response_json.len() > 12_000,
+        "expected full 12KB stub, got len={}",
+        det.response_json.len()
+    );
+    let audit = pool
+        .read_memfs(e0, "/audit/ACC-1001.log")
+        .unwrap()
+        .expect("12KB audit log must be written");
+    assert!(
+        audit.len() > 12_000,
+        "expected audit log > 12000 bytes, got {}",
+        audit.len()
+    );
+
+    // 2. Eager state-hash pool populates prev_state_hash even right after write_memfs.
+    assert!(pool.write_memfs(e0, "/tmp/r7.txt", b"hello").unwrap());
+    let _ = pool.drain_trajectories();
+    let st = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(st.status, 0);
+    let trajs = pool.drain_trajectories();
+    assert_eq!(trajs.len(), 1);
+    assert_eq!(trajs[0].prev_state_hash.len(), 64);
+    assert_eq!(trajs[0].next_state_hash.len(), 64);
+
+    // 3. Real MoonBit 0.1.20261207 E4021 / E4032 / E4033 diagnostic token extraction & suggestions.
+    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../moonbit/codemode-workspace");
+    let cm_cache = temp_cache_dir("round7-cm");
+    let local_moon =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon/bin/moon");
+    let (moon_bin, moon_home) = if local_moon.exists() {
+        (
+            local_moon,
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.toolchains/moon")),
+        )
+    } else {
+        (
+            PathBuf::from("moon"),
+            std::env::var_os("MOON_HOME").map(PathBuf::from),
+        )
+    };
+    let cm = CodeModeEngine::new(ws, &cm_cache, moon_bin, moon_home).unwrap();
+    let d4021 = cm
+        .check_and_distill(
+            "///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_acount(\"ACC-1001\") {\n    Some(a) => a.balance_cents.to_int()\n    None => 0\n  }\n}\n",
+        )
+        .unwrap();
+    assert!(!d4021.ok && d4021.compact_prompt.contains("get_account"), "got: {}", d4021.compact_prompt);
+
+    let d4032 = cm
+        .check_and_distill(
+            "///|\npub fn skill_run(_s : Int32) -> Int32 {\n  let _x : @tools.AcountInfo = { acount_id: \"a\", balance_cents: 1L, frozen: false }\n  0\n}\n",
+        )
+        .unwrap();
+    assert!(!d4032.ok && d4032.compact_prompt.contains("AccountInfo"), "got: {}", d4032.compact_prompt);
+    assert!(d4032.compact_prompt.contains("account_id"), "got: {}", d4032.compact_prompt);
+
+    let d4091 = cm
+        .check_and_distill(
+            "///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_account(\"ACC-1001\") {\n    Some(acc) => acc.balnce_cents.to_int()\n    None => 0\n  }\n}\n",
+        )
+        .unwrap();
+    assert!(!d4091.ok && d4091.compact_prompt.contains("balance_cents"), "got: {}", d4091.compact_prompt);
+
+    // 4. SKILL.md parses schema-less em-dash description and optional quoted keys/values.
+    let skill = SkillPackage::parse_skill_md(
+        "---\nname: r7\nversion: 0.1.0\ndescription: R7\ncapabilities:\n  - clock\n---\n\n## Tools\n- `ping` — Health check\n- `query`: `{\"user_id\": 'string', \"note?\": string, 'tag'?: 'string'}` — Query\n",
+    )
+    .unwrap();
+    assert_eq!(skill.tools[0].description, "Health check");
+    assert_eq!(skill.tools[1].input_schema["required"], json!(["user_id"]));
+    assert_eq!(skill.tools[1].input_schema["properties"]["user_id"]["type"], "string");
+    assert_eq!(skill.tools[1].input_schema["properties"]["note"]["type"], "string");
+    assert_eq!(skill.tools[1].input_schema["properties"]["tag"]["type"], "string");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = std::fs::remove_dir_all(&cm_cache);
+}

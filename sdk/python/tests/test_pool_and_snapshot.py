@@ -440,6 +440,44 @@ def test_round6_fork_preserves_trajectory_step_idx(tmp_path):
     assert trajs[0]["step_idx"] == 2
 
 
+def test_round7_12kb_http_stub_and_eager_memfs_trajectory_hash(tmp_path):
+    pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "r7_pool",
+        num_workers=2,
+        eager_state_hash=True,
+    )
+    pad = "x" * 11_980
+    big_stub = {"flag": "big12k", "p": pad}
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        big_stub,
+    )
+    [env_id] = pool.create_envs(1, base_seed=81)
+    pool.step_transactional(
+        env_id, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    det = pool.step_transactional(
+        env_id, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    assert det.status == 0
+    assert det.response["data"]["risk_stub"]["flag"] == "big12k"
+    assert len(det.response["data"]["risk_stub"]["p"]) == 11_980
+    audit = pool.read_memfs(env_id, "/audit/ACC-1001.log")
+    assert audit is not None and len(audit) > 12_000
+
+    assert pool.write_memfs(env_id, "/tmp/r7.txt", b"payload") is True
+    pool.drain_trajectories()
+    pool.step_transactional(
+        env_id, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+    )
+    trajs = pool.drain_trajectories()
+    assert len(trajs) == 1
+    assert len(trajs[0]["prev_state_hash"]) == 64
+    assert len(trajs[0]["next_state_hash"]) == 64
+
+
 
 
 

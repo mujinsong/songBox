@@ -90,6 +90,8 @@ class CodeModeEngine:
     def run_script_jit(
         self, script_src: str, *, param: int = 0, fuel_budget: int = 2_000_000
     ) -> CodeModeExecResult:
+        if int(fuel_budget) <= 0:
+            raise ValueError("fuel_budget must be positive")
         return CodeModeExecResult.from_dict(
             json.loads(self._inner.run_script_jit(script_src, int(param), int(fuel_budget)))
         )
@@ -105,6 +107,8 @@ class CodeModeEngine:
     ) -> Tuple[CodeModeExecResult, List[DistilledDiagnostics]]:
         if max_rounds <= 0:
             raise ValueError("max_rounds must be positive")
+        if int(fuel_budget) <= 0:
+            raise ValueError("fuel_budget must be positive")
         history: List[DistilledDiagnostics] = []
         src = initial_src
         last_checked_src: Optional[str] = None
@@ -152,6 +156,8 @@ class CodeModeEngine:
         fuel_budget: int = 2_000_000,
     ) -> Dict[str, Any]:
         """Step 3 of Code Mode: static check -> snapshot -> execute -> atomic rollback on fault."""
+        if int(fuel_budget) <= 0:
+            raise ValueError("fuel_budget must be positive")
         diag = self.check_and_distill(script_src)
         if not diag.ok:
             return {

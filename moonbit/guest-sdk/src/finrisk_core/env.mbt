@@ -776,7 +776,7 @@ pub fn EnvState::step(
               "checked@\{now_ms}:\{stub_body}",
             ),
           )
-          let stub_json = @json.parse(stub_body) catch {
+          let stub_json = @json.parse(stub_body, reject_duplicate_keys=true) catch {
             _ => Json::string(stub_body)
           }
           ok_resp(
@@ -1863,16 +1863,45 @@ fn is_valid_flat_ascii_json_obj(s : String) -> Bool {
   if i >= n {
     return false
   }
+  let seen_starts = FixedArray::make(16, 0)
+  let seen_ends = FixedArray::make(16, 0)
+  let mut key_count = 0
   let mut closed = false
   if s.at(i).to_int() == 125 {
     i = i + 1
     closed = true
   } else {
     while i < n {
+      if key_count >= 16 {
+        return false
+      }
+      let k_open = i
       i = scan_flat_ascii_quoted_str(s, i, n)
       if i < 0 {
         return false
       }
+      let ks = k_open + 1
+      let ke = i - 1
+      let klen = ke - ks
+      for prev = 0; prev < key_count; prev = prev + 1 {
+        let ps = seen_starts[prev]
+        let pe = seen_ends[prev]
+        if pe - ps == klen {
+          let mut dup = true
+          for off = 0; off < klen; off = off + 1 {
+            if s.at(ps + off) != s.at(ks + off) {
+              dup = false
+              break
+            }
+          }
+          if dup {
+            return false
+          }
+        }
+      }
+      seen_starts[key_count] = ks
+      seen_ends[key_count] = ke
+      key_count = key_count + 1
       i = skip_ws_str(s, i, n)
       if i >= n || s.at(i).to_int() != 58 {
         return false
@@ -1963,7 +1992,7 @@ fn is_valid_json_payload(s : String) -> Bool {
   if is_valid_flat_ascii_json_obj(s) {
     return true
   }
-  ignore(@json.parse(s)) catch {
+  ignore(@json.parse(s, reject_duplicate_keys=true)) catch {
     _ => return false
   }
   true
@@ -4233,16 +4262,42 @@ fn is_valid_flat_ascii_json_obj_mem(ptr : Int32, len : Int32) -> Bool {
   if i >= end {
     return false
   }
+  let seen_starts = FixedArray::make(16, 0)
+  let seen_lens = FixedArray::make(16, 0)
+  let mut key_count = 0
   let mut closed = false
   if @sdk.mem_load8_u(i) == 125 {
     i = i + 1
     closed = true
   } else {
     while i < end {
+      if key_count >= 16 {
+        return false
+      }
+      let ks = i + 1
       let k_close = @sdk.json_scan_quoted_end_mem(i, end)
       if k_close < 0 {
         return false
       }
+      let klen = k_close - ks
+      for prev = 0; prev < key_count; prev = prev + 1 {
+        if seen_lens[prev] == klen {
+          let ps = seen_starts[prev]
+          let mut dup = true
+          for off = 0; off < klen; off = off + 1 {
+            if @sdk.mem_load8_u(ps + off) != @sdk.mem_load8_u(ks + off) {
+              dup = false
+              break
+            }
+          }
+          if dup {
+            return false
+          }
+        }
+      }
+      seen_starts[key_count] = ks
+      seen_lens[key_count] = klen
+      key_count = key_count + 1
       i = @sdk.json_skip_ws_mem(k_close + 1, end)
       if i >= end || @sdk.mem_load8_u(i) != 58 {
         return false
@@ -4315,7 +4370,7 @@ fn is_valid_json_mem(ptr : Int32, len : Int32) -> Bool {
   if is_valid_flat_ascii_json_obj_mem(ptr, len) {
     return true
   }
-  ignore(@json.parse(@sdk.read_utf8(ptr, len))) catch {
+  ignore(@json.parse(@sdk.read_utf8(ptr, len), reject_duplicate_keys=true)) catch {
     _ => return false
   }
   true
@@ -4359,52 +4414,77 @@ pub fn EnvState::step_to_mem(
               q_end = @sdk.mem_write_raw(q_end, limit, b",\"tier\":\"gold\"}")
               let q_len = q_end - out_base
               let (r_ptr, r_len) = hm("/risk/detail", out_base, q_len)
-              let def_lit : Bytes = b"{\"source\":\"local_default\",\"flag\":\"review\"}"
-              let (s_ptr, s_len, is_def) = if r_len >= 0 {
-                (r_ptr, r_len, false)
-              } else {
-                (@sdk.bytes_raw_ptr(def_lit), def_lit.length(), true)
-              }
-              let mut a_end = @sdk.mem_write_raw(out_base, limit, b"checked@")
-              a_end = @sdk.mem_write_json_i64(a_end, limit, now_ms)
-              a_end = @sdk.mem_write_byte(a_end, limit, 58)
-              a_end = @sdk.mem_copy_clamped(a_end, limit, s_ptr, s_len)
-              let audit_len = a_end - out_base
-              ignore(fwm("/audit/\{acc.account_id}.log", out_base, audit_len))
-              let valid_json = if is_def {
-                true
-              } else {
-                is_valid_json_mem(s_ptr, s_len)
-              }
-              let mut p = write_ok_prefix(
-                out_base,
-                limit,
-                b"get_account_risk_detail",
-              )
-              p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
-              p = @sdk.mem_write_json_str(p, limit, acc.account_id)
-              p = @sdk.mem_write_raw(p, limit, b",\"frozen\":")
-              p = @sdk.mem_write_json_bool(p, limit, acc.frozen)
-              p = @sdk.mem_write_raw(p, limit, b",\"balance_cents\":")
-              p = @sdk.mem_write_json_i64(p, limit, acc.balance_cents)
-              p = @sdk.mem_write_raw(p, limit, b",\"risk_stub\":")
-              if valid_json {
-                p = @sdk.mem_copy_clamped(p, limit, s_ptr, s_len)
-              } else {
-                p = @sdk.mem_write_json_str(
-                  p,
+              if r_ptr != -2 {
+                let def_lit : Bytes = b"{\"source\":\"local_default\",\"flag\":\"review\"}"
+                let (s_ptr, s_len, is_def) = if r_len >= 0 {
+                  (r_ptr, r_len, false)
+                } else {
+                  (@sdk.bytes_raw_ptr(def_lit), def_lit.length(), true)
+                }
+                let in_out_buf = s_ptr >= out_base && s_ptr < limit
+                let audit_end_off = if in_out_buf {
+                  // Format "checked@<now_ms>:" at out_base (<= 32 bytes << 256), place right before s_ptr,
+                  // and write [s_ptr - hdr_len .. s_ptr + s_len] directly to MemFS with zero stub copy!
+                  let mut h_end = @sdk.mem_write_raw(out_base, s_ptr, b"checked@")
+                  h_end = @sdk.mem_write_json_i64(h_end, s_ptr, now_ms)
+                  h_end = @sdk.mem_write_byte(h_end, s_ptr, 58)
+                  let hdr_len = h_end - out_base
+                  let a_start = s_ptr - hdr_len
+                  @sdk.mem_copy(a_start, out_base, hdr_len)
+                  ignore(fwm("/audit/\{acc.account_id}.log", a_start, hdr_len + s_len))
+                  (s_ptr - out_base) + s_len
+                } else {
+                  let mut a_end = @sdk.mem_write_raw(out_base, limit, b"checked@")
+                  a_end = @sdk.mem_write_json_i64(a_end, limit, now_ms)
+                  a_end = @sdk.mem_write_byte(a_end, limit, 58)
+                  a_end = @sdk.mem_copy_clamped(a_end, limit, s_ptr, s_len)
+                  let audit_len = a_end - out_base
+                  ignore(fwm("/audit/\{acc.account_id}.log", out_base, audit_len))
+                  audit_len
+                }
+                let valid_json = if is_def {
+                  true
+                } else {
+                  is_valid_json_mem(s_ptr, s_len)
+                }
+                let fallback_str = if valid_json {
+                  ""
+                } else {
+                  @sdk.read_utf8(s_ptr, s_len)
+                }
+                if in_out_buf {
+                  let mut z = out_base
+                  while z < s_ptr {
+                    @sdk.mem_store8(z, 0)
+                    z = z + 1
+                  }
+                }
+                let mut p = write_ok_prefix(
+                  out_base,
                   limit,
-                  @sdk.read_utf8(s_ptr, s_len),
+                  b"get_account_risk_detail",
+                )
+                p = @sdk.mem_write_raw(p, limit, b"\"account_id\":")
+                p = @sdk.mem_write_json_str(p, limit, acc.account_id)
+                p = @sdk.mem_write_raw(p, limit, b",\"frozen\":")
+                p = @sdk.mem_write_json_bool(p, limit, acc.frozen)
+                p = @sdk.mem_write_raw(p, limit, b",\"balance_cents\":")
+                p = @sdk.mem_write_json_i64(p, limit, acc.balance_cents)
+                p = @sdk.mem_write_raw(p, limit, b",\"risk_stub\":")
+                if valid_json {
+                  p = @sdk.mem_copy_clamped(p, limit, s_ptr, s_len)
+                } else {
+                  p = @sdk.mem_write_json_str(p, limit, fallback_str)
+                }
+                p = write_ok_suffix(p, limit, now_ms)
+                ignore(def_lit.length())
+                let scratch_len = if q_len > audit_end_off { q_len } else { audit_end_off }
+                return (
+                  @sdk.STATUS_OK,
+                  finalize_out_after_scratch(out_base, p, scratch_len),
+                  false,
                 )
               }
-              p = write_ok_suffix(p, limit, now_ms)
-              ignore(def_lit.length())
-              let scratch_len = if q_len > audit_len { q_len } else { audit_len }
-              return (
-                @sdk.STATUS_OK,
-                finalize_out_after_scratch(out_base, p, scratch_len),
-                false,
-              )
             }
             _ => ()
           }

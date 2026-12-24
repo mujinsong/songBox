@@ -575,4 +575,34 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err := json.Unmarshal([]byte(notifBatchRaw), &notifBatch); err != nil || len(notifBatch) != 1 || int(notifBatch[0]["id"].(float64)) != 11 {
 		t.Fatalf("expected only ping response id=11, got %s err=%v", notifBatchRaw, err)
 	}
+
+	// Round 7: 12 KB HTTP stub (> 8 KiB BUS_RESP_CAP) and real E4021 CodeMode suggestion.
+	bigPool, err := NewPool(PoolConfig{
+		WasmPath:   wasmPath,
+		CacheDir:   t.TempDir(),
+		NumWorkers: 2,
+	})
+	if err != nil {
+		t.Fatalf("NewPool round7 failed: %v", err)
+	}
+	defer bigPool.Close()
+	bigResp := `{"flag":"go12k","p":"` + strings.Repeat("x", 11980) + `"}`
+	if err := bigPool.RegisterHTTPStub("/risk/detail", `{"tier":"gold","account_id":"ACC-1001"}`, bigResp); err != nil {
+		t.Fatalf("RegisterHTTPStub 12k failed: %v", err)
+	}
+	bigEnvs, err := bigPool.CreateEnvs(1, 21, "{}")
+	if err != nil {
+		t.Fatalf("CreateEnvs round7 failed: %v", err)
+	}
+	if _, err := bigPool.StepTransactional(bigEnvs[0], `{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`, 0); err != nil {
+		t.Fatalf("verify_kyc round7 failed: %v", err)
+	}
+	det12k, err := bigPool.StepTransactional(bigEnvs[0], `{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}`, 0)
+	if err != nil || det12k.Status != 0 || !strings.Contains(det12k.ResponseJSON, `"go12k"`) || len(det12k.ResponseJSON) <= 12000 {
+		t.Fatalf("expected full 12KB stub response, got status=%d len=%d err=%v", det12k.Status, len(det12k.ResponseJSON), err)
+	}
+	d4021, err := cm.CheckAndDistill("///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_acount(\"ACC-1001\") {\n    Some(a) => a.balance_cents.to_int()\n    None => 0\n  }\n}\n")
+	if err != nil || d4021.OK || !strings.Contains(d4021.CompactPrompt, "get_account") {
+		t.Fatalf("expected E4021 suggestion get_account, got %+v err=%v", d4021, err)
+	}
 }

@@ -461,3 +461,44 @@ def test_round5_atomic_static_check_trap_kind_and_self_heal_short_circuit(tmp_pa
     assert exec_res.trap_kind is None
 
 
+def test_round7_codemode_fuel_validation_and_pkg_distill(tmp_path):
+    import pytest
+
+    cm = CodeModeEngine(
+        CODEMODE_WS,
+        cache_dir=tmp_path / "r7_cm",
+        moon_bin=MOON_BIN,
+        moon_home=MOON_HOME,
+    )
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r7_pool", num_workers=2)
+    [env_id] = pool.create_envs(1, base_seed=5)
+    valid = '///|\n#export_name("skill_run")\npub fn skill_run(x : Int32) -> Int32 { x + 1 }\n'
+
+    for bad_fuel in (0, -1):
+        with pytest.raises(ValueError, match="fuel_budget"):
+            cm.run_script_jit(valid, fuel_budget=bad_fuel)
+        with pytest.raises(ValueError, match="fuel_budget"):
+            cm.self_heal_loop(valid, lambda s, _d: s, fuel_budget=bad_fuel)
+        with pytest.raises(ValueError, match="fuel_budget"):
+            cm.run_atomic_workflow(pool, env_id, valid, lambda _e: [], fuel_budget=bad_fuel)
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+
+    diag = cm.check_and_distill(
+        '///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_acount("ACC-1001") {\n    Some(a) => a.balance_cents.to_int()\n    None => 0\n  }\n}\n'
+    )
+    assert diag.ok is False
+    assert "get_account" in diag.compact_prompt
+
+    skill_dir = tmp_path / "r7_skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        '---\nname: r7\nversion: 0.1.0\ndescription: R7\ncapabilities:\n  - clock\n---\n\n## Tools\n- `ping` — Health check\n- `query`: `{"user_id": \'string\', "note?": string}` — Query\n',
+        encoding="utf-8",
+    )
+    pkg = SkillPackage.from_dir(skill_dir)
+    tools = pkg.to_mcp_tools()["tools"]
+    assert tools[0]["description"] == "Health check"
+    assert tools[1]["inputSchema"]["required"] == ["user_id"]
+    assert "note" in tools[1]["inputSchema"]["properties"]
+
+

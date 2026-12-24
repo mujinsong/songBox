@@ -61,21 +61,42 @@ pub fn random_range(max : Int32) -> Int32 {
 
 ///|
 pub fn fs_read_string(path : String) -> String? {
-  let p_end = @sdk.mem_write_ascii_or_utf8(
-    @sdk.BUS_REQ_BASE,
-    @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP,
-    path,
-  )
-  if p_end < 0 {
+  let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
+  let p_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, path)
+  let mut pbytes : Bytes = b""
+  let (p_ptr, plen) = if p_end >= 0 {
+    (@sdk.BUS_REQ_BASE, p_end - @sdk.BUS_REQ_BASE)
+  } else {
+    pbytes = @utf8.encode(path)
+    (@sdk.bytes_raw_ptr(pbytes), pbytes.length())
+  }
+  let n = host_fs_read(p_ptr, plen, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
+  if n >= 0 {
+    ignore(pbytes.length())
+    return Some(@sdk.read_utf8(@sdk.BUS_RESP_BASE, n))
+  }
+  if n != -2 {
+    ignore(pbytes.length())
     return None
   }
-  let plen = p_end - @sdk.BUS_REQ_BASE
-  let n = host_fs_read(@sdk.BUS_REQ_BASE, plen, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
-  if n < 0 {
-    None
-  } else {
-    Some(@sdk.read_utf8(@sdk.BUS_RESP_BASE, n))
+  for cap in [32768, 131072, 524288] {
+    let dyn_buf = FixedArray::make(cap, b'\x00')
+    let d_ptr = @sdk.fixed_bytes_ptr(dyn_buf)
+    let n2 = host_fs_read(p_ptr, plen, d_ptr, cap)
+    if n2 >= 0 {
+      let s = @sdk.read_utf8(d_ptr, n2)
+      ignore(dyn_buf.length())
+      ignore(pbytes.length())
+      return Some(s)
+    }
+    ignore(dyn_buf.length())
+    if n2 != -2 {
+      ignore(pbytes.length())
+      return None
+    }
   }
+  ignore(pbytes.length())
+  None
 }
 
 ///|
@@ -112,16 +133,38 @@ pub fn http_call_semantic(
     "query": query_val,
   }
   let rbytes = @utf8.encode(req_obj.stringify())
-  if rbytes.length() > @sdk.BUS_REQ_CAP {
-    return Err("req_too_large")
-  }
-  let rlen = @sdk.write_bytes_to_mem(@sdk.BUS_REQ_BASE, rbytes)
-  let n = host_http_call(@sdk.BUS_REQ_BASE, rlen, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
-  if n < 0 {
-    Err("http_stub_miss")
+  let (r_ptr, rlen) = if rbytes.length() <= @sdk.BUS_REQ_CAP {
+    (@sdk.BUS_REQ_BASE, @sdk.write_bytes_to_mem(@sdk.BUS_REQ_BASE, rbytes))
   } else {
-    Ok(@sdk.read_utf8(@sdk.BUS_RESP_BASE, n))
+    (@sdk.bytes_raw_ptr(rbytes), rbytes.length())
   }
+  let n = host_http_call(r_ptr, rlen, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
+  if n >= 0 {
+    ignore(rbytes.length())
+    return Ok(@sdk.read_utf8(@sdk.BUS_RESP_BASE, n))
+  }
+  if n != -2 {
+    ignore(rbytes.length())
+    return Err("http_stub_miss")
+  }
+  for cap in [32768, 131072, 524288] {
+    let dyn_buf = FixedArray::make(cap, b'\x00')
+    let d_ptr = @sdk.fixed_bytes_ptr(dyn_buf)
+    let n2 = host_http_call(r_ptr, rlen, d_ptr, cap)
+    if n2 >= 0 {
+      let s = @sdk.read_utf8(d_ptr, n2)
+      ignore(dyn_buf.length())
+      ignore(rbytes.length())
+      return Ok(s)
+    }
+    ignore(dyn_buf.length())
+    if n2 != -2 {
+      ignore(rbytes.length())
+      return Err("http_stub_miss")
+    }
+  }
+  ignore(rbytes.length())
+  Err("http_resp_too_large")
 }
 
 ///|
@@ -172,6 +215,17 @@ pub fn http_call_mem(
   let n = host_http_call(base, p - base, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
   if n >= 0 {
     (@sdk.BUS_RESP_BASE, n)
+  } else if n == -2 {
+    let big_ptr = @sdk.OUT_BUF_BASE + 256
+    let big_cap = @sdk.OUT_BUF_CAP - 256
+    let n2 = host_http_call(base, p - base, big_ptr, big_cap)
+    if n2 >= 0 {
+      (big_ptr, n2)
+    } else if n2 == -2 {
+      (-2, -2)
+    } else {
+      (-1, -1)
+    }
   } else {
     (-1, -1)
   }
