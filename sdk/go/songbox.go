@@ -129,6 +129,29 @@ type SnapshotStats struct {
 	IsCowTier    bool `json:"is_cow_tier"`
 }
 
+// OutboxEvent represents one committed transactional side-effect emitted by a guest env.
+type OutboxEvent struct {
+	Topic       string `json:"topic"`
+	PayloadJSON string `json:"payload_json"`
+	LogicalTsMs uint64 `json:"logical_ts_ms"`
+}
+
+// TrajectoryRecord captures one step's telemetry and state-hash transition.
+type TrajectoryRecord struct {
+	EnvID         uint64  `json:"env_id"`
+	StepIdx       uint64  `json:"step_idx"`
+	ActionName    string  `json:"action_name"`
+	Status        int     `json:"status"`
+	FuelConsumed  uint64  `json:"fuel_consumed"`
+	MemoryBytes   int     `json:"memory_bytes"`
+	LatencyUs     uint64  `json:"latency_us"`
+	TrapKind      *string `json:"trap_kind"`
+	RolledBack    bool    `json:"rolled_back"`
+	PruneBranch   bool    `json:"prune_branch"`
+	PrevStateHash string  `json:"prev_state_hash"`
+	NextStateHash string  `json:"next_state_hash"`
+}
+
 // Pool wraps a native Rust + Wasmtime SandboxPool handle.
 type Pool struct {
 	ptr *C.SongBoxPool
@@ -429,6 +452,105 @@ func (p *Pool) StateHash(envID uint64) (string, error) {
 		return "", lastError()
 	}
 	return takeCString(raw), nil
+}
+
+// MemoryHash returns the BLAKE3 raw linear memory, globals, and host context hash hex string.
+func (p *Pool) MemoryHash(envID uint64) (string, error) {
+	if err := p.checkOpen(); err != nil {
+		return "", err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_memory_hash(p.ptr, C.uint64_t(envID))
+	if raw == nil {
+		return "", lastError()
+	}
+	return takeCString(raw), nil
+}
+
+// ReadMemFS reads a file from envID's copy-on-write MemFS.
+// Returns (bytes, true, nil) when found (including empty files) or (nil, false, nil) when absent.
+func (p *Pool) ReadMemFS(envID uint64, path string) ([]byte, bool, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, false, err
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	var outLen C.size_t
+	var found C.int32_t
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_read_memfs(p.ptr, C.uint64_t(envID), cPath, &outLen, &found)
+	if found < 0 {
+		return nil, false, lastError()
+	}
+	if found == 0 {
+		return nil, false, nil
+	}
+	if outLen == 0 || raw == nil {
+		return []byte{}, true, nil
+	}
+	defer C.songbox_bytes_free(raw, outLen)
+	if uint64(outLen) > math.MaxInt32 {
+		return nil, false, errors.New("songbox: memfs entry exceeds 2 GiB")
+	}
+	return C.GoBytes(unsafe.Pointer(raw), C.int(outLen)), true, nil
+}
+
+// WriteMemFS writes a file into envID's copy-on-write MemFS.
+func (p *Pool) WriteMemFS(envID uint64, path string, data []byte) (bool, error) {
+	if err := p.checkOpen(); err != nil {
+		return false, err
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	var ptr *C.uint8_t
+	if len(data) > 0 {
+		ptr = (*C.uint8_t)(unsafe.Pointer(&data[0]))
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	rc := C.songbox_write_memfs(p.ptr, C.uint64_t(envID), cPath, ptr, C.size_t(len(data)))
+	if rc < 0 {
+		return false, lastError()
+	}
+	return rc == 1, nil
+}
+
+// DrainOutbox drains and returns all committed outbox events for envID.
+func (p *Pool) DrainOutbox(envID uint64) ([]OutboxEvent, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_drain_outbox(p.ptr, C.uint64_t(envID))
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []OutboxEvent
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// DrainTrajectories drains and returns all buffered trajectory telemetry records.
+func (p *Pool) DrainTrajectories() ([]TrajectoryRecord, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_drain_trajectories(p.ptr)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []TrajectoryRecord
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // StateHashBatch computes BLAKE3 canonical state hashes for a batch of environments in parallel.

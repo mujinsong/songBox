@@ -53,6 +53,21 @@ int32_t songbox_rollback(SongBoxPool* pool, uint64_t env_id, uint64_t snapshot_i
 /* Returns O(1) BLAKE3 canonical state hash hex string for env_id. */
 char* songbox_state_hash(SongBoxPool* pool, uint64_t env_id);
 
+/* Returns BLAKE3 raw linear memory + globals + host context hash hex string for env_id. */
+char* songbox_memory_hash(SongBoxPool* pool, uint64_t env_id);
+
+/* Reads a file from env_id's MemFS. Sets *out_found = 1 (found), 0 (missing), -1 (error). Free non-NULL return with songbox_bytes_free. */
+uint8_t* songbox_read_memfs(SongBoxPool* pool, uint64_t env_id, const char* path, size_t* out_len, int32_t* out_found);
+
+/* Writes a file into env_id's MemFS. Returns 1 (written), 0 (rejected by policy/quota), -1 (error). */
+int32_t songbox_write_memfs(SongBoxPool* pool, uint64_t env_id, const char* path, const uint8_t* data, size_t len);
+
+/* Drains committed outbox events for env_id as JSON array. */
+char* songbox_drain_outbox(SongBoxPool* pool, uint64_t env_id);
+
+/* Drains recorded trajectory ring buffer entries as JSON array. */
+char* songbox_drain_trajectories(SongBoxPool* pool);
+
 /* Computes BLAKE3 canonical state hashes for a batch of env IDs in parallel; returns JSON array. */
 char* songbox_state_hash_batch(SongBoxPool* pool, const char* env_ids_json);
 

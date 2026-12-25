@@ -589,6 +589,170 @@ pub unsafe extern "C" fn songbox_state_hash(pool: *mut SongBoxPool, env_id: u64)
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_memory_hash(pool: *mut SongBoxPool, env_id: u64) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        (*pool).0.memory_hash_hex(env_id).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_memory_hash");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_read_memfs(
+    pool: *mut SongBoxPool,
+    env_id: u64,
+    path: *const c_char,
+    out_len: *mut usize,
+    out_found: *mut i32,
+) -> *mut u8 {
+    clear_last_error();
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if !out_found.is_null() {
+        *out_found = -1;
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        if out_len.is_null() {
+            return Err("null out_len pointer".to_string());
+        }
+        if out_found.is_null() {
+            return Err("null out_found pointer".to_string());
+        }
+        let path_s = read_c_str(path, "path")?;
+        (*pool).0.read_memfs(env_id, path_s).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(Some(bytes))) => {
+            *out_found = 1;
+            *out_len = bytes.len();
+            if bytes.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                let boxed = bytes.into_boxed_slice();
+                Box::into_raw(boxed) as *mut u8
+            }
+        }
+        Ok(Ok(None)) => {
+            *out_found = 0;
+            *out_len = 0;
+            std::ptr::null_mut()
+        }
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_read_memfs");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_write_memfs(
+    pool: *mut SongBoxPool,
+    env_id: u64,
+    path: *const c_char,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let path_s = read_c_str(path, "path")?;
+        let slice = if len == 0 {
+            &[]
+        } else {
+            if data.is_null() {
+                return Err("null data pointer for non-zero len".to_string());
+            }
+            std::slice::from_raw_parts(data, len)
+        };
+        (*pool)
+            .0
+            .write_memfs(env_id, path_s, slice)
+            .map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(true)) => 1,
+        Ok(Ok(false)) => 0,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_write_memfs");
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_drain_outbox(pool: *mut SongBoxPool, env_id: u64) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let events = (*pool).0.drain_outbox(env_id).map_err(|e| e.to_string())?;
+        serde_json::to_string(&events).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_drain_outbox");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_drain_trajectories(pool: *mut SongBoxPool) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let records = (*pool).0.drain_trajectories();
+        serde_json::to_string(&records).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_drain_trajectories");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_state_hash_batch(
     pool: *mut SongBoxPool,
     env_ids_json: *const c_char,

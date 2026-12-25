@@ -478,6 +478,63 @@ def test_round7_12kb_http_stub_and_eager_memfs_trajectory_hash(tmp_path):
     assert len(trajs[0]["next_state_hash"]) == 64
 
 
+def test_round8_40kb_http_stub_fast_reset_cow_eager_hashes_and_det_trajectories(tmp_path):
+    pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "r8_pool",
+        num_workers=4,
+        eager_state_hash=True,
+    )
+    pad = "x" * 39_980
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        {"flag": "big40k", "p": pad},
+    )
+    [e0] = pool.create_envs(1, base_seed=31)
+    pool.step_transactional(
+        e0, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    det = pool.step_transactional(
+        e0, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    assert det.status == 0
+    assert len(det.response_json) > 40_000
+    assert det.response["data"]["risk_stub"]["flag"] == "big40k"
+    assert len(det.response["data"]["risk_stub"]["p"]) == 39_980
+    audit = pool.read_memfs(e0, "/audit/ACC-1001.log")
+    assert audit is not None and len(audit) > 40_000
+    snap = pool.snapshot(e0)
+    _, stored, _, is_cow = pool.snapshot_stats(snap)
+    assert is_cow is False and stored < 56 * 1024
+    det2 = pool.step_transactional(
+        e0, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    assert det2.status == 0 and det2.memory_bytes == det.memory_bytes
+
+    pool.step_transactional(e0, {"action": "__test_inflate_state", "args": {"kilobytes": 320}})
+    r_out = pool.reset_batch([e0], seeds=[32], configs=[{}])
+    assert r_out[0].status == 0 and r_out[0].memory_bytes == 128 * 1024
+    snap_r = pool.snapshot(e0)
+    logical_r, stored_r, reused_r, is_cow_r = pool.snapshot_stats(snap_r)
+    assert is_cow_r is False and reused_r >= 24 and stored_r < logical_r // 2
+
+    batch_ids = pool.create_envs(32, base_seed=400)
+    acts = [
+        '{"action":"lookup_\\u0063ustomer","args":{"user_id":"USR-1001"}}'
+        if i % 2 == 0
+        else '{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}'
+        for i in range(32)
+    ]
+    pool.drain_trajectories()
+    pool.step_batch(batch_ids, acts, transactional=True)
+    trajs = pool.drain_trajectories()
+    assert [t["env_id"] for t in trajs] == batch_ids
+    assert [t["action_name"] for t in trajs] == [
+        "lookup_customer" if i % 2 == 0 else "verify_kyc" for i in range(32)
+    ]
+
+
 
 
 

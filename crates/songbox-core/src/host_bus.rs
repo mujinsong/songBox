@@ -90,7 +90,7 @@ pub fn semantic_stub_key(endpoint: &str, query: &Value) -> String {
 
 #[derive(Debug, Default, Clone)]
 pub struct SemanticStubRegistry {
-    stubs: BTreeMap<String, String>,
+    stubs: BTreeMap<String, Arc<str>>,
 }
 
 impl SemanticStubRegistry {
@@ -102,12 +102,17 @@ impl SemanticStubRegistry {
         let query_val: Value =
             serde_json::from_str(query_json).unwrap_or_else(|_| Value::String(query_json.into()));
         let key = semantic_stub_key(endpoint, &query_val);
-        self.stubs.insert(key, response_json.to_string());
+        self.stubs.insert(key, Arc::from(response_json));
     }
 
     pub fn lookup(&self, endpoint: &str, query: &Value) -> Option<&str> {
         let key = semantic_stub_key(endpoint, query);
-        self.stubs.get(&key).map(String::as_str)
+        self.stubs.get(&key).map(|s| s.as_ref())
+    }
+
+    pub fn lookup_arc(&self, endpoint: &str, query: &Value) -> Option<Arc<str>> {
+        let key = semantic_stub_key(endpoint, query);
+        self.stubs.get(&key).map(Arc::clone)
     }
 
     pub fn len(&self) -> usize {
@@ -211,6 +216,13 @@ impl HostCtx {
         self.memfs.get(path).map(|b| b.as_ref())
     }
 
+    pub fn fs_read_arc(&self, path: &str) -> Option<Arc<[u8]>> {
+        if !self.policy.allow_memfs {
+            return None;
+        }
+        self.memfs.get(path).map(Arc::clone)
+    }
+
     pub fn fs_write(&mut self, path: String, data: Vec<u8>) -> bool {
         if !self.policy.allow_memfs {
             return false;
@@ -227,15 +239,17 @@ impl HostCtx {
     }
 
     pub fn http_call(&self, req_json: &str) -> Option<String> {
+        self.http_call_arc(req_json).map(|s| s.as_ref().to_owned())
+    }
+
+    pub fn http_call_arc(&self, req_json: &str) -> Option<Arc<str>> {
         let parsed: Value = serde_json::from_str(req_json).ok()?;
         let endpoint = parsed.get("endpoint")?.as_str()?;
         if !self.policy.is_http_allowed(endpoint) {
             return None;
         }
         let query = parsed.get("query").cloned().unwrap_or(Value::Null);
-        self.http_stubs
-            .lookup(endpoint, &query)
-            .map(ToOwned::to_owned)
+        self.http_stubs.lookup_arc(endpoint, &query)
     }
 
     pub fn emit_effect(&mut self, topic: String, payload_json: String) -> bool {

@@ -550,6 +550,90 @@ impl MemorySnapshot {
         }
     }
 
+    /// Refreshes monotonic resident stamps after a non-trapping read-only guest call
+    /// (`guest_verify` / `guest_canonical_state`), zeroing only dirty bytes in the reserved
+    /// MMIO prefix and keeping untouched clean CoW chunks/pages stamped for subsequent swaps.
+    pub fn refresh_clean_stamps(
+        &self,
+        dst: &mut [u8],
+        zero_prefix_bytes: usize,
+        loaded_small_stamps: &mut Vec<u64>,
+        loaded_page_stamps: &mut Vec<u64>,
+    ) {
+        match self {
+            Self::SmallCowChunks { chunks, .. } => {
+                loaded_page_stamps.clear();
+                loaded_small_stamps.clear();
+                loaded_small_stamps.reserve(chunks.len());
+                let zero_chunks = (zero_prefix_bytes / SMALL_CHUNK_SIZE).min(chunks.len());
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let start = i * SMALL_CHUNK_SIZE;
+                    if start + SMALL_CHUNK_SIZE > dst.len() {
+                        loaded_small_stamps.push(0);
+                        continue;
+                    }
+                    let slice = &mut dst[start..start + SMALL_CHUNK_SIZE];
+                    if i < zero_chunks {
+                        if !is_all_zero(slice) {
+                            slice.fill(0);
+                        }
+                        loaded_small_stamps.push(ZERO_STAMP_SENTINEL);
+                    } else {
+                        match chunk {
+                            None => loaded_small_stamps.push(if is_all_zero(slice) {
+                                ZERO_STAMP_SENTINEL
+                            } else {
+                                0
+                            }),
+                            Some(arc) => {
+                                loaded_small_stamps.push(if slice == arc.data.as_slice() {
+                                    arc.stamp
+                                } else {
+                                    0
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Self::LargeCowPages { pages, .. } => {
+                loaded_small_stamps.clear();
+                loaded_page_stamps.clear();
+                loaded_page_stamps.reserve(pages.len());
+                let zero_pages = (zero_prefix_bytes / WASM_PAGE_SIZE).min(pages.len());
+                for (i, page) in pages.iter().enumerate() {
+                    let start = i * WASM_PAGE_SIZE;
+                    if start + WASM_PAGE_SIZE > dst.len() {
+                        loaded_page_stamps.push(0);
+                        continue;
+                    }
+                    let slice = &mut dst[start..start + WASM_PAGE_SIZE];
+                    if i < zero_pages {
+                        if !is_all_zero(slice) {
+                            slice.fill(0);
+                        }
+                        loaded_page_stamps.push(ZERO_STAMP_SENTINEL);
+                    } else {
+                        match page {
+                            None => loaded_page_stamps.push(if is_all_zero(slice) {
+                                ZERO_STAMP_SENTINEL
+                            } else {
+                                0
+                            }),
+                            Some(arc) => {
+                                loaded_page_stamps.push(if slice == arc.data.as_slice() {
+                                    arc.stamp
+                                } else {
+                                    0
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Repairs only dirty heap chunks/pages after a non-trapping read-only guest call
     /// (`guest_verify` / `guest_canonical_state`), preserving the already-zeroed MMIO prefix.
     pub fn repair_dirty_tail(&self, dst: &mut [u8], clean_prefix_bytes: usize) {

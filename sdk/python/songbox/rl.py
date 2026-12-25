@@ -209,11 +209,12 @@ class GRPOGroupRunner:
             root_ids = self.pool.create_envs(
                 num_prompts, base_seed=base_seed, init_config=init_configs[0]
             )
-            if any(c != init_configs[0] for c in init_configs[1:]):
+            diff_idx = [i for i in range(1, num_prompts) if init_configs[i] != init_configs[0]]
+            if diff_idx:
                 reset_outs = self.pool.reset_batch(
-                    root_ids,
-                    seeds=[base_seed + i for i in range(num_prompts)],
-                    configs=list(init_configs),
+                    [root_ids[i] for i in diff_idx],
+                    seeds=[base_seed + i for i in diff_idx],
+                    configs=[init_configs[i] for i in diff_idx],
                 )
                 for o in reset_outs:
                     if o.status != 0 or o.trap_kind is not None:

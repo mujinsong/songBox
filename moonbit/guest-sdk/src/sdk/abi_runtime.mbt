@@ -10,6 +10,7 @@ pub fn abi_reset_header() -> Unit {
   mem_store32(HDR_OUT_LEN, 0)
   mem_store32(HDR_LAST_STATUS, STATUS_OK)
   mem_store32(HDR_PRUNE_FLAG, 0)
+  clear_overflow_pins()
 }
 
 ///|
@@ -34,8 +35,11 @@ pub fn abi_alloc(size : Int32) -> Int32 {
 }
 
 ///|
-pub fn abi_free(_ptr : Int32, _size : Int32) -> Unit {
+pub fn abi_free(ptr : Int32, _size : Int32) -> Unit {
   mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE)
+  if ptr >= OUT_BUF_BASE + OUT_BUF_CAP {
+    clear_overflow_pins()
+  }
 }
 
 ///|
@@ -46,6 +50,33 @@ pub fn commit_mmio_output(
   out_len : Int32,
   prune_branch? : Bool = false,
 ) -> Int32 {
+  match staged_overflow_slice.val {
+    Some((ptr, len)) => {
+      staged_overflow_slice.val = None
+      let mut p = OUT_BUF_BASE
+      let end = OUT_BUF_BASE + OUT_BUF_CAP
+      while p < end {
+        mem_store32(p, 0)
+        p = p + 4
+      }
+      mem_store32(HDR_MAGIC, MMIO_MAGIC)
+      mem_store32(HDR_VERSION, MMIO_VERSION)
+      mem_store32(HDR_OUT_PTR, ptr)
+      mem_store32(HDR_OUT_LEN, len)
+      mem_store32(HDR_LAST_STATUS, status)
+      mem_store32(HDR_PRUNE_FLAG, if prune_branch { 1 } else { 0 })
+      mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE)
+      return status
+    }
+    None => ()
+  }
+  match staged_overflow_out.val {
+    Some(bytes) => {
+      staged_overflow_out.val = None
+      return commit_overflow_bytes(status, bytes, prune_branch=prune_branch)
+    }
+    None => ()
+  }
   let n = if out_len < 0 {
     0
   } else if out_len > OUT_BUF_CAP {
@@ -65,6 +96,53 @@ pub fn commit_mmio_output(
 
 ///|
 let overflow_out_pin : Ref[Bytes] = Ref(b"")
+
+///|
+let overflow_arr_pin : Ref[FixedArray[Byte]] = Ref([])
+
+///|
+let staged_overflow_out : Ref[Bytes?] = Ref(None)
+
+///|
+let staged_overflow_slice : Ref[(Int32, Int32)?] = Ref(None)
+
+///|
+fn clear_overflow_pins() -> Unit {
+  let arr = overflow_arr_pin.val
+  if arr.length() > 0 {
+    mem_fill(fixed_bytes_ptr(arr), 0, arr.length())
+    ignore(arr.length())
+    overflow_arr_pin.val = []
+  }
+  let b = overflow_out_pin.val
+  if b.length() > 0 {
+    let bptr = bytes_raw_ptr(b)
+    if bptr >= OUT_BUF_BASE + OUT_BUF_CAP {
+      mem_fill(bptr, 0, b.length())
+    }
+    ignore(b.length())
+    overflow_out_pin.val = b""
+  }
+  staged_overflow_out.val = None
+  staged_overflow_slice.val = None
+}
+
+///|
+pub fn pin_overflow_arr(arr : FixedArray[Byte]) -> Unit {
+  overflow_arr_pin.val = arr
+}
+
+///|
+pub fn stage_pinned_overflow_slice(ptr : Int32, len : Int32) -> Int32 {
+  staged_overflow_slice.val = Some((ptr, len))
+  len
+}
+
+///|
+pub fn stage_overflow_output(bytes : Bytes) -> Int32 {
+  staged_overflow_out.val = Some(bytes)
+  bytes.length()
+}
 
 ///|
 /// Commit an oversized read-only scratch response (`guest_verify` / `guest_canonical_state`)

@@ -18,6 +18,63 @@ pub struct AotArtifactInfo {
     pub cwasm_bytes_len: usize,
     pub cache_hit: bool,
     pub exported_mut_globals: Vec<String>,
+    pub can_fast_reset: bool,
+}
+
+/// Returns `true` when the module has exactly 1 memory, no mutable imported globals,
+/// no exception tags, and no bulk-memory/table mutation operators that cannot be reset
+/// solely by restoring linear memory and exported mutable globals.
+pub fn check_can_fast_reset(wasm_bytes: &[u8]) -> bool {
+    let mut num_memories: u32 = 0;
+    for payload in Parser::new(0).parse_all(wasm_bytes) {
+        let Ok(payload) = payload else {
+            return false;
+        };
+        match payload {
+            Payload::ImportSection(reader) => {
+                for imp in reader {
+                    let Ok(imp) = imp else {
+                        return false;
+                    };
+                    match imp.ty {
+                        wasmparser::TypeRef::Memory(_) => num_memories += 1,
+                        wasmparser::TypeRef::Global(g) if g.mutable => return false,
+                        wasmparser::TypeRef::Tag(_) => return false,
+                        _ => {}
+                    }
+                }
+            }
+            Payload::MemorySection(reader) => {
+                num_memories = num_memories.saturating_add(reader.count());
+            }
+            Payload::TagSection(_) => return false,
+            Payload::CodeSectionEntry(body) => {
+                let Ok(mut ops) = body.get_operators_reader() else {
+                    return false;
+                };
+                while !ops.eof() {
+                    let Ok(op) = ops.read() else {
+                        return false;
+                    };
+                    if matches!(
+                        op,
+                        wasmparser::Operator::MemoryInit { .. }
+                            | wasmparser::Operator::DataDrop { .. }
+                            | wasmparser::Operator::TableInit { .. }
+                            | wasmparser::Operator::ElemDrop { .. }
+                            | wasmparser::Operator::TableCopy { .. }
+                            | wasmparser::Operator::TableFill { .. }
+                            | wasmparser::Operator::TableSet { .. }
+                            | wasmparser::Operator::TableGrow { .. }
+                    ) {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    num_memories == 1
 }
 
 fn check_mutable_global_valtype(vt: wasmparser::ValType) -> Result<()> {
@@ -236,6 +293,7 @@ impl AotCacheManager {
         wasm_bytes: &[u8],
     ) -> Result<(Module, AotArtifactInfo)> {
         let (instrumented, mut_global_names) = instrument_mutable_globals(wasm_bytes)?;
+        let can_fast_reset = check_can_fast_reset(&instrumented);
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"songbox:cwasm:v1:");
         hasher.update(self.engine_config_tag.as_bytes());
@@ -259,6 +317,7 @@ impl AotCacheManager {
                             cwasm_bytes_len: cwasm_len,
                             cache_hit: true,
                             exported_mut_globals: mut_global_names,
+                            can_fast_reset,
                         },
                     ));
                 }
@@ -292,6 +351,7 @@ impl AotCacheManager {
                 cwasm_bytes_len: cwasm_bytes.len(),
                 cache_hit: false,
                 exported_mut_globals: mut_global_names,
+                can_fast_reset,
             },
         ))
     }

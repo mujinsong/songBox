@@ -104,6 +104,10 @@ pub extern "wasm" fn mem_copy(dst : Int32, src : Int32, len : Int32) -> Unit =
   #|(func (param i32 i32 i32) local.get 0 local.get 1 local.get 2 memory.copy)
 
 ///|
+pub extern "wasm" fn mem_fill(dst : Int32, val : Int32, len : Int32) -> Unit =
+  #|(func (param i32 i32 i32) local.get 0 local.get 1 local.get 2 memory.fill)
+
+///|
 pub fn mem_copy_clamped(
   pos : Int32,
   limit : Int32,

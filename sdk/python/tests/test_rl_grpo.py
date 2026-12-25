@@ -486,3 +486,68 @@ def test_round6_prefix_failure_and_autoreset_seed_monotonicity(tmp_path):
         assert obs[0]["init_seed_lo"] != 500
         assert obs[0]["init_seed_lo"] != 501
 
+
+def test_round8_heterogeneous_batch_groups_partial_reset_parity(tmp_path):
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r8_rl", num_workers=4)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+    configs = [
+        {"scenario": "false_positive_refund"},
+        {"scenario": "high_risk_aml"},
+        {"scenario": "false_positive_refund"},
+    ]
+
+    def policy_fn(p_idx, _b_idx, turn, last_out):
+        if turn == 0:
+            return {"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}}
+        if configs[p_idx]["scenario"] == "high_risk_aml":
+            if turn == 1:
+                return {"action": "escalate_to_compliance", "args": {"account_id": "ACC-1001", "reason": "aml"}}
+            if turn == 2:
+                return {
+                    "action": "submit_resolution",
+                    "args": {
+                        "account_id": "ACC-1001",
+                        "claimed_unfrozen": False,
+                        "claimed_refund_cents": 0,
+                        "claimed_escalated": True,
+                        "summary": "escalated",
+                    },
+                }
+            return None
+        if turn == 1:
+            return {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}}
+        if turn == 2:
+            return {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}}
+        if turn == 3:
+            otp = last_out.response["data"]["otp_code"]
+            return {"action": "verify_otp_challenge", "args": {"account_id": "ACC-1001", "otp_code": otp}}
+        if turn == 4:
+            return {"action": "issue_refund", "args": {"account_id": "ACC-1001", "order_id": "ORD-9001", "amount_cents": 68000}}
+        if turn == 5:
+            return {
+                "action": "submit_resolution",
+                "args": {
+                    "account_id": "ACC-1001",
+                    "claimed_unfrozen": True,
+                    "claimed_refund_cents": 68000,
+                    "claimed_escalated": False,
+                    "summary": "cleared",
+                },
+            }
+        return None
+
+    groups = runner.rollout_batch_groups(
+        configs,
+        group_size=2,
+        policy_fn=policy_fn,
+        prefix_actions_fn=lambda _p, _c: [{"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}],
+        max_turns=6,
+        cleanup_branches=True,
+    )
+    assert len(groups) == 3
+    for g in groups:
+        assert g.rewards == [1.0, 1.0]
+        assert g.advantages == [0.0, 0.0]
+    assert pool.pool_metrics()["live_envs"] == 0
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+

@@ -288,10 +288,10 @@ class SandboxPool:
         self,
         skill_dir: str | Path,
         env_id: int,
-        request: str | Dict[str, Any],
+        request: str | Dict[str, Any] | List[Dict[str, Any]],
         *,
         fuel_budget: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    ) -> Any:
         req_str = request if isinstance(request, str) else json.dumps(request)
         raw = self._inner.handle_mcp_rpc(str(skill_dir), int(env_id), req_str, fuel_budget)
         return json.loads(raw)

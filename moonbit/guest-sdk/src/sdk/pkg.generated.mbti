@@ -103,6 +103,8 @@ pub fn mem_eq_ascii_str(Int32, Int32, String) -> Bool
 
 pub fn mem_eq_bytes(Int32, Int32, Bytes) -> Bool
 
+pub fn mem_fill(Int32, Int32, Int32) -> Unit
+
 pub fn mem_load32(Int32) -> Int32
 
 pub fn mem_load8_u(Int32) -> Int32
@@ -135,11 +137,17 @@ pub fn mem_write_str_framed(Int32, Int32, String) -> Int32
 
 pub fn mem_write_utf8_clamped(Int32, Int32, String) -> Int32
 
+pub fn pin_overflow_arr(FixedArray[Byte]) -> Unit
+
 pub fn read_bytes_from_mem(Int32, Int32) -> Bytes
 
 pub fn read_payload_utf8(Int32, Int32) -> String
 
 pub fn read_utf8(Int32, Int32) -> String
+
+pub fn stage_overflow_output(Bytes) -> Int32
+
+pub fn stage_pinned_overflow_slice(Int32, Int32) -> Int32
 
 pub fn wasm_memory_pages() -> Int32
 

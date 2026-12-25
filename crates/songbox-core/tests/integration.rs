@@ -1212,3 +1212,181 @@ fn test_round7_12kb_http_stub_codemode_e4021_e4032_e4033_eager_memfs_traj_and_sk
     let _ = std::fs::remove_dir_all(&cm_cache_a);
     let _ = std::fs::remove_dir_all(&cm_cache_b);
 }
+
+#[test]
+fn test_round8_40kb_http_stub_fast_reset_cow_eager_hashes_det_traj_and_single_quote_skill() {
+    let cache_dir = temp_cache_dir("round8");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 4;
+    cfg.eager_state_hash = true;
+    let pool = SandboxPool::new(cfg).expect("create pool");
+    assert!(
+        pool.artifact_info().can_fast_reset,
+        "finrisk_env.wasm must support fast userspace pristine reset"
+    );
+
+    // 1. 40,000-byte HTTP stub (> 32 KiB OUT_BUF_CAP) delivers valid JSON, full audit log,
+    //    and releases the pinned overflow buffer via fn_free before snapshot capture.
+    let pad = "x".repeat(39_980);
+    let big40k = format!(r#"{{"flag":"big40k","p":"{pad}"}}"#);
+    assert!(big40k.len() >= 40_000);
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        &big40k,
+    );
+    let [e0] = pool.create_envs(1, 88, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let det = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(det.status, 0);
+    assert!(det.response_json.len() > 40_000);
+    let det_val: serde_json::Value =
+        serde_json::from_str(&det.response_json).expect("40KB response must be valid JSON");
+    assert_eq!(det_val["data"]["risk_stub"]["flag"], "big40k");
+    assert_eq!(
+        det_val["data"]["risk_stub"]["p"].as_str().unwrap().len(),
+        39_980
+    );
+    let audit = pool
+        .read_memfs(e0, "/audit/ACC-1001.log")
+        .unwrap()
+        .expect("40KB audit log must exist");
+    assert!(audit.len() > 40_000);
+    let snap_after = pool.snapshot(e0).unwrap();
+    let (_logical_a, stored_a, _reused_a, is_cow_a) = pool.snapshot_stats(snap_after).unwrap();
+    assert!(!is_cow_a);
+    assert!(
+        stored_a < 56 * 1024,
+        "expected fn_free to zero and release 40KB overflow buffer before snapshot, got stored={stored_a}"
+    );
+    let det2 = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(det2.status, 0);
+    assert_eq!(det2.memory_bytes, det.memory_bytes);
+
+    // 2. Fast userspace reset_batch shares pristine CoW chunks and shrinks inflated memory back to 128 KiB.
+    let inf = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"__test_inflate_state","args":{"kilobytes":320}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(inf.memory_bytes > 256 * 1024);
+    let reset_res = pool
+        .reset_batch(&[e0], &[91], &[r#"{}"#.to_string()])
+        .unwrap();
+    assert_eq!(reset_res[0].status, 0);
+    assert_eq!(reset_res[0].memory_bytes, 128 * 1024);
+    let snap_reset = pool.snapshot(e0).unwrap();
+    let (logical_r, stored_r, reused_r, is_cow_r) = pool.snapshot_stats(snap_reset).unwrap();
+    assert!(!is_cow_r);
+    assert!(reused_r >= 24, "expected >=24 reused pristine chunks, got {reused_r}");
+    assert!(
+        stored_r < logical_r / 2,
+        "expected stored ({stored_r}) < logical/2 ({})",
+        logical_r / 2
+    );
+
+    // 3. Eager canonical_state_hash stays warm immediately after write_memfs, drain_outbox, and import_snapshot.
+    assert!(pool.write_memfs(e0, "/tmp/r8.txt", b"eager").unwrap());
+    assert!(pool.try_cached_state_hash_hex(e0).unwrap().is_some());
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"unfreeze_account","args":{"account_id":"ACC-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pool.drain_outbox(e0).unwrap().len(), 1);
+    assert!(pool.try_cached_state_hash_hex(e0).unwrap().is_some());
+
+    let snap_exp = pool.snapshot(e0).unwrap();
+    let blob = pool.export_snapshot(snap_exp).unwrap();
+    let snap_imp = pool.import_snapshot(&blob).unwrap();
+    let forked_imp = pool.fork(snap_imp, None).unwrap();
+    assert!(pool.try_cached_state_hash_hex(forked_imp).unwrap().is_some());
+    assert_eq!(
+        pool.try_cached_state_hash_hex(forked_imp).unwrap(),
+        pool.try_cached_state_hash_hex(e0).unwrap()
+    );
+
+    // 4. Deterministic batch-order trajectories + zero-AST action_name scanner with escape fallback.
+    let batch_ids = pool.create_envs(32, 200, "{}").unwrap();
+    let escaped_lookup = r#"{"action":"lookup_\u0063ustomer","args":{"user_id":"USR-1001"}}"#;
+    let plain_kyc = r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#;
+    let batch_acts: Vec<&str> = (0..32)
+        .map(|i| if i % 2 == 0 { escaped_lookup } else { plain_kyc })
+        .collect();
+    let _ = pool.drain_trajectories();
+    let outs = pool
+        .step_batch(&batch_ids, &batch_acts, true, None, None)
+        .unwrap();
+    assert!(outs.iter().all(|o| o.status == 0));
+    let trajs = pool.drain_trajectories();
+    assert_eq!(trajs.len(), 32);
+    for (i, rec) in trajs.iter().enumerate() {
+        assert_eq!(rec.env_id, batch_ids[i], "trajectory order mismatch at idx {i}");
+        let expected_act = if i % 2 == 0 {
+            "lookup_customer"
+        } else {
+            "verify_kyc"
+        };
+        assert_eq!(rec.action_name, expected_act);
+        assert_eq!(rec.prev_state_hash.len(), 64);
+        assert_eq!(rec.next_state_hash.len(), 64);
+    }
+
+    // 5. Single-quoted entries containing commas inside SKILL.md frontmatter/tool schema parse cleanly.
+    let sq_skill = SkillPackage::parse_skill_md(
+        "---\nname: r8\nversion: 0.1.0\ndescription: R8\ncapabilities: ['clock', 'http_stub']\n---\n\n## Tools\n- `search`: `{'q,v': 'string', 'note?': 'string'}` — Search\n",
+    )
+    .unwrap();
+    assert_eq!(sq_skill.capabilities, vec!["clock", "http_stub"]);
+    assert_eq!(sq_skill.tools[0].input_schema["required"], json!(["q,v"]));
+    assert_eq!(
+        sq_skill.tools[0].input_schema["properties"]["q,v"]["type"],
+        "string"
+    );
+    assert_eq!(
+        sq_skill.tools[0].input_schema["properties"]["note"]["type"],
+        "string"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

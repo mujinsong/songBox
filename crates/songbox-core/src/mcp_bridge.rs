@@ -574,21 +574,21 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut depth = 0usize;
-    let mut in_str = false;
+    let mut quote: Option<char> = None;
     let mut escaped = false;
     for (idx, ch) in s.char_indices() {
-        if in_str {
+        if let Some(q) = quote {
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == '"' {
-                in_str = false;
+            } else if ch == q {
+                quote = None;
             }
             continue;
         }
         match ch {
-            '"' => in_str = true,
+            '"' | '\'' => quote = Some(ch),
             '{' | '[' | '(' => depth += 1,
             '}' | ']' | ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {

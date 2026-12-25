@@ -156,8 +156,8 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
                     Err(_) => return -1,
                 }
             };
-            let bytes = match caller.data().host_ctx.fs_read(&path) {
-                Some(b) => b.to_vec(),
+            let bytes = match caller.data().host_ctx.fs_read_arc(&path) {
+                Some(b) => b,
                 None => return -1,
             };
             if bytes.len() > out_cap as usize {
@@ -243,7 +243,7 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
                     Err(_) => return -1,
                 }
             };
-            let Some(resp) = caller.data().host_ctx.http_call(&req_json) else {
+            let Some(resp) = caller.data().host_ctx.http_call_arc(&req_json) else {
                 return -1;
             };
             let bytes = resp.as_bytes();
@@ -337,9 +337,12 @@ pub struct HotWorker {
     dirty_high_water: usize,
     loaded_small_stamps: Vec<u64>,
     loaded_page_stamps: Vec<u64>,
+    pristine_triplet: Option<Arc<TripletSnapshot>>,
+    initial_pristine: Option<TripletSnapshot>,
 }
 
 impl HotWorker {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Engine,
         module: Module,
@@ -350,6 +353,7 @@ impl HotWorker {
         default_epoch_deadline_ms: u64,
         codec: AbiCodec,
         default_host_ctx: HostCtx,
+        capture_pristine: bool,
     ) -> Result<Self> {
         let (
             store,
@@ -363,6 +367,7 @@ impl HotWorker {
             fn_verify,
             fn_canonical,
             uses_static_mmio_in_buf,
+            initial_pristine,
         ) = instantiate_slot(
             &engine,
             &module,
@@ -370,6 +375,7 @@ impl HotWorker {
             &mut_global_names,
             max_memory_bytes,
             default_host_ctx,
+            capture_pristine,
         )?;
         let initial_len = memory.data_size(&store);
         Ok(Self {
@@ -397,7 +403,17 @@ impl HotWorker {
             dirty_high_water: initial_len,
             loaded_small_stamps: Vec::new(),
             loaded_page_stamps: Vec::new(),
+            pristine_triplet: None,
+            initial_pristine,
         })
+    }
+
+    pub fn take_initial_pristine(&mut self) -> Option<TripletSnapshot> {
+        self.initial_pristine.take()
+    }
+
+    pub fn set_pristine_triplet(&mut self, pristine: Option<Arc<TripletSnapshot>>) {
+        self.pristine_triplet = pristine;
     }
 
     #[inline]
@@ -439,6 +455,7 @@ impl HotWorker {
             fn_verify,
             fn_canonical,
             uses_static_mmio_in_buf,
+            _,
         ) = instantiate_slot(
             &self.engine,
             &self.module,
@@ -446,6 +463,7 @@ impl HotWorker {
             &self.mut_global_names,
             self.max_memory_bytes,
             host_ctx,
+            false,
         )?;
         self.store = store;
         self._instance = instance;
@@ -903,6 +921,48 @@ impl HotWorker {
         }
     }
 
+    pub fn preserve_clean_stamps_after_readonly(&mut self, snap: &TripletSnapshot) {
+        self.pinned_env_id = None;
+        self.pinned_generation = 0;
+        let mem_len = self.memory.data_size(&self.store);
+        if mem_len != snap.memory.total_logical_bytes() {
+            self.invalidate_pin();
+            return;
+        }
+        let clean_prefix = if self.uses_static_mmio_in_buf {
+            MMIO_SCRATCH_END.min(mem_len)
+        } else {
+            0
+        };
+        snap.memory.refresh_clean_stamps(
+            self.memory.data_mut(&mut self.store),
+            clean_prefix,
+            &mut self.loaded_small_stamps,
+            &mut self.loaded_page_stamps,
+        );
+        self.dirty_high_water = mem_len;
+    }
+
+    pub fn try_compute_canonical_guest_state_for(
+        &mut self,
+        snap: &TripletSnapshot,
+    ) -> std::result::Result<Option<Vec<u8>>, anyhow::Error> {
+        match self.try_read_canonical_guest_state() {
+            Ok(Some(bytes)) => {
+                self.preserve_clean_stamps_after_readonly(snap);
+                Ok(Some(bytes))
+            }
+            Ok(None) => {
+                self.invalidate_pin();
+                Ok(None)
+            }
+            Err(e) => {
+                self.invalidate_pin();
+                Err(e)
+            }
+        }
+    }
+
     /// Computes canonical guest state bytes and repairs any scratch heap diffs in place so
     /// this worker remains hot-pinned to `(env_id, generation)`.
     pub fn compute_canonical_and_repin(
@@ -952,6 +1012,42 @@ impl HotWorker {
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
     ) -> Result<WorkerExecResult> {
+        if let Some(pristine) = self.pristine_triplet.clone() {
+            let target_bytes = pristine.memory.total_logical_bytes();
+            if self.memory.data_size(&self.store) == target_bytes
+                && self.mut_globals.len() == pristine.globals.len()
+            {
+                self.pinned_env_id = None;
+                self.pinned_generation = 0;
+                let written = pristine.memory.restore_into(
+                    self.memory.data_mut(&mut self.store),
+                    self.dirty_high_water,
+                    &mut self.loaded_small_stamps,
+                    &mut self.loaded_page_stamps,
+                );
+                self.dirty_high_water = written;
+                let mut globals_ok = true;
+                for (g_handle, g_val) in self.mut_globals.iter().zip(pristine.globals.iter()) {
+                    if g_handle.set(&mut self.store, g_val.to_val()).is_err() {
+                        globals_ok = false;
+                        break;
+                    }
+                }
+                if globals_ok {
+                    let data = self.store.data_mut();
+                    data.host_ctx = host_ctx;
+                    data.bus_touched = false;
+                    return self.exec_with_payload(
+                        CallKind::Init,
+                        config_json,
+                        fuel_budget,
+                        epoch_deadline_ticks,
+                        true,
+                    );
+                }
+                self.invalidate_pin();
+            }
+        }
         self.reinstantiate(host_ctx)?;
         self.exec_with_payload(
             CallKind::Init,
@@ -1008,6 +1104,43 @@ impl HotWorker {
                     }
                 }
                 self.repin_after_readonly(env_id, generation, snap);
+                Ok(exec)
+            }
+            other => {
+                self.invalidate_pin();
+                other
+            }
+        }
+    }
+
+    pub fn call_verify_for(
+        &mut self,
+        snap: &TripletSnapshot,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+        need_canonical_state: bool,
+    ) -> Result<WorkerExecResult> {
+        let res = self.exec_with_payload(
+            CallKind::Verify,
+            "",
+            fuel_budget,
+            epoch_deadline_ticks,
+            false,
+        );
+        match res {
+            Ok(mut exec) if exec.trap_kind.is_none() => {
+                if need_canonical_state {
+                    match self.try_read_canonical_guest_state() {
+                        Ok(Some(bytes)) => {
+                            exec.canonical_guest_json = Some(bytes);
+                        }
+                        Ok(None) | Err(_) => {
+                            self.invalidate_pin();
+                            return Ok(exec);
+                        }
+                    }
+                }
+                self.preserve_clean_stamps_after_readonly(snap);
                 Ok(exec)
             }
             other => {
@@ -1214,6 +1347,10 @@ impl HotWorker {
         let remaining_fuel = self.store.get_fuel().unwrap_or(0);
         let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
         let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
+        if commit_outbox_on_ok && out_ptr >= MMIO_SCRATCH_END && out_len > 0 {
+            let _ = self.store.set_fuel(10_000);
+            let _ = self.fn_free.call(&mut self.store, (out_ptr as i32, out_len as i32));
+        }
         if commit_outbox_on_ok {
             if status == 0 {
                 self.store.data_mut().host_ctx.commit_outbox();
@@ -1277,6 +1414,7 @@ fn instantiate_slot(
     mut_global_names: &[String],
     max_memory_bytes: usize,
     host_ctx: HostCtx,
+    capture_pristine: bool,
 ) -> Result<(
     Store<StoreData>,
     Instance,
@@ -1289,6 +1427,7 @@ fn instantiate_slot(
     TypedFunc<(i32, i32), i32>,
     Option<TypedFunc<(), i32>>,
     bool,
+    Option<TripletSnapshot>,
 )> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(max_memory_bytes)
@@ -1319,6 +1458,31 @@ fn instantiate_slot(
         }
     }
 
+    let mut start_pure = !store.data().bus_touched
+        && store.data().host_ctx.rng.get_word_pos() == 0
+        && store.data().host_ctx.outbox.is_empty()
+        && store.data().host_ctx.memfs.is_empty();
+    let mut pristine_globals: SmallVec<[GlobalValue; 8]> = SmallVec::new();
+    for g in &mut_globals {
+        let val = g.get(&mut store);
+        match GlobalValue::from_val(&val) {
+            Some(gv) => pristine_globals.push(gv),
+            None => {
+                start_pure = false;
+                break;
+            }
+        }
+    }
+    let pristine_mem = if capture_pristine && start_pure {
+        Some(MemorySnapshot::capture_with_zero_prefix(
+            memory.data(&store),
+            None,
+            0,
+        ))
+    } else {
+        None
+    };
+
     let fn_alloc = instance.get_typed_func::<i32, i32>(&mut store, "guest_alloc")?;
     let fn_free = instance.get_typed_func::<(i32, i32), ()>(&mut store, "guest_free")?;
     let fn_init = instance.get_typed_func::<(i32, i32), i32>(&mut store, "guest_init")?;
@@ -1343,6 +1507,39 @@ fn instantiate_slot(
         false
     };
 
+    if start_pure && mut_globals.len() == pristine_globals.len() {
+        for (g, gv) in mut_globals.iter().zip(pristine_globals.iter()) {
+            let _ = g.set(&mut store, gv.to_val());
+        }
+    }
+    let initial_pristine = if let Some(pm) = pristine_mem {
+        let cur_len = memory.data_size(&store);
+        if cur_len == pm.total_logical_bytes() {
+            let mut dummy_s = Vec::new();
+            let mut dummy_p = Vec::new();
+            pm.restore_into(
+                memory.data_mut(&mut store),
+                cur_len,
+                &mut dummy_s,
+                &mut dummy_p,
+            );
+            let mut clean_ctx = store.data().host_ctx.clone();
+            clean_ctx.outbox.clear();
+            clean_ctx.committed_outbox_cursor = 0;
+            Some(TripletSnapshot {
+                memory: pm,
+                globals: pristine_globals,
+                host_ctx: clean_ctx,
+                canonical_state_hash: OnceLock::new(),
+                raw_memory_hash: OnceLock::new(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok((
         store,
         instance,
@@ -1355,5 +1552,6 @@ fn instantiate_slot(
         fn_verify,
         fn_canonical,
         uses_static_mmio_in_buf,
+        initial_pristine,
     ))
 }

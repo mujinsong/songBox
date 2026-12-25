@@ -155,6 +155,34 @@ func TestPoolForkVerifierAndMCP(t *testing.T) {
 	if !goldEval.HardGatePassed || goldEval.Score != 1.0 {
 		t.Fatalf("expected gold score=1.0 hard_gate_passed=true, got %+v", goldEval)
 	}
+	// Round 8 Go parity: DrainOutbox, MemoryHash, ReadMemFS/WriteMemFS (incl. 0-byte & missing), DrainTrajectories.
+	events, err := pool.DrainOutbox(goldBranch)
+	if err != nil || len(events) < 2 {
+		t.Fatalf("DrainOutbox failed: events=%+v err=%v", events, err)
+	}
+	mh, err := pool.MemoryHash(goldBranch)
+	if err != nil || len(mh) != 64 {
+		t.Fatalf("MemoryHash failed: %q err=%v", mh, err)
+	}
+	if ok, err := pool.WriteMemFS(goldBranch, "/tmp/go.txt", []byte("hello")); err != nil || !ok {
+		t.Fatalf("WriteMemFS failed: ok=%v err=%v", ok, err)
+	}
+	if data, found, err := pool.ReadMemFS(goldBranch, "/tmp/go.txt"); err != nil || !found || string(data) != "hello" {
+		t.Fatalf("ReadMemFS non-empty failed: data=%q found=%v err=%v", string(data), found, err)
+	}
+	if ok, err := pool.WriteMemFS(goldBranch, "/tmp/empty.txt", []byte{}); err != nil || !ok {
+		t.Fatalf("WriteMemFS empty failed: ok=%v err=%v", ok, err)
+	}
+	if data, found, err := pool.ReadMemFS(goldBranch, "/tmp/empty.txt"); err != nil || !found || len(data) != 0 {
+		t.Fatalf("ReadMemFS empty failed: data=%v found=%v err=%v", data, found, err)
+	}
+	if _, found, err := pool.ReadMemFS(goldBranch, "/tmp/missing.txt"); err != nil || found {
+		t.Fatalf("ReadMemFS missing failed: found=%v err=%v", found, err)
+	}
+	trajs, err := pool.DrainTrajectories()
+	if err != nil || len(trajs) == 0 {
+		t.Fatalf("DrainTrajectories failed: len=%d err=%v", len(trajs), err)
+	}
 	_, _ = pool.RemoveEnv(goldBranch)
 
 	toolsJSON, err := ExportMCPTools(skillDir)
@@ -600,6 +628,27 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	det12k, err := bigPool.StepTransactional(bigEnvs[0], `{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}`, 0)
 	if err != nil || det12k.Status != 0 || !strings.Contains(det12k.ResponseJSON, `"go12k"`) || len(det12k.ResponseJSON) <= 12000 {
 		t.Fatalf("expected full 12KB stub response, got status=%d len=%d err=%v", det12k.Status, len(det12k.ResponseJSON), err)
+	}
+	// Round 8: 40 KB HTTP stub (> 32 KiB OUT_BUF_CAP) delivers valid parseable JSON & full audit log.
+	big40k := `{"flag":"go40k","p":"` + strings.Repeat("y", 39980) + `"}`
+	if err := bigPool.RegisterHTTPStub("/risk/detail", `{"tier":"gold","account_id":"ACC-1001"}`, big40k); err != nil {
+		t.Fatalf("RegisterHTTPStub 40k failed: %v", err)
+	}
+	det40k, err := bigPool.StepTransactional(bigEnvs[0], `{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}`, 0)
+	if err != nil || det40k.Status != 0 || len(det40k.ResponseJSON) <= 40000 {
+		t.Fatalf("expected full 40KB stub response, got status=%d len=%d err=%v", det40k.Status, len(det40k.ResponseJSON), err)
+	}
+	var parsed40k map[string]any
+	if err := json.Unmarshal([]byte(det40k.ResponseJSON), &parsed40k); err != nil {
+		t.Fatalf("40KB response is not valid JSON: %v", err)
+	}
+	rs40k := parsed40k["data"].(map[string]any)["risk_stub"].(map[string]any)
+	if rs40k["flag"] != "go40k" {
+		t.Fatalf("expected risk_stub.flag=go40k, got %v", rs40k["flag"])
+	}
+	audit40k, found, err := bigPool.ReadMemFS(bigEnvs[0], "/audit/ACC-1001.log")
+	if err != nil || !found || len(audit40k) <= 40000 {
+		t.Fatalf("expected 40KB audit log, got found=%v len=%d err=%v", found, len(audit40k), err)
 	}
 	d4021, err := cm.CheckAndDistill("///|\npub fn skill_run(_s : Int32) -> Int32 {\n  match @tools.get_acount(\"ACC-1001\") {\n    Some(a) => a.balance_cents.to_int()\n    None => 0\n  }\n}\n")
 	if err != nil || d4021.OK || !strings.Contains(d4021.CompactPrompt, "get_account") {

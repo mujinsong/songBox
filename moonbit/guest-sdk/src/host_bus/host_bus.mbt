@@ -104,7 +104,17 @@ pub fn fs_write_string(path : String, content : String) -> Bool {
   let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
   let p_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, path)
   if p_end < 0 {
-    return false
+    let pbytes = @utf8.encode(path)
+    let cbytes = @utf8.encode(content)
+    let rc = host_fs_write(
+      @sdk.bytes_raw_ptr(pbytes),
+      pbytes.length(),
+      @sdk.bytes_raw_ptr(cbytes),
+      cbytes.length(),
+    )
+    ignore(pbytes.length())
+    ignore(cbytes.length())
+    return rc == 0
   }
   let plen = p_end - @sdk.BUS_REQ_BASE
   let d_end = @sdk.mem_write_ascii_or_utf8(p_end, limit, content)
@@ -172,7 +182,17 @@ pub fn emit_outbox(topic : String, payload_json : String) -> Bool {
   let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
   let t_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, topic)
   if t_end < 0 {
-    return false
+    let tbytes = @utf8.encode(topic)
+    let pbytes = @utf8.encode(payload_json)
+    let rc = host_emit_effect(
+      @sdk.bytes_raw_ptr(tbytes),
+      tbytes.length(),
+      @sdk.bytes_raw_ptr(pbytes),
+      pbytes.length(),
+    )
+    ignore(tbytes.length())
+    ignore(pbytes.length())
+    return rc == 0
   }
   let tlen = t_end - @sdk.BUS_REQ_BASE
   let d_end = @sdk.mem_write_ascii_or_utf8(t_end, limit, payload_json)
@@ -192,43 +212,87 @@ pub fn emit_outbox(topic : String, payload_json : String) -> Bool {
 
 ///|
 /// Zero-heap direct linear-memory HTTP semantic stub caller reading query JSON from
-/// `[query_ptr .. query_ptr + query_len]` and returning `(BUS_RESP_BASE, resp_len)` or `(-1, -1)`.
+/// `[query_ptr .. query_ptr + query_len]` and returning `(BUS_RESP_BASE, resp_len)`,
+/// `(OUT_BUF_BASE + 256, resp_len)`, or pinned heap `(arr_ptr + 256, resp_len)` with
+/// 256-byte prefix and suffix headroom for zero-copy response framing.
 pub fn http_call_mem(
   endpoint : String,
   query_ptr : Int32,
   query_len : Int32,
 ) -> (Int32, Int32) {
+  if query_len < 0 {
+    return (-1, -1)
+  }
   let base = @sdk.BUS_REQ_BASE
   let limit = base + @sdk.BUS_REQ_CAP
   let mut p = @sdk.mem_write_raw(base, limit, b"{\"endpoint\":")
   p = @sdk.mem_write_json_str(p, limit, endpoint)
   p = @sdk.mem_write_raw(p, limit, b",\"query\":")
   let rem = limit - p
-  if query_len < 0 || rem <= 0 || query_len > rem - 1 {
+  let mut req_arr : FixedArray[Byte] = []
+  let (req_ptr, req_len) = if rem > 0 && query_len <= rem - 1 {
+    if query_len > 0 {
+      @sdk.mem_copy(p, query_ptr, query_len)
+      p = p + query_len
+    }
+    p = @sdk.mem_write_byte(p, limit, 125)
+    (base, p - base)
+  } else {
+    let cap_req = query_len + endpoint.length() * 6 + 64
+    req_arr = FixedArray::make(cap_req, b'\x00')
+    let rbase = @sdk.fixed_bytes_ptr(req_arr)
+    let rlimit = rbase + cap_req
+    let mut rp = @sdk.mem_write_raw(rbase, rlimit, b"{\"endpoint\":")
+    rp = @sdk.mem_write_json_str(rp, rlimit, endpoint)
+    rp = @sdk.mem_write_raw(rp, rlimit, b",\"query\":")
+    if rlimit - rp <= 0 || query_len > rlimit - rp - 1 {
+      ignore(req_arr.length())
+      return (-1, -1)
+    }
+    if query_len > 0 {
+      @sdk.mem_copy(rp, query_ptr, query_len)
+      rp = rp + query_len
+    }
+    rp = @sdk.mem_write_byte(rp, rlimit, 125)
+    (rbase, rp - rbase)
+  }
+  let n = host_http_call(req_ptr, req_len, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
+  if n >= 0 {
+    ignore(req_arr.length())
+    return (@sdk.BUS_RESP_BASE, n)
+  }
+  if n != -2 {
+    ignore(req_arr.length())
     return (-1, -1)
   }
-  if query_len > 0 {
-    @sdk.mem_copy(p, query_ptr, query_len)
-    p = p + query_len
+  let big_ptr = @sdk.OUT_BUF_BASE + 256
+  let big_cap = @sdk.OUT_BUF_CAP - 256
+  let n2 = host_http_call(req_ptr, req_len, big_ptr, big_cap)
+  if n2 >= 0 {
+    ignore(req_arr.length())
+    return (big_ptr, n2)
   }
-  p = @sdk.mem_write_byte(p, limit, 125)
-  let n = host_http_call(base, p - base, @sdk.BUS_RESP_BASE, @sdk.BUS_RESP_CAP)
-  if n >= 0 {
-    (@sdk.BUS_RESP_BASE, n)
-  } else if n == -2 {
-    let big_ptr = @sdk.OUT_BUF_BASE + 256
-    let big_cap = @sdk.OUT_BUF_CAP - 256
-    let n2 = host_http_call(base, p - base, big_ptr, big_cap)
-    if n2 >= 0 {
-      (big_ptr, n2)
-    } else if n2 == -2 {
-      (-2, -2)
-    } else {
-      (-1, -1)
+  if n2 != -2 {
+    ignore(req_arr.length())
+    return (-1, -1)
+  }
+  for cap in [65536, 262144, 524288] {
+    let arr = FixedArray::make(cap + 512, b'\x00')
+    let big_heap_ptr = @sdk.fixed_bytes_ptr(arr) + 256
+    let n3 = host_http_call(req_ptr, req_len, big_heap_ptr, cap)
+    if n3 >= 0 {
+      @sdk.pin_overflow_arr(arr)
+      ignore(req_arr.length())
+      return (big_heap_ptr, n3)
     }
-  } else {
-    (-1, -1)
+    ignore(arr.length())
+    if n3 != -2 {
+      ignore(req_arr.length())
+      return (-1, -1)
+    }
   }
+  ignore(req_arr.length())
+  (-2, -2)
 }
 
 ///|
@@ -241,7 +305,15 @@ pub fn fs_write_mem(path : String, data_ptr : Int32, data_len : Int32) -> Bool {
   let limit = @sdk.BUS_REQ_BASE + @sdk.BUS_REQ_CAP
   let p_end = @sdk.mem_write_ascii_or_utf8(@sdk.BUS_REQ_BASE, limit, path)
   if p_end < 0 {
-    return false
+    let pbytes = @utf8.encode(path)
+    let rc = host_fs_write(
+      @sdk.bytes_raw_ptr(pbytes),
+      pbytes.length(),
+      data_ptr,
+      data_len,
+    )
+    ignore(pbytes.length())
+    return rc == 0
   }
   host_fs_write(@sdk.BUS_REQ_BASE, p_end - @sdk.BUS_REQ_BASE, data_ptr, data_len) == 0
 }
@@ -254,8 +326,18 @@ pub fn emit_outbox_mem(
   payload_ptr : Int32,
   payload_len : Int32,
 ) -> Bool {
-  if topic.length() > @sdk.BUS_REQ_CAP || payload_len < 0 {
+  if payload_len < 0 {
     return false
+  }
+  if topic.length() > @sdk.BUS_REQ_CAP {
+    let rc = host_emit_effect(
+      @sdk.bytes_raw_ptr(topic),
+      topic.length(),
+      payload_ptr,
+      payload_len,
+    )
+    ignore(topic.length())
+    return rc == 0
   }
   let t_len = @sdk.write_bytes_prefix_to_mem(
     @sdk.BUS_REQ_BASE,

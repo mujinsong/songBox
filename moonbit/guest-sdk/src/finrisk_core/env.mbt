@@ -4422,6 +4422,110 @@ pub fn EnvState::step_to_mem(
                   (@sdk.bytes_raw_ptr(def_lit), def_lit.length(), true)
                 }
                 let in_out_buf = s_ptr >= out_base && s_ptr < limit
+                let in_pinned_heap = !is_def &&
+                  out_base == @sdk.OUT_BUF_BASE &&
+                  out_cap == @sdk.OUT_BUF_CAP &&
+                  s_ptr >= limit
+                if in_pinned_heap {
+                  let mut h_end = @sdk.mem_write_raw(
+                    out_base,
+                    out_base + 64,
+                    b"checked@",
+                  )
+                  h_end = @sdk.mem_write_json_i64(h_end, out_base + 64, now_ms)
+                  h_end = @sdk.mem_write_byte(h_end, out_base + 64, 58)
+                  let hdr_len = h_end - out_base
+                  let a_start = s_ptr - hdr_len
+                  @sdk.mem_copy(a_start, out_base, hdr_len)
+                  ignore(
+                    fwm("/audit/\{acc.account_id}.log", a_start, hdr_len + s_len),
+                  )
+                  let valid_json = is_valid_json_mem(s_ptr, s_len)
+                  if valid_json {
+                    let pfx_limit = out_base + 240
+                    let mut p_pfx = write_ok_prefix(
+                      out_base,
+                      pfx_limit,
+                      b"get_account_risk_detail",
+                    )
+                    p_pfx = @sdk.mem_write_raw(
+                      p_pfx, pfx_limit, b"\"account_id\":",
+                    )
+                    p_pfx = @sdk.mem_write_json_str(
+                      p_pfx,
+                      pfx_limit,
+                      acc.account_id,
+                    )
+                    p_pfx = @sdk.mem_write_raw(p_pfx, pfx_limit, b",\"frozen\":")
+                    p_pfx = @sdk.mem_write_json_bool(
+                      p_pfx,
+                      pfx_limit,
+                      acc.frozen,
+                    )
+                    p_pfx = @sdk.mem_write_raw(
+                      p_pfx, pfx_limit, b",\"balance_cents\":",
+                    )
+                    p_pfx = @sdk.mem_write_json_i64(
+                      p_pfx,
+                      pfx_limit,
+                      acc.balance_cents,
+                    )
+                    p_pfx = @sdk.mem_write_raw(
+                      p_pfx, pfx_limit, b",\"risk_stub\":",
+                    )
+                    let pfx_len = p_pfx - out_base
+                    let slice_start = s_ptr - pfx_len
+                    @sdk.mem_copy(slice_start, out_base, pfx_len)
+                    let sfx_end = write_ok_suffix(
+                      s_ptr + s_len,
+                      s_ptr + s_len + 256,
+                      now_ms,
+                    )
+                    let clear_len = if q_len > pfx_len { q_len } else { pfx_len }
+                    let mut z = out_base
+                    while z < out_base + clear_len {
+                      @sdk.mem_store8(z, 0)
+                      z = z + 1
+                    }
+                    ignore(def_lit.length())
+                    return (
+                      @sdk.STATUS_OK,
+                      @sdk.stage_pinned_overflow_slice(
+                        slice_start,
+                        sfx_end - slice_start,
+                      ),
+                      false,
+                    )
+                  }
+                  let raw_s = @sdk.read_utf8(s_ptr, s_len)
+                  let buf = Buffer(capacity=s_len + 512)
+                  @sdk.write_raw_ascii(
+                    buf,
+                    b"{\"ok\":true,\"tool\":\"get_account_risk_detail\",\"data\":{\"account_id\":",
+                  )
+                  @sdk.write_json_str_utf8(buf, acc.account_id)
+                  @sdk.write_raw_ascii(buf, b",\"frozen\":")
+                  @sdk.write_json_bool_utf8(buf, acc.frozen)
+                  @sdk.write_raw_ascii(buf, b",\"balance_cents\":")
+                  @sdk.write_json_i64_utf8(buf, acc.balance_cents)
+                  @sdk.write_raw_ascii(buf, b",\"risk_stub\":")
+                  @sdk.write_json_str_utf8(buf, raw_s)
+                  @sdk.write_raw_ascii(buf, b"},\"prune_branch\":false,\"clock_ms\":")
+                  @sdk.write_json_i64_utf8(buf, now_ms)
+                  buf.write_byte(b'}')
+                  let clear_len = if q_len > 64 { q_len } else { 64 }
+                  let mut z = out_base
+                  while z < out_base + clear_len {
+                    @sdk.mem_store8(z, 0)
+                    z = z + 1
+                  }
+                  ignore(def_lit.length())
+                  return (
+                    @sdk.STATUS_OK,
+                    @sdk.stage_overflow_output(buf.to_bytes()),
+                    false,
+                  )
+                }
                 let audit_end_off = if in_out_buf {
                   // Format "checked@<now_ms>:" at out_base (<= 32 bytes << 256), place right before s_ptr,
                   // and write [s_ptr - hdr_len .. s_ptr + s_len] directly to MemFS with zero stub copy!
@@ -4518,6 +4622,32 @@ pub fn EnvState::step_to_mem(
             p = @sdk.mem_write_json_str(p, limit, stub_body)
           }
           p = write_ok_suffix(p, limit, now_ms)
+          if p >= limit && out_base == @sdk.OUT_BUF_BASE && out_cap == @sdk.OUT_BUF_CAP {
+            let buf = Buffer(capacity=stub_body.length() + 256)
+            @sdk.write_raw_ascii(
+              buf,
+              b"{\"ok\":true,\"tool\":\"get_account_risk_detail\",\"data\":{\"account_id\":",
+            )
+            @sdk.write_json_str_utf8(buf, acc.account_id)
+            @sdk.write_raw_ascii(buf, b",\"frozen\":")
+            @sdk.write_json_bool_utf8(buf, acc.frozen)
+            @sdk.write_raw_ascii(buf, b",\"balance_cents\":")
+            @sdk.write_json_i64_utf8(buf, acc.balance_cents)
+            @sdk.write_raw_ascii(buf, b",\"risk_stub\":")
+            if valid_json {
+              buf.write_string_utf8(stub_body[:])
+            } else {
+              @sdk.write_json_str_utf8(buf, stub_body)
+            }
+            @sdk.write_raw_ascii(buf, b"},\"prune_branch\":false,\"clock_ms\":")
+            @sdk.write_json_i64_utf8(buf, now_ms)
+            buf.write_byte(b'}')
+            return (
+              @sdk.STATUS_OK,
+              @sdk.stage_overflow_output(buf.to_bytes()),
+              false,
+            )
+          }
           (@sdk.STATUS_OK, p - out_base, false)
         }
         None =>

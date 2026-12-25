@@ -46,6 +46,7 @@ pub struct TelemetrySnapshot {
 
 pub struct TelemetryHub {
     _tracer_provider: TracerProvider,
+    tracer: opentelemetry_sdk::trace::Tracer,
     _meter_provider: SdkMeterProvider,
     step_counter: Counter<u64>,
     fuel_counter: Counter<u64>,
@@ -71,6 +72,7 @@ pub struct TelemetryHub {
 impl TelemetryHub {
     pub fn new(max_trajectory_records: usize) -> Self {
         let tracer_provider = TracerProvider::builder().build();
+        let tracer = tracer_provider.tracer("songbox");
         let meter_provider = SdkMeterProvider::builder().build();
         let meter = meter_provider.meter("songbox.runtime");
 
@@ -82,6 +84,7 @@ impl TelemetryHub {
 
         Self {
             _tracer_provider: tracer_provider,
+            tracer,
             _meter_provider: meter_provider,
             step_counter,
             fuel_counter,
@@ -184,6 +187,57 @@ impl TelemetryHub {
         self.record_batch_summary(steps, fuel, traps, pruned);
     }
 
+    pub fn record_batch_trajectories(
+        &self,
+        records: Vec<TrajectoryRecord>,
+        worker_hits: u64,
+        worker_misses: u64,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let mut fuel = 0u64;
+        let mut max_mem = 0u64;
+        let mut traps = 0u64;
+        let mut pruned = 0u64;
+        let mut rollbacks = 0u64;
+        for rec in &records {
+            fuel += rec.fuel_consumed;
+            max_mem = max_mem.max(rec.memory_bytes as u64);
+            if rec.trap_kind.is_some() {
+                traps += 1;
+            }
+            if rec.prune_branch {
+                pruned += 1;
+            }
+            if rec.rolled_back {
+                rollbacks += 1;
+            }
+            self.step_latency_us.record(rec.latency_us as f64, &[]);
+        }
+        self.record_batch_all(
+            records.len() as u64,
+            fuel,
+            max_mem,
+            traps,
+            pruned,
+            rollbacks,
+            worker_hits,
+            worker_misses,
+        );
+        if self.max_trajectory_records > 0 {
+            let mut guard = self.trajectories.lock();
+            let keep = self.max_trajectory_records;
+            let skip = records.len().saturating_sub(keep);
+            let incoming = records.len() - skip;
+            let overflow = guard.len().saturating_add(incoming).saturating_sub(keep);
+            for _ in 0..overflow {
+                guard.pop_front();
+            }
+            guard.extend(records.into_iter().skip(skip));
+        }
+    }
+
     pub fn record_step(&self, rec: TrajectoryRecord) {
         self.record_step_counters(
             rec.fuel_consumed,
@@ -204,10 +258,7 @@ impl TelemetryHub {
             .add(1, &[KeyValue::new("status", rec.status as i64)]);
         self.fuel_counter.add(rec.fuel_consumed, &[]);
         self.step_latency_us.record(rec.latency_us as f64, &[]);
-        let _span = self
-            ._tracer_provider
-            .tracer("songbox")
-            .in_span("songbox.step", |_| {});
+        let _span = self.tracer.in_span("songbox.step", |_| {});
 
         if self.max_trajectory_records > 0 {
             let mut guard = self.trajectories.lock();
