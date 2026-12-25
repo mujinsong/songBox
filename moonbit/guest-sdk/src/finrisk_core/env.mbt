@@ -4367,6 +4367,40 @@ fn is_valid_flat_ascii_json_obj_mem(ptr : Int32, len : Int32) -> Bool {
 
 ///|
 fn is_valid_json_mem(ptr : Int32, len : Int32) -> Bool {
+  if len <= 0 {
+    return false
+  }
+  let end = ptr + len
+  let i = @sdk.json_skip_ws_mem(ptr, end)
+  if i >= end {
+    return false
+  }
+  let c0 = @sdk.mem_load8_u(i)
+  let valid_start = c0 == 123 ||
+    c0 == 91 ||
+    c0 == 34 ||
+    c0 == 45 ||
+    (c0 >= 48 && c0 <= 57) ||
+    c0 == 116 ||
+    c0 == 102 ||
+    c0 == 110
+  if !valid_start {
+    return false
+  }
+  let mut j = end
+  while j > i && @sdk.json_is_ws(@sdk.mem_load8_u(j - 1)) {
+    j = j - 1
+  }
+  let last = @sdk.mem_load8_u(j - 1)
+  if c0 == 123 && (j - i < 2 || last != 125) {
+    return false
+  }
+  if c0 == 91 && (j - i < 2 || last != 93) {
+    return false
+  }
+  if c0 == 34 && (j - i < 2 || last != 34) {
+    return false
+  }
   if is_valid_flat_ascii_json_obj_mem(ptr, len) {
     return true
   }
@@ -4441,7 +4475,12 @@ pub fn EnvState::step_to_mem(
                     fwm("/audit/\{acc.account_id}.log", a_start, hdr_len + s_len),
                   )
                   let valid_json = is_valid_json_mem(s_ptr, s_len)
-                  if valid_json {
+                  let esc_extra = if valid_json {
+                    0
+                  } else {
+                    @sdk.scan_json_utf8_escapes_mem(s_ptr, s_len)
+                  }
+                  if valid_json || esc_extra == 0 {
                     let pfx_limit = out_base + 240
                     let mut p_pfx = write_ok_prefix(
                       out_base,
@@ -4473,11 +4512,19 @@ pub fn EnvState::step_to_mem(
                     p_pfx = @sdk.mem_write_raw(
                       p_pfx, pfx_limit, b",\"risk_stub\":",
                     )
+                    if !valid_json {
+                      p_pfx = @sdk.mem_write_byte(p_pfx, pfx_limit, 34)
+                    }
                     let pfx_len = p_pfx - out_base
                     let slice_start = s_ptr - pfx_len
                     @sdk.mem_copy(slice_start, out_base, pfx_len)
+                    let mut sfx_start = s_ptr + s_len
+                    if !valid_json {
+                      @sdk.mem_store8(sfx_start, 34)
+                      sfx_start = sfx_start + 1
+                    }
                     let sfx_end = write_ok_suffix(
-                      s_ptr + s_len,
+                      sfx_start,
                       s_ptr + s_len + 256,
                       now_ms,
                     )
@@ -4494,6 +4541,39 @@ pub fn EnvState::step_to_mem(
                         slice_start,
                         sfx_end - slice_start,
                       ),
+                      false,
+                    )
+                  }
+                  if esc_extra > 0 {
+                    let o_cap = s_len + esc_extra + 512
+                    let out_arr = FixedArray::make(o_cap, b'\x00')
+                    let o_ptr = @sdk.fixed_bytes_ptr(out_arr)
+                    let o_limit = o_ptr + o_cap
+                    let mut op = write_ok_prefix(
+                      o_ptr,
+                      o_limit,
+                      b"get_account_risk_detail",
+                    )
+                    op = @sdk.mem_write_raw(op, o_limit, b"\"account_id\":")
+                    op = @sdk.mem_write_json_str(op, o_limit, acc.account_id)
+                    op = @sdk.mem_write_raw(op, o_limit, b",\"frozen\":")
+                    op = @sdk.mem_write_json_bool(op, o_limit, acc.frozen)
+                    op = @sdk.mem_write_raw(op, o_limit, b",\"balance_cents\":")
+                    op = @sdk.mem_write_json_i64(op, o_limit, acc.balance_cents)
+                    op = @sdk.mem_write_raw(op, o_limit, b",\"risk_stub\":")
+                    op = @sdk.write_json_escaped_utf8_mem(op, s_ptr, s_len)
+                    let o_end = write_ok_suffix(op, o_limit, now_ms)
+                    let clear_len = if q_len > 64 { q_len } else { 64 }
+                    let mut z = out_base
+                    while z < out_base + clear_len {
+                      @sdk.mem_store8(z, 0)
+                      z = z + 1
+                    }
+                    @sdk.pin_overflow_arr(out_arr)
+                    ignore(def_lit.length())
+                    return (
+                      @sdk.STATUS_OK,
+                      @sdk.stage_pinned_overflow_slice(o_ptr, o_end - o_ptr),
                       false,
                     )
                   }
@@ -4551,7 +4631,12 @@ pub fn EnvState::step_to_mem(
                 } else {
                   is_valid_json_mem(s_ptr, s_len)
                 }
-                let fallback_str = if valid_json {
+                let esc_extra = if valid_json {
+                  0
+                } else {
+                  @sdk.scan_json_utf8_escapes_mem(s_ptr, s_len)
+                }
+                let fallback_str = if valid_json || esc_extra == 0 {
                   ""
                 } else {
                   @sdk.read_utf8(s_ptr, s_len)
@@ -4577,6 +4662,10 @@ pub fn EnvState::step_to_mem(
                 p = @sdk.mem_write_raw(p, limit, b",\"risk_stub\":")
                 if valid_json {
                   p = @sdk.mem_copy_clamped(p, limit, s_ptr, s_len)
+                } else if esc_extra == 0 {
+                  p = @sdk.mem_write_byte(p, limit, 34)
+                  p = @sdk.mem_copy_clamped(p, limit, s_ptr, s_len)
+                  p = @sdk.mem_write_byte(p, limit, 34)
                 } else {
                   p = @sdk.mem_write_json_str(p, limit, fallback_str)
                 }

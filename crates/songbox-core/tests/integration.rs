@@ -1390,3 +1390,173 @@ fn test_round8_40kb_http_stub_fast_reset_cow_eager_hashes_det_traj_and_single_qu
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round9_stub_memo_policy_non_json_40kb_nullable_mbti_lsp_notif_and_eager_pin() {
+    use songbox_core::host_bus::SemanticStubRegistry;
+
+    // 1. Raw HTTP stub memo cache accelerates repeated lookups without bypassing CapabilityPolicy.
+    let mut reg = SemanticStubRegistry::new();
+    reg.register(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        r#"{"flag":"memo_ok"}"#,
+    );
+    let reg_arc = std::sync::Arc::new(reg);
+    let allow_policy = std::sync::Arc::new(CapabilityPolicy::default());
+    let deny_policy = std::sync::Arc::new(CapabilityPolicy::deny_all());
+    let ctx_allow = songbox_core::HostCtx::new(1, 0, 1000, std::sync::Arc::clone(&reg_arc), allow_policy);
+    let ctx_deny = songbox_core::HostCtx::new(1, 0, 1000, reg_arc, deny_policy);
+    let req = r#"{"endpoint":"/risk/detail","query":{"account_id":"ACC-1001","tier":"gold"}}"#;
+    assert_eq!(
+        ctx_allow.http_call_arc(req).as_deref(),
+        Some(r#"{"flag":"memo_ok"}"#)
+    );
+    assert_eq!(
+        ctx_allow.http_call_arc(req).as_deref(),
+        Some(r#"{"flag":"memo_ok"}"#)
+    );
+    assert!(
+        ctx_deny.http_call_arc(req).is_none(),
+        "memoized HTTP stub must never bypass deny-all CapabilityPolicy"
+    );
+
+    // 2. 40 KiB non-JSON HTTP stub exercises staged_overflow_out + clear_overflow_arr_pin/out_pin.
+    let cache_dir = temp_cache_dir("round9");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    cfg.eager_state_hash = true;
+    let pool = SandboxPool::new(cfg).expect("create round9 pool");
+    let non_json_40k = format!("plain40k:{}", "z".repeat(40_000));
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        &non_json_40k,
+    );
+    let [e0] = pool.create_envs(1, 90, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let det = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(det.status, 0);
+    let det_val: serde_json::Value =
+        serde_json::from_str(&det.response_json).expect("non-JSON 40KB stub must be JSON-escaped");
+    assert_eq!(det_val["data"]["risk_stub"].as_str(), Some(non_json_40k.as_str()));
+    let audit = pool.read_memfs(e0, "/audit/ACC-1001.log").unwrap().unwrap();
+    assert!(audit.len() > 40_000);
+    let snap = pool.snapshot(e0).unwrap();
+    let (_logical, stored, _reused, is_cow) = pool.snapshot_stats(snap).unwrap();
+    assert!(!is_cow && stored < 56 * 1024, "expected <56KB stored, got {stored}");
+    // Second call with <32KB stub still releases any prior overflow pin cleanly.
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        r#"{"flag":"small"}"#,
+    );
+    let small_det = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(small_det.status, 0);
+    assert!(small_det.response_json.contains(r#""small""#));
+
+    // 3. Eager write_memfs preserves hot worker pinning when unshared and updates canonical hash.
+    let [e1] = pool.create_envs(1, 91, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e1,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let h_before = pool.state_hash_hex(e1).unwrap();
+    let hits_before = pool.telemetry_snapshot().worker_hot_hits;
+    assert!(pool.write_memfs(e1, "/tmp/r9.txt", b"pin").unwrap());
+    let h_after = pool.state_hash_hex(e1).unwrap();
+    assert_ne!(h_after, h_before);
+    pool.step_transactional(
+        e1,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        pool.telemetry_snapshot().worker_hot_hits > hits_before,
+        "expected eager write_memfs to keep worker hot-pinned"
+    );
+
+    // 4. schema_to_mbti handles nullable union types without double `?` or collapsing to `Json`.
+    let contract = schema_to_mbti(
+        "songbox/r9",
+        &[ToolContract {
+            name: "search".to_string(),
+            description: "Search".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "q": { "type": ["string", "null"] },
+                    "limit": { "type": ["integer", "null"] },
+                    "mixed": { "type": ["string", "integer", "null"] }
+                },
+                "required": ["q"]
+            }),
+            returns: Some("String".to_string()),
+        }],
+    );
+    assert!(contract.mbti.contains("q: String?"), "got: {}", contract.mbti);
+    assert!(contract.mbti.contains("limit: Int64?"), "got: {}", contract.mbti);
+    assert!(contract.mbti.contains("mixed: Json?"), "got: {}", contract.mbti);
+    assert!(!contract.mbti.contains("??"), "double optional in: {}", contract.mbti);
+
+    // 5. Multiline diagnostic message collapses to single line in compact_prompt.
+    let multiline = serde_json::json!({
+        "$message_type": "diagnostic",
+        "level": "error",
+        "error_code": 4000,
+        "loc": "1:1-1:5",
+        "message": "Syntax\n  error\tnear   token"
+    })
+    .to_string();
+    let diag = distill_moon_json_output(&multiline, "", &[], 1.0);
+    assert!(!diag.ok);
+    assert!(
+        !diag.compact_prompt.contains('\n') && !diag.compact_prompt.contains("  "),
+        "expected single-line prompt, got: {:?}",
+        diag.compact_prompt
+    );
+
+    // 6. MCP bridge suppresses LSP `$/` and unknown notifications without returning error objects.
+    let skill = SkillPackage::parse_skill_md(
+        "---\nname: r9\nversion: 0.1.0\ndescription: R9\ncapabilities:\n  - clock\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n",
+    )
+    .unwrap();
+    let batch_raw = skill.handle_mcp_rpc(
+        &pool,
+        e0,
+        r#"[{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}},{"jsonrpc":"2.0","method":"custom/event"},{"jsonrpc":"2.0","id":9,"method":"ping"}]"#,
+        None,
+    );
+    let batch: serde_json::Value = serde_json::from_str(&batch_raw).unwrap();
+    let arr = batch.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected only ping response, got {batch_raw}");
+    assert_eq!(arr[0]["id"], 9);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

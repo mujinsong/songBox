@@ -535,6 +535,67 @@ def test_round8_40kb_http_stub_fast_reset_cow_eager_hashes_and_det_trajectories(
     ]
 
 
+def test_round9_infinite_generator_step_batch_and_40kb_non_json_overflow(tmp_path):
+    import itertools
+
+    pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "r9_pool",
+        num_workers=2,
+        eager_state_hash=True,
+    )
+    ids = pool.create_envs(2, base_seed=77)
+    with pytest.raises(RuntimeError, match="lengths must match"):
+        pool.step_batch(
+            ids,
+            itertools.repeat('{"action":"lookup_customer","args":{"user_id":"USR-1001"}}'),
+        )
+
+    non_json = "plain40k:" + ("z" * 40_000)
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        non_json,
+    )
+    e0 = ids[0]
+    pool.step_transactional(
+        e0, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    det = pool.step_transactional(
+        e0, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}}
+    )
+    assert det.status == 0
+    assert det.response["data"]["risk_stub"] == non_json
+    audit = pool.read_memfs(e0, "/audit/ACC-1001.log")
+    assert audit is not None and len(audit) > 40_000
+    snap = pool.snapshot(e0)
+    _, stored, _, is_cow = pool.snapshot_stats(snap)
+    assert is_cow is False and stored < 56 * 1024
+
+    quoted_40k = 'plain "quoted"\n' + ("q" * 40_000)
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        quoted_40k,
+    )
+    det_q = pool.step_transactional(
+        e0,
+        {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}},
+        fuel_budget=5_000_000,
+    )
+    assert det_q.status == 0
+    assert det_q.response["data"]["risk_stub"] == quoted_40k
+    snap_q = pool.snapshot(e0)
+    _, stored_q, _, is_cow_q = pool.snapshot_stats(snap_q)
+    assert is_cow_q is False and stored_q < 56 * 1024
+
+    h_before = pool.state_hash(e0)
+    assert pool.write_memfs(e0, "/tmp/r9.txt", b"eager") is True
+    h_after = pool.state_hash(e0)
+    assert h_after != h_before
+
+
+
 
 
 

@@ -1,10 +1,14 @@
+use parking_lot::RwLock;
 use rand::RngCore;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
+const MAX_RAW_STUB_MEMO_ENTRIES: usize = 512;
+const MAX_RAW_STUB_MEMO_KEY_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityPolicy {
@@ -88,9 +92,28 @@ pub fn semantic_stub_key(endpoint: &str, query: &Value) -> String {
     )
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
 pub struct SemanticStubRegistry {
-    stubs: BTreeMap<String, Arc<str>>,
+    stubs: HashMap<String, Arc<str>>,
+    raw_memo: RwLock<HashMap<Box<str>, (Arc<str>, Option<Arc<str>>)>>,
+}
+
+impl Default for SemanticStubRegistry {
+    fn default() -> Self {
+        Self {
+            stubs: HashMap::new(),
+            raw_memo: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl Clone for SemanticStubRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            stubs: self.stubs.clone(),
+            raw_memo: RwLock::new(HashMap::new()),
+        }
+    }
 }
 
 impl SemanticStubRegistry {
@@ -103,6 +126,7 @@ impl SemanticStubRegistry {
             serde_json::from_str(query_json).unwrap_or_else(|_| Value::String(query_json.into()));
         let key = semantic_stub_key(endpoint, &query_val);
         self.stubs.insert(key, Arc::from(response_json));
+        self.raw_memo.write().clear();
     }
 
     pub fn lookup(&self, endpoint: &str, query: &Value) -> Option<&str> {
@@ -113,6 +137,25 @@ impl SemanticStubRegistry {
     pub fn lookup_arc(&self, endpoint: &str, query: &Value) -> Option<Arc<str>> {
         let key = semantic_stub_key(endpoint, query);
         self.stubs.get(&key).map(Arc::clone)
+    }
+
+    pub fn lookup_raw(&self, req_json: &str) -> Option<(Arc<str>, Option<Arc<str>>)> {
+        if req_json.len() > MAX_RAW_STUB_MEMO_KEY_BYTES {
+            return None;
+        }
+        self.raw_memo.read().get(req_json).cloned()
+    }
+
+    pub fn cache_raw(&self, req_json: &str, endpoint: &str, resp: Option<Arc<str>>) {
+        if req_json.len() > MAX_RAW_STUB_MEMO_KEY_BYTES {
+            return;
+        }
+        let mut memo = self.raw_memo.write();
+        if memo.len() >= MAX_RAW_STUB_MEMO_ENTRIES {
+            return;
+        }
+        memo.entry(Box::from(req_json))
+            .or_insert_with(|| (Arc::from(endpoint), resp));
     }
 
     pub fn len(&self) -> usize {
@@ -243,13 +286,21 @@ impl HostCtx {
     }
 
     pub fn http_call_arc(&self, req_json: &str) -> Option<Arc<str>> {
+        if let Some((endpoint, resp)) = self.http_stubs.lookup_raw(req_json) {
+            if !self.policy.is_http_allowed(&endpoint) {
+                return None;
+            }
+            return resp;
+        }
         let parsed: Value = serde_json::from_str(req_json).ok()?;
         let endpoint = parsed.get("endpoint")?.as_str()?;
+        let query = parsed.get("query").unwrap_or(&Value::Null);
+        let resp = self.http_stubs.lookup_arc(endpoint, query);
+        self.http_stubs.cache_raw(req_json, endpoint, resp.clone());
         if !self.policy.is_http_allowed(endpoint) {
             return None;
         }
-        let query = parsed.get("query").cloned().unwrap_or(Value::Null);
-        self.http_stubs.lookup_arc(endpoint, &query)
+        resp
     }
 
     pub fn emit_effect(&mut self, topic: String, payload_json: String) -> bool {

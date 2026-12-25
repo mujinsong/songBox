@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -100,6 +101,7 @@ class GRPOGroupRunner:
         parent_snap, branch_ids = self.branch_from_env(
             env_id, group_size, branch_seed_offset=branch_seed_offset
         )
+        completed = False
         try:
             active: List[int] = list(range(group_size))
             last_outcomes: List[Optional[StepOutcome]] = [None] * group_size
@@ -162,6 +164,7 @@ class GRPOGroupRunner:
             terminal_hashes = self.pool.state_hash_batch(branch_ids)
             unique_terminal_states = len(set(terminal_hashes))
 
+            completed = True
             return GRPOGroupResult(
                 parent_snapshot_id=parent_snap,
                 branch_ids=branch_ids,
@@ -176,7 +179,7 @@ class GRPOGroupRunner:
                 steps_saved_by_pruning=steps_saved_by_pruning,
             )
         finally:
-            if cleanup_branches:
+            if cleanup_branches or not completed:
                 self.pool.remove_envs(branch_ids)
                 self.pool.remove_snapshot(parent_snap)
 
@@ -205,6 +208,7 @@ class GRPOGroupRunner:
         root_ids: List[int] = []
         parent_snaps: List[int] = []
         all_branch_ids: List[int] = []
+        completed = False
         try:
             root_ids = self.pool.create_envs(
                 num_prompts, base_seed=base_seed, init_config=init_configs[0]
@@ -261,6 +265,12 @@ class GRPOGroupRunner:
                 bids = self.pool.fork_n(snap_id, group_size, branch_seed_offset=offset)
                 branch_matrix.append(bids)
                 all_branch_ids.extend(bids)
+
+            # Staging roots are no longer needed once parent snapshots are captured.
+            if root_ids:
+                staging_roots = root_ids
+                root_ids = []
+                self.pool.remove_envs(staging_roots)
 
             total_branches = num_prompts * group_size
             active: List[int] = list(range(total_branches))
@@ -343,11 +353,12 @@ class GRPOGroupRunner:
                     )
                 )
 
+            completed = True
             return results
         finally:
-            if cleanup_branches:
-                if root_ids:
-                    self.pool.remove_envs(root_ids)
+            if root_ids:
+                self.pool.remove_envs(root_ids)
+            if cleanup_branches or not completed:
                 if all_branch_ids:
                     self.pool.remove_envs(all_branch_ids)
                 for snap_id in parent_snaps:
@@ -359,10 +370,13 @@ def _extract_action_name(
 ) -> str:
     if isinstance(action, dict):
         return str(action.get("action", ""))
-    if terminal_actions is not None and not any(ta in action for ta in terminal_actions):
+    if (
+        terminal_actions is not None
+        and "\\u" not in action
+        and "\\U" not in action
+        and not any(ta in action for ta in terminal_actions)
+    ):
         return ""
-    import json
-
     try:
         obj = json.loads(action)
         return str(obj.get("action", "")) if isinstance(obj, dict) else ""

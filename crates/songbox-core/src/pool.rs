@@ -506,8 +506,7 @@ impl SandboxPool {
         } else {
             let pinned_ok = w.pinned_env_id == Some(env_id) && w.pinned_generation == gen;
             if pinned_ok || w.restore_triplet(env_id, gen, snap).is_ok() {
-                if let Ok(Some(canon)) = w.try_compute_canonical_and_repin(env_id, gen, snap) {
-                    let h = TripletSnapshot::compute_canonical_state_hash(&canon, &snap.host_ctx);
+                if let Ok(Some(h)) = w.try_compute_canonical_hash_and_repin(env_id, gen, snap) {
                     let _ = snap.canonical_state_hash.set(h);
                     hex_hash(&h)
                 } else {
@@ -567,10 +566,8 @@ impl SandboxPool {
                 self.config.eager_state_hash,
             );
             if self.config.eager_state_hash {
-                match w.try_compute_canonical_guest_state() {
-                    Ok(Some(canon)) => {
-                        let h =
-                            TripletSnapshot::compute_canonical_state_hash(&canon, &snap.host_ctx);
+                match w.try_compute_canonical_hash(&snap.host_ctx) {
+                    Ok(Some(h)) => {
                         let _ = snap.canonical_state_hash.set(h);
                     }
                     Ok(None) => {}
@@ -782,10 +779,8 @@ impl SandboxPool {
         w.pinned_env_id = Some(env_id);
         w.pinned_generation = next_gen;
         let state_hash_hex = if eager {
-            match w.try_compute_canonical_and_repin(env_id, next_gen, &env.state) {
-                Ok(Some(canon)) => {
-                    let h =
-                        TripletSnapshot::compute_canonical_state_hash(&canon, &env.state.host_ctx);
+            match w.try_compute_canonical_hash_and_repin(env_id, next_gen, &env.state) {
+                Ok(Some(h)) => {
                     let _ = env.state.canonical_state_hash.set(h);
                     hex_hash(&h)
                 }
@@ -1159,12 +1154,8 @@ impl SandboxPool {
             w.pinned_env_id = Some(env_id);
             w.pinned_generation = next_gen;
             if eager {
-                match w.try_compute_canonical_and_repin(env_id, next_gen, &env.state) {
-                    Ok(Some(canon)) => {
-                        let h = TripletSnapshot::compute_canonical_state_hash(
-                            &canon,
-                            &env.state.host_ctx,
-                        );
+                match w.try_compute_canonical_hash_and_repin(env_id, next_gen, &env.state) {
+                    Ok(Some(h)) => {
                         let _ = env.state.canonical_state_hash.set(h);
                         let mh = opt_hex_hash(env.state.raw_memory_hash.get());
                         (false, hex_hash(&h), mh)
@@ -1409,7 +1400,7 @@ impl SandboxPool {
         if let Some(h) = snap.canonical_state_hash.get() {
             return Ok(*h);
         }
-        let canon_bytes = {
+        let hash = {
             let lease = self.workers.acquire(env_id);
             let mut w = lease.worker();
             if w.pinned_env_id == Some(env_id) && w.pinned_generation == gen {
@@ -1419,8 +1410,8 @@ impl SandboxPool {
                 w.restore_triplet(env_id, gen, &snap)?;
             }
             self.sync_worker_stubs(&mut w);
-            match w.try_compute_canonical_and_repin(env_id, gen, &snap) {
-                Ok(Some(bytes)) => bytes,
+            match w.try_compute_canonical_hash_and_repin(env_id, gen, &snap) {
+                Ok(Some(h)) => h,
                 Ok(None) => {
                     return Err(SongBoxError::ProtocolError(
                         "guest_canonical_state returned invalid MMIO output".into(),
@@ -1433,7 +1424,6 @@ impl SandboxPool {
                 }
             }
         };
-        let hash = TripletSnapshot::compute_canonical_state_hash(&canon_bytes, &snap.host_ctx);
         let _ = snap.canonical_state_hash.set(hash);
         Ok(hash)
     }
@@ -1498,13 +1488,13 @@ impl SandboxPool {
                                     local.push(hex_hash(h));
                                     continue;
                                 }
-                                let canon_bytes = if w.pinned_env_id == Some(id)
+                                let hash = if w.pinned_env_id == Some(id)
                                     && w.pinned_generation == gen
                                 {
                                     self.sync_worker_stubs(&mut w);
                                     self.telemetry.record_worker_hit();
-                                    match w.try_compute_canonical_and_repin(id, gen, &snap) {
-                                        Ok(Some(bytes)) => bytes,
+                                    match w.try_compute_canonical_hash_and_repin(id, gen, &snap) {
+                                        Ok(Some(h)) => h,
                                         Ok(None) => {
                                             return Err(SongBoxError::ProtocolError(
                                                 "guest_canonical_state returned invalid MMIO output"
@@ -1521,8 +1511,8 @@ impl SandboxPool {
                                     self.telemetry.record_worker_miss();
                                     w.restore_triplet(id, gen, &snap)?;
                                     self.sync_worker_stubs(&mut w);
-                                    match w.try_compute_canonical_guest_state_for(&snap) {
-                                        Ok(Some(bytes)) => bytes,
+                                    match w.try_compute_canonical_hash_for(&snap) {
+                                        Ok(Some(h)) => h,
                                         Ok(None) => {
                                             return Err(SongBoxError::ProtocolError(
                                                 "guest_canonical_state returned invalid MMIO output"
@@ -1536,10 +1526,6 @@ impl SandboxPool {
                                         }
                                     }
                                 };
-                                let hash = TripletSnapshot::compute_canonical_state_hash(
-                                    &canon_bytes,
-                                    &snap.host_ctx,
-                                );
                                 let _ = snap.canonical_state_hash.set(hash);
                                 local.push(hex_hash(&hash));
                             }
@@ -1590,6 +1576,9 @@ impl SandboxPool {
             cached_hash.is_none(),
         )?;
         let state_hash_hex = if let Some(h) = cached_hash {
+            hex_hash(&h)
+        } else if let Some(h) = exec.canonical_state_hash {
+            let _ = snap.canonical_state_hash.set(h);
             hex_hash(&h)
         } else if let Some(ref canon) = exec.canonical_guest_json {
             let h = TripletSnapshot::compute_canonical_state_hash(canon, &snap.host_ctx);
@@ -1678,6 +1667,9 @@ impl SandboxPool {
                         };
                         let state_hash_hex = if let Some(h) = cached_hash {
                             hex_hash(&h)
+                        } else if let Some(h) = exec.canonical_state_hash {
+                            let _ = snap.canonical_state_hash.set(h);
+                            hex_hash(&h)
                         } else if let Some(ref canon) = exec.canonical_guest_json {
                             let h = TripletSnapshot::compute_canonical_state_hash(
                                 canon,
@@ -1731,22 +1723,49 @@ impl SandboxPool {
             let lease = self.workers.acquire(env_id);
             let mut w = lease.worker();
             let mut env = env_arc.lock();
-            let mut host_ctx = env.state.host_ctx.clone();
-            let ok = host_ctx.fs_write(path.to_string(), data.to_vec());
+            let prev_gen = env.generation;
+            let was_pinned = w.pinned_env_id == Some(env_id) && w.pinned_generation == prev_gen;
+            let ok = if let Some(snap_mut) = Arc::get_mut(&mut env.state) {
+                let ok = snap_mut.host_ctx.fs_write(path.to_string(), data.to_vec());
+                if ok {
+                    let _ = snap_mut.canonical_state_hash.take();
+                    let _ = snap_mut.raw_memory_hash.take();
+                }
+                ok
+            } else {
+                let mut host_ctx = env.state.host_ctx.clone();
+                let ok = host_ctx.fs_write(path.to_string(), data.to_vec());
+                if ok {
+                    env.state = Arc::new(env.state.clone_with_host_ctx(host_ctx));
+                }
+                ok
+            };
             if ok {
-                let next = env.state.clone_with_host_ctx(host_ctx);
-                env.state = Arc::new(next);
-                env.generation = env.generation.wrapping_add(1);
+                env.generation = prev_gen.wrapping_add(1);
+                if was_pinned {
+                    w.sync_pinned_host_ctx(env.generation, &env.state.host_ctx);
+                }
                 let _ = self.ensure_eager_hashes(&mut w, env_id, env.generation, &env.state);
             }
             return Ok(ok);
         }
         let mut env = env_arc.lock();
-        let mut host_ctx = env.state.host_ctx.clone();
-        let ok = host_ctx.fs_write(path.to_string(), data.to_vec());
+        let ok = if let Some(snap_mut) = Arc::get_mut(&mut env.state) {
+            let ok = snap_mut.host_ctx.fs_write(path.to_string(), data.to_vec());
+            if ok {
+                let _ = snap_mut.canonical_state_hash.take();
+                let _ = snap_mut.raw_memory_hash.take();
+            }
+            ok
+        } else {
+            let mut host_ctx = env.state.host_ctx.clone();
+            let ok = host_ctx.fs_write(path.to_string(), data.to_vec());
+            if ok {
+                env.state = Arc::new(env.state.clone_with_host_ctx(host_ctx));
+            }
+            ok
+        };
         if ok {
-            let next = env.state.clone_with_host_ctx(host_ctx);
-            env.state = Arc::new(next);
             env.generation = env.generation.wrapping_add(1);
         }
         Ok(ok)
@@ -1765,11 +1784,23 @@ impl SandboxPool {
             if env.state.host_ctx.outbox.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut host_ctx = env.state.host_ctx.clone();
-            let events = host_ctx.drain_outbox();
-            let next = env.state.clone_with_host_ctx(host_ctx);
-            env.state = Arc::new(next);
-            env.generation = env.generation.wrapping_add(1);
+            let prev_gen = env.generation;
+            let was_pinned = w.pinned_env_id == Some(env_id) && w.pinned_generation == prev_gen;
+            let events = if let Some(snap_mut) = Arc::get_mut(&mut env.state) {
+                let ev = snap_mut.host_ctx.drain_outbox();
+                let _ = snap_mut.canonical_state_hash.take();
+                let _ = snap_mut.raw_memory_hash.take();
+                ev
+            } else {
+                let mut host_ctx = env.state.host_ctx.clone();
+                let ev = host_ctx.drain_outbox();
+                env.state = Arc::new(env.state.clone_with_host_ctx(host_ctx));
+                ev
+            };
+            env.generation = prev_gen.wrapping_add(1);
+            if was_pinned {
+                w.sync_pinned_host_ctx(env.generation, &env.state.host_ctx);
+            }
             let _ = self.ensure_eager_hashes(&mut w, env_id, env.generation, &env.state);
             return Ok(events);
         }
@@ -1777,10 +1808,17 @@ impl SandboxPool {
         if env.state.host_ctx.outbox.is_empty() {
             return Ok(Vec::new());
         }
-        let mut host_ctx = env.state.host_ctx.clone();
-        let events = host_ctx.drain_outbox();
-        let next = env.state.clone_with_host_ctx(host_ctx);
-        env.state = Arc::new(next);
+        let events = if let Some(snap_mut) = Arc::get_mut(&mut env.state) {
+            let ev = snap_mut.host_ctx.drain_outbox();
+            let _ = snap_mut.canonical_state_hash.take();
+            let _ = snap_mut.raw_memory_hash.take();
+            ev
+        } else {
+            let mut host_ctx = env.state.host_ctx.clone();
+            let ev = host_ctx.drain_outbox();
+            env.state = Arc::new(env.state.clone_with_host_ctx(host_ctx));
+            ev
+        };
         env.generation = env.generation.wrapping_add(1);
         Ok(events)
     }
@@ -1981,9 +2019,8 @@ impl SandboxPool {
             let mut w = lease.worker();
             w.restore_triplet(0, 0, &snap)?;
             self.sync_worker_stubs(&mut w);
-            match w.try_compute_canonical_guest_state_for(&snap) {
-                Ok(Some(canon)) => {
-                    let h = TripletSnapshot::compute_canonical_state_hash(&canon, &snap.host_ctx);
+            match w.try_compute_canonical_hash_for(&snap) {
+                Ok(Some(h)) => {
                     let _ = snap.canonical_state_hash.set(h);
                 }
                 Ok(None) => {

@@ -502,3 +502,46 @@ def test_round7_codemode_fuel_validation_and_pkg_distill(tmp_path):
     assert "note" in tools[1]["inputSchema"]["properties"]
 
 
+def test_round9_nullable_mbti_and_lsp_notifications(tmp_path):
+    contract = CodeModeEngine.schema_to_mbti(
+        "songbox/r9",
+        [
+            {
+                "name": "search",
+                "description": "Search",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "q": {"type": ["string", "null"]},
+                        "limit": {"type": ["integer", "null"]},
+                    },
+                    "required": ["q"],
+                },
+                "returns": "String",
+            }
+        ],
+    )
+    assert "q: String?" in contract["mbti"]
+    assert "limit: Int64?" in contract["mbti"]
+    assert "??" not in contract["mbti"]
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r9_mcp", num_workers=2)
+    [env_id] = pool.create_envs(1, base_seed=3)
+    skill_dir = tmp_path / "r9_skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        '---\nname: r9\nversion: 0.1.0\ndescription: R9\ncapabilities:\n  - clock\n---\n\n## Tools\n- `lookup_customer`: `{"user_id": string}` — Lookup\n',
+        encoding="utf-8",
+    )
+    server = McpSandboxServer(pool, skill_dir, env_id)
+    batch = server.handle_request(
+        [
+            {"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 1}},
+            {"jsonrpc": "2.0", "method": "custom/event"},
+            {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+        ]
+    )
+    assert len(batch) == 1 and batch[0]["id"] == 5
+
+
+

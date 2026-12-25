@@ -654,4 +654,60 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || d4021.OK || !strings.Contains(d4021.CompactPrompt, "get_account") {
 		t.Fatalf("expected E4021 suggestion get_account, got %+v err=%v", d4021, err)
 	}
+
+	// Round 9: Go Step, Telemetry, Metrics, ExportTrajectoriesJSONL, nullable SchemaToMBTI, LSP notifications, and 40KB non-JSON stub.
+	nonJSON40k := "go_plain40k:" + strings.Repeat("z", 40000)
+	if err := bigPool.RegisterHTTPStub("/risk/detail", `{"tier":"gold","account_id":"ACC-1001"}`, nonJSON40k); err != nil {
+		t.Fatalf("RegisterHTTPStub non-JSON 40k failed: %v", err)
+	}
+	stepRes, err := bigPool.Step(bigEnvs[0], `{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}`, 0)
+	if err != nil || stepRes.Status != 0 {
+		t.Fatalf("Go Step 40k non-JSON failed: status=%d err=%v", stepRes.Status, err)
+	}
+	var parsedNonJSON map[string]any
+	if err := json.Unmarshal([]byte(stepRes.ResponseJSON), &parsedNonJSON); err != nil {
+		t.Fatalf("40KB non-JSON stub response is not valid JSON: %v", err)
+	}
+	if got := parsedNonJSON["data"].(map[string]any)["risk_stub"]; got != nonJSON40k {
+		t.Fatalf("non-JSON 40KB risk_stub mismatch len=%d", len(fmtString(got)))
+	}
+	tel, err := bigPool.Telemetry()
+	if err != nil || tel.TotalSteps < 3 || tel.RecordedTrajectories == 0 {
+		t.Fatalf("unexpected Telemetry: %+v err=%v", tel, err)
+	}
+	met, err := bigPool.Metrics()
+	if err != nil || met.LiveEnvs == 0 || met.Telemetry.TotalSteps != tel.TotalSteps {
+		t.Fatalf("unexpected Metrics: %+v err=%v", met, err)
+	}
+	jsonlPath := filepath.Join(t.TempDir(), "trajs.jsonl")
+	written, err := bigPool.ExportTrajectoriesJSONL(jsonlPath)
+	if err != nil || written != int64(tel.RecordedTrajectories) {
+		t.Fatalf("ExportTrajectoriesJSONL got written=%d want=%d err=%v", written, tel.RecordedTrajectories, err)
+	}
+	rawJSONL, err := os.ReadFile(jsonlPath)
+	if err != nil || len(rawJSONL) == 0 {
+		t.Fatalf("expected non-empty JSONL file, err=%v", err)
+	}
+	nullContract, err := SchemaToMBTI("songbox/r9", `[{"name":"search","description":"Search","input_schema":{"type":"object","properties":{"q":{"type":["string","null"]},"limit":{"type":["integer","null"]}},"required":["q"]},"returns":"String"}]`)
+	if err != nil || !strings.Contains(nullContract.MBTI, "q: String?") || !strings.Contains(nullContract.MBTI, "limit: Int64?") || strings.Contains(nullContract.MBTI, "??") {
+		t.Fatalf("unexpected nullable MBTI contract: %+v err=%v", nullContract, err)
+	}
+	lspBatchRaw, err := iPool.HandleMCPRPC(
+		inlineDir,
+		zEnvs[0],
+		`[{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}},{"jsonrpc":"2.0","method":"custom/event"},{"jsonrpc":"2.0","id":19,"method":"ping"}]`,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("HandleMCPRPC round9 LSP batch failed: %v", err)
+	}
+	var lspBatch []map[string]any
+	if err := json.Unmarshal([]byte(lspBatchRaw), &lspBatch); err != nil || len(lspBatch) != 1 || int(lspBatch[0]["id"].(float64)) != 19 {
+		t.Fatalf("expected only ping response id=19, got %s err=%v", lspBatchRaw, err)
+	}
+}
+
+func fmtString(v any) string {
+	s, _ := v.(string)
+	return s
 }

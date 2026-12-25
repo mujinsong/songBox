@@ -329,7 +329,7 @@ impl SkillPackage {
                 "id": id,
                 "result": {},
             }),
-            m if m.starts_with("notifications/") || m == "initialized" => {
+            m if m.starts_with("notifications/") || m.starts_with("$/") || m == "initialized" => {
                 if !has_id {
                     if is_batch {
                         return None;
@@ -435,11 +435,19 @@ impl SkillPackage {
                     }),
                 }
             }
-            other => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {other}") }
-            }),
+            other => {
+                if !has_id {
+                    if is_batch {
+                        return None;
+                    }
+                    return Some(json!({ "jsonrpc": "2.0", "result": { "ack": true } }));
+                }
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Method not found: {other}") }
+                })
+            }
         };
         if is_batch && !has_id {
             None

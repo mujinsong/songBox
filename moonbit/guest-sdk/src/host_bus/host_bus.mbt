@@ -239,6 +239,9 @@ pub fn http_call_mem(
     (base, p - base)
   } else {
     let cap_req = query_len + endpoint.length() * 6 + 64
+    if cap_req <= 0 {
+      return (-1, -1)
+    }
     req_arr = FixedArray::make(cap_req, b'\x00')
     let rbase = @sdk.fixed_bytes_ptr(req_arr)
     let rlimit = rbase + cap_req

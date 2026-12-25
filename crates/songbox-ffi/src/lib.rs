@@ -407,6 +407,43 @@ pub unsafe extern "C" fn songbox_step_batch_same_action(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_step(
+    pool: *mut SongBoxPool,
+    env_id: u64,
+    action_json: *const c_char,
+    fuel_budget: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let action = read_c_str(action_json, "action_json")?;
+        let fuel = if fuel_budget == 0 {
+            None
+        } else {
+            Some(fuel_budget)
+        };
+        let out = (*pool)
+            .0
+            .step(env_id, action, fuel, None)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_step");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_step_transactional(
     pool: *mut SongBoxPool,
     env_id: u64,
@@ -747,6 +784,59 @@ pub unsafe extern "C" fn songbox_drain_trajectories(pool: *mut SongBoxPool) -> *
         }
         Err(_) => {
             set_last_error("panic in songbox_drain_trajectories");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_export_trajectories_jsonl(
+    pool: *mut SongBoxPool,
+    path: *const c_char,
+) -> i64 {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let p = read_c_str(path, "path")?;
+        (*pool)
+            .0
+            .export_trajectories_jsonl(p)
+            .map(|n| n as i64)
+            .map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_export_trajectories_jsonl");
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_telemetry_snapshot(pool: *mut SongBoxPool) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let snap = (*pool).0.telemetry_snapshot();
+        serde_json::to_string(&snap).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_telemetry_snapshot");
             std::ptr::null_mut()
         }
     }

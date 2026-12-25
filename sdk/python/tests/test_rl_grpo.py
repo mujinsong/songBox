@@ -551,3 +551,51 @@ def test_round8_heterogeneous_batch_groups_partial_reset_parity(tmp_path):
     assert pool.pool_metrics()["live_envs"] == 0
     assert pool.pool_metrics()["stored_snapshots"] == 0
 
+
+def test_round9_batch_groups_reclaims_roots_and_escaped_terminal_action(tmp_path):
+    import pytest
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "cache_r9_rl", num_workers=2)
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+    groups = runner.rollout_batch_groups(
+        [{"scenario": "false_positive_refund"}, {"scenario": "high_risk_aml"}],
+        group_size=2,
+        policy_fn=lambda _p, _b, _t, _o: None,
+        max_turns=2,
+        cleanup_branches=False,
+    )
+    assert len(groups) == 2
+    assert pool.pool_metrics()["live_envs"] == 4
+    assert pool.pool_metrics()["stored_snapshots"] == 2
+    for g in groups:
+        runner.cleanup_group(g)
+    assert pool.pool_metrics()["live_envs"] == 0
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+
+    [root] = pool.create_envs(1, base_seed=99)
+    with pytest.raises(RuntimeError, match="boom"):
+        runner.rollout_group(
+            root,
+            3,
+            lambda _i, _t, _o: (_ for _ in ()).throw(RuntimeError("boom")),
+            max_turns=2,
+            cleanup_branches=False,
+        )
+    assert pool.pool_metrics()["live_envs"] == 1
+    assert pool.pool_metrics()["stored_snapshots"] == 0
+    pool.remove_env(root)
+
+    with VectorSandboxEnv(pool, num_envs=1, base_seed=5, max_turns=6) as vec:
+        vec.reset()
+        vec.step(['{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}'])
+        vec.step(['{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}'])
+        vec.step(['{"action":"unfreeze_account","args":{"account_id":"ACC-1001"}}'])
+        _, _, term, trunc, info = vec.step(
+            [
+                '{"action":"submit_\\u0072esolution","args":{"account_id":"ACC-1001","claimed_unfrozen":true,"claimed_refund_cents":0,"claimed_escalated":false,"summary":"ok"}}'
+            ]
+        )
+        assert term == [True] and trunc == [False]
+        assert 0 in info["eval_outcomes"]
+
+

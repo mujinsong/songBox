@@ -563,13 +563,12 @@ impl MemorySnapshot {
         match self {
             Self::SmallCowChunks { chunks, .. } => {
                 loaded_page_stamps.clear();
-                loaded_small_stamps.clear();
-                loaded_small_stamps.reserve(chunks.len());
+                loaded_small_stamps.resize(chunks.len(), 0);
                 let zero_chunks = (zero_prefix_bytes / SMALL_CHUNK_SIZE).min(chunks.len());
                 for (i, chunk) in chunks.iter().enumerate() {
                     let start = i * SMALL_CHUNK_SIZE;
                     if start + SMALL_CHUNK_SIZE > dst.len() {
-                        loaded_small_stamps.push(0);
+                        loaded_small_stamps[i] = 0;
                         continue;
                     }
                     let slice = &mut dst[start..start + SMALL_CHUNK_SIZE];
@@ -577,34 +576,36 @@ impl MemorySnapshot {
                         if !is_all_zero(slice) {
                             slice.fill(0);
                         }
-                        loaded_small_stamps.push(ZERO_STAMP_SENTINEL);
+                        loaded_small_stamps[i] = ZERO_STAMP_SENTINEL;
                     } else {
-                        match chunk {
-                            None => loaded_small_stamps.push(if is_all_zero(slice) {
-                                ZERO_STAMP_SENTINEL
-                            } else {
-                                0
-                            }),
+                        loaded_small_stamps[i] = match chunk {
+                            None => {
+                                if is_all_zero(slice) {
+                                    ZERO_STAMP_SENTINEL
+                                } else {
+                                    0
+                                }
+                            }
                             Some(arc) => {
-                                loaded_small_stamps.push(if slice == arc.data.as_slice() {
+                                // Unshared chunks cannot match any other env's stamp; skip memcmp.
+                                if Arc::strong_count(arc) > 1 && slice == arc.data.as_slice() {
                                     arc.stamp
                                 } else {
                                     0
-                                });
+                                }
                             }
-                        }
+                        };
                     }
                 }
             }
             Self::LargeCowPages { pages, .. } => {
                 loaded_small_stamps.clear();
-                loaded_page_stamps.clear();
-                loaded_page_stamps.reserve(pages.len());
+                loaded_page_stamps.resize(pages.len(), 0);
                 let zero_pages = (zero_prefix_bytes / WASM_PAGE_SIZE).min(pages.len());
                 for (i, page) in pages.iter().enumerate() {
                     let start = i * WASM_PAGE_SIZE;
                     if start + WASM_PAGE_SIZE > dst.len() {
-                        loaded_page_stamps.push(0);
+                        loaded_page_stamps[i] = 0;
                         continue;
                     }
                     let slice = &mut dst[start..start + WASM_PAGE_SIZE];
@@ -612,22 +613,25 @@ impl MemorySnapshot {
                         if !is_all_zero(slice) {
                             slice.fill(0);
                         }
-                        loaded_page_stamps.push(ZERO_STAMP_SENTINEL);
+                        loaded_page_stamps[i] = ZERO_STAMP_SENTINEL;
                     } else {
-                        match page {
-                            None => loaded_page_stamps.push(if is_all_zero(slice) {
-                                ZERO_STAMP_SENTINEL
-                            } else {
-                                0
-                            }),
+                        loaded_page_stamps[i] = match page {
+                            None => {
+                                if is_all_zero(slice) {
+                                    ZERO_STAMP_SENTINEL
+                                } else {
+                                    0
+                                }
+                            }
                             Some(arc) => {
-                                loaded_page_stamps.push(if slice == arc.data.as_slice() {
+                                // Unshared pages cannot match any other env's stamp; skip memcmp.
+                                if Arc::strong_count(arc) > 1 && slice == arc.data.as_slice() {
                                     arc.stamp
                                 } else {
                                     0
-                                });
+                                }
                             }
-                        }
+                        };
                     }
                 }
             }

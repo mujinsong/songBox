@@ -53,6 +53,7 @@ pub fn commit_mmio_output(
   match staged_overflow_slice.val {
     Some((ptr, len)) => {
       staged_overflow_slice.val = None
+      clear_overflow_out_pin()
       let mut p = OUT_BUF_BASE
       let end = OUT_BUF_BASE + OUT_BUF_CAP
       while p < end {
@@ -73,10 +74,12 @@ pub fn commit_mmio_output(
   match staged_overflow_out.val {
     Some(bytes) => {
       staged_overflow_out.val = None
+      clear_overflow_arr_pin()
       return commit_overflow_bytes(status, bytes, prune_branch=prune_branch)
     }
     None => ()
   }
+  clear_overflow_pins()
   let n = if out_len < 0 {
     0
   } else if out_len > OUT_BUF_CAP {
@@ -107,13 +110,17 @@ let staged_overflow_out : Ref[Bytes?] = Ref(None)
 let staged_overflow_slice : Ref[(Int32, Int32)?] = Ref(None)
 
 ///|
-fn clear_overflow_pins() -> Unit {
+fn clear_overflow_arr_pin() -> Unit {
   let arr = overflow_arr_pin.val
   if arr.length() > 0 {
     mem_fill(fixed_bytes_ptr(arr), 0, arr.length())
     ignore(arr.length())
     overflow_arr_pin.val = []
   }
+}
+
+///|
+fn clear_overflow_out_pin() -> Unit {
   let b = overflow_out_pin.val
   if b.length() > 0 {
     let bptr = bytes_raw_ptr(b)
@@ -123,12 +130,23 @@ fn clear_overflow_pins() -> Unit {
     ignore(b.length())
     overflow_out_pin.val = b""
   }
+}
+
+///|
+fn clear_overflow_pins() -> Unit {
+  clear_overflow_arr_pin()
+  clear_overflow_out_pin()
   staged_overflow_out.val = None
   staged_overflow_slice.val = None
 }
 
 ///|
 pub fn pin_overflow_arr(arr : FixedArray[Byte]) -> Unit {
+  let prev = overflow_arr_pin.val
+  if prev.length() > 0 && fixed_bytes_ptr(prev) != fixed_bytes_ptr(arr) {
+    clear_overflow_arr_pin()
+  }
+  ignore(prev.length())
   overflow_arr_pin.val = arr
 }
 
@@ -160,6 +178,11 @@ pub fn commit_overflow_bytes(
     mem_store32(p, 0)
     p = p + 4
   }
+  let prev = overflow_out_pin.val
+  if prev.length() > 0 && bytes_raw_ptr(prev) != bytes_raw_ptr(bytes) {
+    clear_overflow_out_pin()
+  }
+  ignore(prev.length())
   overflow_out_pin.val = bytes
   mem_store32(HDR_MAGIC, MMIO_MAGIC)
   mem_store32(HDR_VERSION, MMIO_VERSION)

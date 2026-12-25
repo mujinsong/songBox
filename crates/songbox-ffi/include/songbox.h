@@ -35,6 +35,9 @@ char* songbox_step_batch(SongBoxPool* pool, const char* env_ids_json, const char
 /* Executes a vectorized parallel broadcast step using raw uint64_t env IDs with zero JSON array marshaling. */
 char* songbox_step_batch_same_action(SongBoxPool* pool, const uint64_t* env_ids, size_t count, const char* action_json, int32_t transactional, uint64_t fuel_budget);
 
+/* Executes a single non-transactional step; returns StepOutcome JSON. */
+char* songbox_step(SongBoxPool* pool, uint64_t env_id, const char* action_json, uint64_t fuel_budget);
+
 /* Executes a single transactional step (auto-rollback on trap); returns StepOutcome JSON. */
 char* songbox_step_transactional(SongBoxPool* pool, uint64_t env_id, const char* action_json, uint64_t fuel_budget);
 
@@ -67,6 +70,12 @@ char* songbox_drain_outbox(SongBoxPool* pool, uint64_t env_id);
 
 /* Drains recorded trajectory ring buffer entries as JSON array. */
 char* songbox_drain_trajectories(SongBoxPool* pool);
+
+/* Exports buffered trajectory records as JSONL to path; returns count written (>= 0), or -1 on error. */
+int64_t songbox_export_trajectories_jsonl(SongBoxPool* pool, const char* path);
+
+/* Returns TelemetrySnapshot JSON counters. */
+char* songbox_telemetry_snapshot(SongBoxPool* pool);
 
 /* Computes BLAKE3 canonical state hashes for a batch of env IDs in parallel; returns JSON array. */
 char* songbox_state_hash_batch(SongBoxPool* pool, const char* env_ids_json);

@@ -418,16 +418,27 @@ impl PySandboxPool {
         };
 
         if let Ok(py_list) = actions.downcast::<PyList>() {
+            if py_list.len() != env_ids.len() {
+                return Err(py_err("env_ids and actions lengths must match"));
+            }
             for item in py_list.iter() {
                 push_item(item)?;
             }
         } else if let Ok(py_tuple) = actions.downcast::<PyTuple>() {
+            if py_tuple.len() != env_ids.len() {
+                return Err(py_err("env_ids and actions lengths must match"));
+            }
             for item in py_tuple.iter() {
                 push_item(item)?;
             }
         } else {
+            let mut seen = 0usize;
             for item in actions.try_iter()? {
+                if seen >= env_ids.len() {
+                    return Err(py_err("env_ids and actions lengths must match"));
+                }
                 push_item(item?)?;
+                seen += 1;
             }
         }
 

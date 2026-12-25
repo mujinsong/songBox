@@ -152,6 +152,37 @@ type TrajectoryRecord struct {
 	NextStateHash string  `json:"next_state_hash"`
 }
 
+// TelemetrySnapshot mirrors the runtime atomic telemetry counters.
+type TelemetrySnapshot struct {
+	TotalSteps              uint64 `json:"total_steps"`
+	TotalBatchCalls         uint64 `json:"total_batch_calls"`
+	TotalSnapshots          uint64 `json:"total_snapshots"`
+	TotalForks              uint64 `json:"total_forks"`
+	TotalRollbacks          uint64 `json:"total_rollbacks"`
+	TotalVerifications      uint64 `json:"total_verifications"`
+	TotalTraps              uint64 `json:"total_traps"`
+	TotalCompliancePruned   uint64 `json:"total_compliance_pruned"`
+	TotalFuelConsumed       uint64 `json:"total_fuel_consumed"`
+	MaxMemoryWatermarkBytes uint64 `json:"max_memory_watermark_bytes"`
+	WorkerHotHits           uint64 `json:"worker_hot_hits"`
+	WorkerHotMisses         uint64 `json:"worker_hot_misses"`
+	RecordedTrajectories    int    `json:"recorded_trajectories"`
+}
+
+// PoolMetrics reports live environment/snapshot counts, artifact metadata, and telemetry.
+type PoolMetrics struct {
+	LiveEnvs                 int               `json:"live_envs"`
+	StoredSnapshots          int               `json:"stored_snapshots"`
+	WorkerSlots              int               `json:"worker_slots"`
+	WasmBytesLen             int               `json:"wasm_bytes_len"`
+	CwasmBytesLen            int               `json:"cwasm_bytes_len"`
+	CwasmCacheHit            bool              `json:"cwasm_cache_hit"`
+	ExportedMutGlobals       int               `json:"exported_mut_globals"`
+	SnapshotStoredBytesTotal int               `json:"snapshot_stored_bytes_total"`
+	CowSnapshotsCount        int               `json:"cow_snapshots_count"`
+	Telemetry                TelemetrySnapshot `json:"telemetry"`
+}
+
 // Pool wraps a native Rust + Wasmtime SandboxPool handle.
 type Pool struct {
 	ptr *C.SongBoxPool
@@ -344,6 +375,26 @@ func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transacti
 	var out []StepOutcome
 	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// Step runs a single non-transactional step against envID.
+func (p *Pool) Step(envID uint64, actionJSON string, fuelBudget uint64) (StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return StepOutcome{}, err
+	}
+	cAct := C.CString(actionJSON)
+	defer C.free(unsafe.Pointer(cAct))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_step(p.ptr, C.uint64_t(envID), cAct, C.uint64_t(fuelBudget))
+	if raw == nil {
+		return StepOutcome{}, lastError()
+	}
+	var out StepOutcome
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return StepOutcome{}, err
 	}
 	return out, nil
 }
@@ -549,6 +600,53 @@ func (p *Pool) DrainTrajectories() ([]TrajectoryRecord, error) {
 	var out []TrajectoryRecord
 	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// ExportTrajectoriesJSONL writes all buffered trajectory records as JSONL to path.
+func (p *Pool) ExportTrajectoriesJSONL(path string) (int64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	n := int64(C.songbox_export_trajectories_jsonl(p.ptr, cPath))
+	if n < 0 {
+		return 0, lastError()
+	}
+	return n, nil
+}
+
+// Telemetry returns a typed snapshot of pool telemetry counters.
+func (p *Pool) Telemetry() (TelemetrySnapshot, error) {
+	if err := p.checkOpen(); err != nil {
+		return TelemetrySnapshot{}, err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_telemetry_snapshot(p.ptr)
+	if raw == nil {
+		return TelemetrySnapshot{}, lastError()
+	}
+	var out TelemetrySnapshot
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return TelemetrySnapshot{}, err
+	}
+	return out, nil
+}
+
+// Metrics returns typed pool and OpenTelemetry metrics.
+func (p *Pool) Metrics() (PoolMetrics, error) {
+	raw, err := p.MetricsJSON()
+	if err != nil {
+		return PoolMetrics{}, err
+	}
+	var out PoolMetrics
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return PoolMetrics{}, err
 	}
 	return out, nil
 }

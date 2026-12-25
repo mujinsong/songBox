@@ -60,7 +60,9 @@ struct WarmJitSlot {
 struct CachedJitSkill {
     module: Module,
     exported_mut_globals: Vec<String>,
-    initial_mem: Vec<u8>,
+    can_fast_reset: bool,
+    initial_nonzero_start: usize,
+    initial_nonzero: Vec<u8>,
     warm_slots: Mutex<Vec<WarmJitSlot>>,
 }
 
@@ -113,12 +115,106 @@ fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_dir: &Path) 
     result
 }
 
-fn trim_trailing_zeros(bytes: &[u8]) -> Vec<u8> {
+fn trim_zero_margins(bytes: &[u8]) -> (usize, Vec<u8>) {
+    let mut start = 0usize;
+    while start < bytes.len() && bytes[start] == 0 {
+        start += 1;
+    }
     let mut end = bytes.len();
-    while end > 0 && bytes[end - 1] == 0 {
+    while end > start && bytes[end - 1] == 0 {
         end -= 1;
     }
-    bytes[..end].to_vec()
+    (start, bytes[start..end].to_vec())
+}
+
+#[inline]
+fn restore_range_if_dirty(dst: &mut [u8], src: &[u8]) {
+    if dst != src {
+        dst.copy_from_slice(src);
+    }
+}
+
+#[inline]
+fn zero_dirty_chunks(slice: &mut [u8]) {
+    for chunk in slice.chunks_mut(4096) {
+        if !crate::snapshot::is_all_zero(chunk) {
+            chunk.fill(0);
+        }
+    }
+}
+
+fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
+    let src_dir = workspace_dir.join("src");
+    if !src_dir.is_dir() {
+        return;
+    }
+    let mut files = Vec::new();
+    collect_workspace_files(&src_dir, workspace_dir, &mut files);
+    files.sort();
+    for path in files {
+        if path.extension().and_then(|e| e.to_str()) != Some("mbt") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut in_struct = false;
+        let mut brace_depth = 0usize;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("//") || t.is_empty() {
+                continue;
+            }
+            if !in_struct {
+                for pfx in [
+                    "pub fn ",
+                    "pub(all) fn ",
+                    "pub struct ",
+                    "pub(all) struct ",
+                    "pub enum ",
+                    "pub(all) enum ",
+                ] {
+                    if let Some(rest) = t.strip_prefix(pfx) {
+                        let ident: String = rest
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        if !ident.is_empty() && !out.contains(&ident) {
+                            out.push(ident);
+                        }
+                        if pfx.contains("struct") && t.contains('{') && !t.contains('}') {
+                            in_struct = true;
+                            brace_depth = t.matches('{').count() - t.matches('}').count();
+                        }
+                        break;
+                    }
+                }
+            } else {
+                if let Some((lhs, _)) = t.split_once(':') {
+                    let field = lhs
+                        .trim()
+                        .strip_prefix("mut ")
+                        .unwrap_or(lhs.trim())
+                        .strip_prefix("pub ")
+                        .unwrap_or(lhs.trim())
+                        .trim();
+                    if !field.is_empty()
+                        && field
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        && !out.iter().any(|s| s == field)
+                    {
+                        out.push(field.to_string());
+                    }
+                }
+                brace_depth = brace_depth.saturating_add(t.matches('{').count());
+                brace_depth = brace_depth.saturating_sub(t.matches('}').count());
+                if brace_depth == 0 {
+                    in_struct = false;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,9 +385,13 @@ pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContra
                 if k_ident != *k {
                     known_symbols.push(k_ident.clone());
                 }
-                let ty = json_type_to_mbt(v.get("type").and_then(Value::as_str));
+                let (ty, is_nullable) = json_schema_type_to_mbt(v.get("type"));
                 let is_req = required.contains(&k.as_str());
-                let mbt_ty = if is_req { ty.to_string() } else { format!("{ty}?") };
+                let mbt_ty = if is_req && !is_nullable {
+                    ty.to_string()
+                } else {
+                    format!("{ty}?")
+                };
                 sig_params.push(format!("{k_ident}: {mbt_ty}"));
                 stub_params.push(format!("{k_ident} : {mbt_ty}"));
             }
@@ -330,6 +430,36 @@ pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContra
         raw_schema_chars,
         mbti_chars,
         compression_ratio,
+    }
+}
+
+fn json_schema_type_to_mbt(ty_val: Option<&Value>) -> (&'static str, bool) {
+    match ty_val {
+        Some(Value::String(s)) => (json_type_to_mbt(Some(s.as_str())), false),
+        Some(Value::Array(items)) => {
+            let mut is_nullable = false;
+            let mut non_null: Option<&str> = None;
+            let mut extra_non_null = false;
+            for item in items {
+                match item.as_str() {
+                    Some("null") => is_nullable = true,
+                    Some(other) => {
+                        if non_null.is_none() {
+                            non_null = Some(other);
+                        } else if non_null != Some(other) {
+                            extra_non_null = true;
+                        }
+                    }
+                    None => extra_non_null = true,
+                }
+            }
+            if extra_non_null {
+                ("Json", is_nullable)
+            } else {
+                (json_type_to_mbt(non_null), is_nullable)
+            }
+        }
+        _ => ("Json", false),
     }
 }
 
@@ -549,6 +679,9 @@ pub fn distill_moon_json_output(
             format!("unknown `{tok}`")
         } else {
             it.raw_message
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
                 .chars()
                 .take(48)
                 .collect::<String>()
@@ -728,7 +861,7 @@ impl CodeModeEngine {
         fs::create_dir_all(&skills_dir)?;
         let aot_cache = AotCacheManager::new(&cache_dir, "songbox:codemode:jit:v2:pool32")?;
 
-        let default_symbols = vec![
+        let mut default_symbols = vec![
             "account_id".to_string(),
             "balance_cents".to_string(),
             "frozen".to_string(),
@@ -737,6 +870,7 @@ impl CodeModeEngine {
             "amount_cents".to_string(),
             "AccountInfo".to_string(),
         ];
+        discover_workspace_symbols(&workspace_dir, &mut default_symbols);
 
         let workspace_fingerprint = compute_workspace_fingerprint(&workspace_dir);
         let workspace_lock = shared_workspace_lock(&workspace_dir);
@@ -864,8 +998,12 @@ impl CodeModeEngine {
                     self.aot_cache.load_or_compile(&self.jit_engine, &wasm_bytes)
                 {
                     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                    let skill =
-                        self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
+                    let skill = self.build_and_insert_skill(
+                        &skill_hash,
+                        module,
+                        &artifact.exported_mut_globals,
+                        artifact.can_fast_reset,
+                    )?;
                     let (ret, trap_kind, fuel_used, exec_us) =
                         self.exec_cached_skill(&skill, param, fuel_budget)?;
                     let ok = trap_kind.is_none();
@@ -914,6 +1052,7 @@ impl CodeModeEngine {
                         &skill_hash,
                         module,
                         &artifact.exported_mut_globals,
+                        artifact.can_fast_reset,
                     )?;
                     let (ret, trap_kind, fuel_used, exec_us) =
                         self.exec_cached_skill(&skill, param, fuel_budget)?;
@@ -984,8 +1123,12 @@ impl CodeModeEngine {
         drop(_guard);
 
         // Validate `skill_run` export and insert into warm cache BEFORE persisting to disk.
-        let skill =
-            self.build_and_insert_skill(&skill_hash, module, &artifact.exported_mut_globals)?;
+        let skill = self.build_and_insert_skill(
+            &skill_hash,
+            module,
+            &artifact.exported_mut_globals,
+            artifact.can_fast_reset,
+        )?;
         let seq = NEXT_CM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_wasm = self
             .skills_dir
@@ -1015,7 +1158,7 @@ impl CodeModeEngine {
         &self,
         module: &Module,
         mut_global_names: &[String],
-    ) -> Result<(WarmJitSlot, Vec<u8>)> {
+    ) -> Result<(WarmJitSlot, usize, Vec<u8>)> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(2 * 1024 * 1024)
             .build();
@@ -1028,12 +1171,13 @@ impl CodeModeEngine {
             .get_typed_func::<i32, i32>(&mut store, "skill_run")
             .map_err(|e| SongBoxError::ProtocolError(format!("missing skill_run export: {e}")))?;
         let memory = instance.get_memory(&mut store, "memory");
-        let (initial_mem_bytes, initial_mem) = match memory {
+        let (initial_mem_bytes, initial_nonzero_start, initial_nonzero) = match memory {
             Some(m) => {
                 let data = m.data(&store);
-                (data.len(), trim_trailing_zeros(data))
+                let (nz_start, nz) = trim_zero_margins(data);
+                (data.len(), nz_start, nz)
             }
-            None => (0, Vec::new()),
+            None => (0, 0, Vec::new()),
         };
         let mut globals = Vec::with_capacity(mut_global_names.len());
         for name in mut_global_names {
@@ -1050,7 +1194,8 @@ impl CodeModeEngine {
                 initial_mem_bytes,
                 globals,
             },
-            initial_mem,
+            initial_nonzero_start,
+            initial_nonzero,
         ))
     }
 
@@ -1059,26 +1204,32 @@ impl CodeModeEngine {
         skill_hash: &str,
         module: Module,
         mut_global_names: &[String],
+        can_fast_reset: bool,
     ) -> Result<Arc<CachedJitSkill>> {
         if let Some(existing) = self.skill_cache.lock().get(skill_hash).cloned() {
             return Ok(existing);
         }
-        let (slot, initial_mem) = self.instantiate_warm_slot(&module, mut_global_names)?;
+        let (slot, initial_nonzero_start, initial_nonzero) =
+            self.instantiate_warm_slot(&module, mut_global_names)?;
         let mut cache = self.skill_cache.lock();
         if let Some(existing) = cache.get(skill_hash).cloned() {
             return Ok(existing);
         }
         let mut slots = Vec::new();
-        let prev = self.total_warm_slots.fetch_add(1, Ordering::Relaxed);
-        if prev < MAX_WARM_JIT_SLOTS {
-            slots.push(slot);
-        } else {
-            self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
+        if can_fast_reset {
+            let prev = self.total_warm_slots.fetch_add(1, Ordering::Relaxed);
+            if prev < MAX_WARM_JIT_SLOTS {
+                slots.push(slot);
+            } else {
+                self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
+            }
         }
         let skill = Arc::new(CachedJitSkill {
             module,
             exported_mut_globals: mut_global_names.to_vec(),
-            initial_mem,
+            can_fast_reset,
+            initial_nonzero_start,
+            initial_nonzero,
             warm_slots: Mutex::new(slots),
         });
         cache.insert(skill_hash.to_string(), Arc::clone(&skill));
@@ -1096,7 +1247,7 @@ impl CodeModeEngine {
         let (mut slot, counted_in_pool) = match skill.warm_slots.lock().pop() {
             Some(s) => (s, true),
             None => {
-                let (s, _) =
+                let (s, _, _) =
                     self.instantiate_warm_slot(&skill.module, &skill.exported_mut_globals)?;
                 (s, false)
             }
@@ -1121,6 +1272,13 @@ impl CodeModeEngine {
             }
         };
 
+        if !skill.can_fast_reset {
+            if counted_in_pool {
+                self.total_warm_slots.fetch_sub(1, Ordering::Relaxed);
+            }
+            return Ok((Some(ret), None, used, exec_us));
+        }
+
         let mem_ok = match slot.memory {
             Some(m) => {
                 let cur_len = m.data_size(&slot.store);
@@ -1128,10 +1286,21 @@ impl CodeModeEngine {
                     false
                 } else {
                     let data = m.data_mut(&mut slot.store);
-                    let pfx_len = skill.initial_mem.len().min(cur_len);
-                    data[..pfx_len].copy_from_slice(&skill.initial_mem[..pfx_len]);
-                    if cur_len > pfx_len {
-                        data[pfx_len..cur_len].fill(0);
+                    let nz_start = skill.initial_nonzero_start.min(cur_len);
+                    let nz_end = nz_start
+                        .saturating_add(skill.initial_nonzero.len())
+                        .min(cur_len);
+                    if nz_start > 0 {
+                        zero_dirty_chunks(&mut data[..nz_start]);
+                    }
+                    if nz_end > nz_start {
+                        restore_range_if_dirty(
+                            &mut data[nz_start..nz_end],
+                            &skill.initial_nonzero[..nz_end - nz_start],
+                        );
+                    }
+                    if cur_len > nz_end {
+                        zero_dirty_chunks(&mut data[nz_end..cur_len]);
                     }
                     true
                 }

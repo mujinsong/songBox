@@ -34,6 +34,7 @@ pub struct WorkerExecResult {
     pub memory_bytes: usize,
     pub trap_kind: Option<String>,
     pub canonical_guest_json: Option<Vec<u8>>,
+    pub canonical_state_hash: Option<[u8; 32]>,
 }
 
 pub struct EpochTicker {
@@ -144,21 +145,20 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
             if path_ptr < 0 || path_len < 0 || out_ptr < 0 || out_cap < 0 {
                 return -1;
             }
-            let path = {
+            let bytes = {
                 let data = memory.data(&caller);
                 let pstart = path_ptr as usize;
                 let pend = match pstart.checked_add(path_len as usize) {
                     Some(e) if e <= data.len() => e,
                     _ => return -1,
                 };
-                match std::str::from_utf8(&data[pstart..pend]) {
-                    Ok(s) => s.to_owned(),
-                    Err(_) => return -1,
+                let Ok(path) = std::str::from_utf8(&data[pstart..pend]) else {
+                    return -1;
+                };
+                match caller.data().host_ctx.fs_read_arc(path) {
+                    Some(b) => b,
+                    None => return -1,
                 }
-            };
-            let bytes = match caller.data().host_ctx.fs_read_arc(&path) {
-                Some(b) => b,
-                None => return -1,
             };
             if bytes.len() > out_cap as usize {
                 return -2;
@@ -231,19 +231,18 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
             if req_ptr < 0 || req_len < 0 || out_ptr < 0 || out_cap < 0 {
                 return -1;
             }
-            let req_json = {
+            let Some(resp) = ({
                 let data = memory.data(&caller);
                 let start = req_ptr as usize;
                 let end = match start.checked_add(req_len as usize) {
                     Some(e) if e <= data.len() => e,
                     _ => return -1,
                 };
-                match std::str::from_utf8(&data[start..end]) {
-                    Ok(s) => s.to_owned(),
-                    Err(_) => return -1,
-                }
-            };
-            let Some(resp) = caller.data().host_ctx.http_call_arc(&req_json) else {
+                let Ok(req_json) = std::str::from_utf8(&data[start..end]) else {
+                    return -1;
+                };
+                caller.data().host_ctx.http_call_arc(req_json)
+            }) else {
                 return -1;
             };
             let bytes = resp.as_bytes();
@@ -700,8 +699,16 @@ impl HotWorker {
     pub fn invalidate_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
+        self.store.data_mut().bus_touched = false;
         self.clear_loaded_stamps();
         self.dirty_high_water = self.memory.data_size(&self.store);
+    }
+
+    pub fn sync_pinned_host_ctx(&mut self, next_generation: u64, host_ctx: &HostCtx) {
+        let data = self.store.data_mut();
+        data.host_ctx.sync_from(host_ctx);
+        data.bus_touched = false;
+        self.pinned_generation = next_generation;
     }
 
     /// Invalidates heap pinning after a non-trapping read-only scratch call (`guest_verify` /
@@ -720,6 +727,7 @@ impl HotWorker {
     pub fn invalidate_heap_pin(&mut self) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
+        self.store.data_mut().bus_touched = false;
         let mem_len = self.memory.data_size(&self.store);
         if self.uses_static_mmio_in_buf && mem_len >= MMIO_SCRATCH_END {
             self.ensure_zero_prefix(MMIO_SCRATCH_END);
@@ -921,9 +929,136 @@ impl HotWorker {
         }
     }
 
+    fn try_hash_canonical_guest_state(
+        &mut self,
+        host_ctx: &HostCtx,
+    ) -> std::result::Result<Option<[u8; 32]>, anyhow::Error> {
+        if self.fn_canonical.is_none() {
+            return Ok(Some(TripletSnapshot::compute_canonical_state_hash(
+                &[],
+                host_ctx,
+            )));
+        }
+        self.clear_loaded_stamps();
+        let _ = self
+            .store
+            .set_fuel(self.default_fuel_budget.max(1_000_000));
+        self.store
+            .set_epoch_deadline(self.default_epoch_deadline_ms.max(50));
+        let Some(ref fn_canon) = self.fn_canonical else {
+            return Ok(Some(TripletSnapshot::compute_canonical_state_hash(
+                &[],
+                host_ctx,
+            )));
+        };
+        fn_canon.call(&mut self.store, ())?;
+        let extracted = {
+            let data = self.memory.data(&self.store);
+            if data.len() < HDR_END {
+                None
+            } else {
+                let read_u32 = |off: usize| -> u32 {
+                    u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
+                };
+                if read_u32(HDR_MAGIC) != MMIO_MAGIC || read_u32(HDR_VERSION) != MMIO_VERSION {
+                    None
+                } else {
+                    let out_ptr = read_u32(HDR_OUT_PTR) as usize;
+                    let out_len = read_u32(HDR_OUT_LEN) as usize;
+                    out_ptr
+                        .checked_add(out_len)
+                        .filter(|&end| end <= data.len())
+                        .map(|end| {
+                            (
+                                TripletSnapshot::compute_canonical_state_hash(
+                                    &data[out_ptr..end],
+                                    host_ctx,
+                                ),
+                                out_ptr,
+                                out_len,
+                            )
+                        })
+                }
+            }
+        };
+        match extracted {
+            Some((hash, out_ptr, out_len)) => {
+                self.zero_dirty_mmio(0, 0, out_ptr, out_len);
+                Ok(Some(hash))
+            }
+            None => {
+                self.zero_dirty_mmio(0, 0, 0, 0);
+                Ok(None)
+            }
+        }
+    }
+
+    pub fn try_compute_canonical_hash(
+        &mut self,
+        host_ctx: &HostCtx,
+    ) -> std::result::Result<Option<[u8; 32]>, anyhow::Error> {
+        match self.try_hash_canonical_guest_state(host_ctx) {
+            Ok(Some(hash)) => {
+                self.invalidate_heap_pin();
+                Ok(Some(hash))
+            }
+            Ok(None) => {
+                self.invalidate_pin();
+                Ok(None)
+            }
+            Err(e) => {
+                self.invalidate_pin();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn try_compute_canonical_hash_for(
+        &mut self,
+        snap: &TripletSnapshot,
+    ) -> std::result::Result<Option<[u8; 32]>, anyhow::Error> {
+        match self.try_hash_canonical_guest_state(&snap.host_ctx) {
+            Ok(Some(hash)) => {
+                self.preserve_clean_stamps_after_readonly(snap);
+                Ok(Some(hash))
+            }
+            Ok(None) => {
+                self.invalidate_pin();
+                Ok(None)
+            }
+            Err(e) => {
+                self.invalidate_pin();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn try_compute_canonical_hash_and_repin(
+        &mut self,
+        env_id: u64,
+        generation: u64,
+        snap: &TripletSnapshot,
+    ) -> std::result::Result<Option<[u8; 32]>, anyhow::Error> {
+        match self.try_hash_canonical_guest_state(&snap.host_ctx) {
+            Ok(Some(hash)) => {
+                self.repin_after_readonly(env_id, generation, snap);
+                Ok(Some(hash))
+            }
+            Ok(None) => {
+                self.invalidate_pin();
+                Ok(None)
+            }
+            Err(e) => {
+                self.invalidate_pin();
+                Err(e)
+            }
+        }
+    }
+
     pub fn preserve_clean_stamps_after_readonly(&mut self, snap: &TripletSnapshot) {
         self.pinned_env_id = None;
         self.pinned_generation = 0;
+        self.store.data_mut().bus_touched = false;
         let mem_len = self.memory.data_size(&self.store);
         if mem_len != snap.memory.total_logical_bytes() {
             self.invalidate_pin();
@@ -1093,9 +1228,9 @@ impl HotWorker {
         match res {
             Ok(mut exec) if exec.trap_kind.is_none() => {
                 if need_canonical_state {
-                    match self.try_read_canonical_guest_state() {
-                        Ok(Some(bytes)) => {
-                            exec.canonical_guest_json = Some(bytes);
+                    match self.try_hash_canonical_guest_state(&snap.host_ctx) {
+                        Ok(Some(hash)) => {
+                            exec.canonical_state_hash = Some(hash);
                         }
                         Ok(None) | Err(_) => {
                             self.invalidate_pin();
@@ -1130,9 +1265,9 @@ impl HotWorker {
         match res {
             Ok(mut exec) if exec.trap_kind.is_none() => {
                 if need_canonical_state {
-                    match self.try_read_canonical_guest_state() {
-                        Ok(Some(bytes)) => {
-                            exec.canonical_guest_json = Some(bytes);
+                    match self.try_hash_canonical_guest_state(&snap.host_ctx) {
+                        Ok(Some(hash)) => {
+                            exec.canonical_state_hash = Some(hash);
                         }
                         Ok(None) | Err(_) => {
                             self.invalidate_pin();
@@ -1209,6 +1344,7 @@ impl HotWorker {
                 memory_bytes: self.memory.data_size(&self.store),
                 trap_kind: None,
                 canonical_guest_json: None,
+                canonical_state_hash: None,
             });
         }
         let len = encoded.len() as i32;
@@ -1244,6 +1380,7 @@ impl HotWorker {
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: None,
                         canonical_guest_json: None,
+                        canonical_state_hash: None,
                     });
                 }
                 Err(e) => {
@@ -1261,6 +1398,7 @@ impl HotWorker {
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: Some(trap_kind),
                         canonical_guest_json: None,
+                        canonical_state_hash: None,
                     });
                 }
             }
@@ -1286,6 +1424,7 @@ impl HotWorker {
                     memory_bytes: mem_size,
                     trap_kind: Some("MemoryOutOfBounds".to_string()),
                     canonical_guest_json: None,
+                    canonical_state_hash: None,
                 });
             };
             self.memory.data_mut(&mut self.store)[start..end].copy_from_slice(&encoded);
@@ -1318,6 +1457,7 @@ impl HotWorker {
                 memory_bytes: mem_bytes,
                 trap_kind: Some(trap_kind),
                 canonical_guest_json: None,
+                canonical_state_hash: None,
             });
         }
 
@@ -1341,6 +1481,7 @@ impl HotWorker {
                     memory_bytes: mem_bytes,
                     trap_kind: Some(trap_kind),
                     canonical_guest_json: None,
+                    canonical_state_hash: None,
                 });
             }
         }
@@ -1348,8 +1489,30 @@ impl HotWorker {
         let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
         let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
         if commit_outbox_on_ok && out_ptr >= MMIO_SCRATCH_END && out_len > 0 {
-            let _ = self.store.set_fuel(10_000);
-            let _ = self.fn_free.call(&mut self.store, (out_ptr as i32, out_len as i32));
+            if let (Ok(fp), Ok(fl)) = (i32::try_from(out_ptr), i32::try_from(out_len)) {
+                let _ = self.store.set_fuel(effective_budget.max(100_000));
+                self.store
+                    .set_epoch_deadline(epoch_deadline_ticks.max(50));
+                if let Err(err) = self.fn_free.call(&mut self.store, (fp, fl)) {
+                    let trap_kind = classify_trap(&err);
+                    self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
+                    self.invalidate_pin();
+                    return Ok(WorkerExecResult {
+                        status: 3,
+                        response_json: format!(
+                            r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
+                            serde_json::to_string(&err.to_string())
+                                .unwrap_or_else(|_| "\"trap\"".into())
+                        ),
+                        prune_branch: false,
+                        fuel_consumed,
+                        memory_bytes: mem_bytes,
+                        trap_kind: Some(trap_kind),
+                        canonical_guest_json: None,
+                        canonical_state_hash: None,
+                    });
+                }
+            }
         }
         if commit_outbox_on_ok {
             if status == 0 {
@@ -1373,6 +1536,7 @@ impl HotWorker {
             memory_bytes: mem_bytes,
             trap_kind: None,
             canonical_guest_json: None,
+            canonical_state_hash: None,
         })
     }
 }

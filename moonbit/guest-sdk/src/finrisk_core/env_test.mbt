@@ -1312,3 +1312,62 @@ test "r8_40kb_zero_copy_risk_detail_and_overflow_pin_zero_free" {
   assert_eq(out_buf.length(), 65536)
   assert_eq(heap_arr.length(), big_bytes.length() + 512)
 }
+
+///|
+test "r9_40kb_non_json_risk_detail_and_staged_out_free" {
+  let pad = String::make(40000, 'z')
+  let non_json = "plain40k:" + pad
+  let raw_bytes = @utf8.encode(non_json)
+  assert_true(raw_bytes.length() > 40000)
+
+  let out_buf = FixedArray::make(65536, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+  let heap_arr = FixedArray::make(raw_bytes.length() + 512, b'\x00')
+  let stub_ptr = @sdk.fixed_bytes_ptr(heap_arr) + 256
+  let stub_len = @sdk.write_bytes_to_mem(stub_ptr, raw_bytes)
+
+  let fx : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Err("unused") },
+    fs_write: fn(_p, _d) { false },
+    emit_outbox: fn(_t, _d) { true },
+    emit_outbox_mem: None,
+    http_call_mem: Some(fn(_e, _qp, _ql) {
+      let n = @sdk.write_bytes_to_mem(out_ptr + 256, raw_bytes)
+      (out_ptr + 256, n)
+    }),
+    fs_write_mem: Some(fn(_p, _dp, _dl) { true }),
+  }
+  let env = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(env.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  let act = @finrisk_core.AgentAction::GetAccountRiskDetail(account_id="ACC-1001")
+  let (st, out_len, prune) = env.step_to_mem(out_ptr, 65536, act, 200L, 0UL, fx)
+  assert_eq(st, @sdk.STATUS_OK)
+  assert_false(prune)
+  assert_true(out_len > 40000)
+  let parsed = @json.parse(
+    @utf8.decode_lossy(slice_fixed_bytes(out_buf, out_len)[:]),
+  )
+  match parsed {
+    Json::Object(m) =>
+      match m.get("data") {
+        Some(Json::Object(d)) =>
+          match d.get("risk_stub") {
+            Some(Json::String(s)) => assert_eq(s, non_json)
+            _ => fail("expected non-JSON risk_stub string")
+          }
+        _ => fail("expected data object")
+      }
+    _ => fail("expected top-level JSON object")
+  }
+
+  // Verify abi_free zeroes and unpins staged overflow heap buffer without clobbering HDR_ALLOC_CURSOR.
+  assert_true(stub_ptr >= @sdk.OUT_BUF_BASE + @sdk.OUT_BUF_CAP)
+  assert_true(@sdk.mem_load8_u(stub_ptr) != 0)
+  @sdk.pin_overflow_arr(heap_arr)
+  let saved_cursor = @sdk.mem_load32(@sdk.HDR_ALLOC_CURSOR)
+  @sdk.abi_free(stub_ptr, stub_len)
+  @sdk.mem_store32(@sdk.HDR_ALLOC_CURSOR, saved_cursor)
+  assert_eq(@sdk.mem_load8_u(stub_ptr), 0)
+  assert_eq(out_buf.length(), 65536)
+  assert_eq(heap_arr.length(), raw_bytes.length() + 512)
+}

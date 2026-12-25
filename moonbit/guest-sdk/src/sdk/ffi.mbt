@@ -499,21 +499,225 @@ pub fn read_bytes_from_mem(addr : Int32, len : Int32) -> Bytes {
     return b""
   }
   let buf = FixedArray::make(len, b'\x00')
-  let mut i = 0
-  let limit = len - 3
-  while i < limit {
-    let w = mem_load32(addr + i)
-    buf[i] = (w & 0xFF).to_byte()
-    buf[i + 1] = ((w >> 8) & 0xFF).to_byte()
-    buf[i + 2] = ((w >> 16) & 0xFF).to_byte()
-    buf[i + 3] = ((w >> 24) & 0xFF).to_byte()
-    i = i + 4
+  mem_copy(fixed_bytes_ptr(buf), addr, len)
+  ignore(buf.length())
+  Bytes::from_array(buf[:])
+}
+
+///|
+fn json_hex_lower(n : Int32) -> Int32 {
+  if n < 10 {
+    48 + n
+  } else {
+    87 + n
   }
-  while i < len {
-    buf[i] = mem_load8_u(addr + i).to_byte()
+}
+
+///|
+/// SWAR check: returns `true` iff all 4 little-endian bytes of `w` are in `[0x20, 0x7E]`
+/// and none equals `"` (`0x22`) or `\` (`0x5C`).
+fn word_is_simple_json_ascii(w : Int32) -> Bool {
+  let hi : Int32 = -2139062144 // 0x80808080
+  if (w & hi) != 0 {
+    return false
+  }
+  if ((w - 0x20202020) & hi) != 0 {
+    return false
+  }
+  let v_del = w ^ 0x7F7F7F7F
+  if ((v_del - 0x01010101) & (v_del ^ -1) & hi) != 0 {
+    return false
+  }
+  let v_q = w ^ 0x22222222
+  if ((v_q - 0x01010101) & (v_q ^ -1) & hi) != 0 {
+    return false
+  }
+  let v_bs = w ^ 0x5C5C5C5C
+  ((v_bs - 0x01010101) & (v_bs ^ -1) & hi) == 0
+}
+
+///|
+/// Single-pass RFC 3629 UTF-8 validator and JSON escape extra-byte counter over `[ptr .. ptr + len)`.
+/// Returns `-1` on invalid UTF-8 (or overflow), `0` if raw bytes can be wrapped directly in `"..."`,
+/// or `> 0` extra bytes needed for JSON escaping.
+pub fn scan_json_utf8_escapes_mem(ptr : Int32, len : Int32) -> Int32 {
+  if len <= 0 {
+    return 0
+  }
+  let end = ptr + len
+  let end4 = end - 3
+  let mut i = ptr
+  let mut extra = 0
+  while i < end {
+    if i < end4 && word_is_simple_json_ascii(mem_load32(i)) {
+      i = i + 4
+      continue
+    }
+    let b = mem_load8_u(i)
+    if b < 0x80 {
+      if b >= 0x20 && b < 0x7F && b != 0x22 && b != 0x5C {
+        i = i + 1
+        continue
+      }
+      if b == 0x22 ||
+        b == 0x5C ||
+        b == 0x08 ||
+        b == 0x09 ||
+        b == 0x0A ||
+        b == 0x0C ||
+        b == 0x0D {
+        extra = extra + 1
+      } else {
+        extra = extra + 5
+      }
+      if extra > 1073741823 {
+        return -1
+      }
+      i = i + 1
+    } else if b >= 0xC2 && b <= 0xDF {
+      if i + 1 >= end || (mem_load8_u(i + 1) & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 2
+    } else if b == 0xE0 {
+      if i + 2 >= end {
+        return -1
+      }
+      let b1 = mem_load8_u(i + 1)
+      let b2 = mem_load8_u(i + 2)
+      if b1 < 0xA0 || b1 > 0xBF || (b2 & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 3
+    } else if (b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF {
+      if i + 2 >= end ||
+        (mem_load8_u(i + 1) & 0xC0) != 0x80 ||
+        (mem_load8_u(i + 2) & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 3
+    } else if b == 0xED {
+      if i + 2 >= end {
+        return -1
+      }
+      let b1 = mem_load8_u(i + 1)
+      let b2 = mem_load8_u(i + 2)
+      if b1 < 0x80 || b1 > 0x9F || (b2 & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 3
+    } else if b == 0xF0 {
+      if i + 3 >= end {
+        return -1
+      }
+      let b1 = mem_load8_u(i + 1)
+      let b2 = mem_load8_u(i + 2)
+      let b3 = mem_load8_u(i + 3)
+      if b1 < 0x90 ||
+        b1 > 0xBF ||
+        (b2 & 0xC0) != 0x80 ||
+        (b3 & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 4
+    } else if b >= 0xF1 && b <= 0xF3 {
+      if i + 3 >= end ||
+        (mem_load8_u(i + 1) & 0xC0) != 0x80 ||
+        (mem_load8_u(i + 2) & 0xC0) != 0x80 ||
+        (mem_load8_u(i + 3) & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 4
+    } else if b == 0xF4 {
+      if i + 3 >= end {
+        return -1
+      }
+      let b1 = mem_load8_u(i + 1)
+      let b2 = mem_load8_u(i + 2)
+      let b3 = mem_load8_u(i + 3)
+      if b1 < 0x80 ||
+        b1 > 0x8F ||
+        (b2 & 0xC0) != 0x80 ||
+        (b3 & 0xC0) != 0x80 {
+        return -1
+      }
+      i = i + 4
+    } else {
+      return -1
+    }
+  }
+  extra
+}
+
+///|
+/// Writes JSON-escaped UTF-8 string bytes from `[src .. src + len)` directly to `dst`,
+/// wrapped in double quotes, copying contiguous unescaped runs via `memory.copy`.
+/// Caller must ensure `dst` has capacity for `len + scan_json_utf8_escapes_mem(src, len) + 2`.
+pub fn write_json_escaped_utf8_mem(
+  dst : Int32,
+  src : Int32,
+  len : Int32,
+) -> Int32 {
+  let mut p = dst
+  mem_store8(p, 34)
+  p = p + 1
+  let end = src + len
+  let end4 = end - 3
+  let mut i = src
+  let mut run_start = src
+  while i < end {
+    if i < end4 && word_is_simple_json_ascii(mem_load32(i)) {
+      i = i + 4
+      continue
+    }
+    let b = mem_load8_u(i)
+    if b < 0x20 || b == 0x22 || b == 0x5C || b == 0x7F {
+      if i > run_start {
+        let run_len = i - run_start
+        mem_copy(p, run_start, run_len)
+        p = p + run_len
+      }
+      mem_store8(p, 92)
+      if b == 0x22 {
+        mem_store8(p + 1, 34)
+        p = p + 2
+      } else if b == 0x5C {
+        mem_store8(p + 1, 92)
+        p = p + 2
+      } else if b == 0x08 {
+        mem_store8(p + 1, 98)
+        p = p + 2
+      } else if b == 0x0C {
+        mem_store8(p + 1, 102)
+        p = p + 2
+      } else if b == 0x0A {
+        mem_store8(p + 1, 110)
+        p = p + 2
+      } else if b == 0x0D {
+        mem_store8(p + 1, 114)
+        p = p + 2
+      } else if b == 0x09 {
+        mem_store8(p + 1, 116)
+        p = p + 2
+      } else {
+        mem_store8(p + 1, 117)
+        mem_store8(p + 2, 48)
+        mem_store8(p + 3, 48)
+        mem_store8(p + 4, json_hex_lower(b >> 4))
+        mem_store8(p + 5, json_hex_lower(b & 0x0F))
+        p = p + 6
+      }
+      run_start = i + 1
+    }
     i = i + 1
   }
-  Bytes::from_array(buf[:])
+  if end > run_start {
+    let run_len = end - run_start
+    mem_copy(p, run_start, run_len)
+    p = p + run_len
+  }
+  mem_store8(p, 34)
+  p + 1
 }
 
 ///|
