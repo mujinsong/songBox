@@ -372,8 +372,7 @@ def _extract_action_name(
         return str(action.get("action", ""))
     if (
         terminal_actions is not None
-        and "\\u" not in action
-        and "\\U" not in action
+        and "\\" not in action
         and not any(ta in action for ta in terminal_actions)
     ):
         return ""
@@ -428,6 +427,9 @@ class VectorSandboxEnv:
         self._terminated: List[bool] = [False] * self.num_envs
         self._truncated: List[bool] = [False] * self.num_envs
         self._last_obs: List[Dict[str, Any]] = [{} for _ in range(self.num_envs)]
+        self._env_configs: List[str | Dict[str, Any]] = [
+            self.init_config for _ in range(self.num_envs)
+        ]
 
     def reset(
         self,
@@ -461,6 +463,7 @@ class VectorSandboxEnv:
         self._turns = [0] * self.num_envs
         self._terminated = [False] * self.num_envs
         self._truncated = [False] * self.num_envs
+        self._env_configs = list(cfg_list)
         obs = [o.response for o in outcomes]
         self._last_obs = list(obs)
         return obs, {"env_ids": list(self.env_ids), "outcomes": outcomes}
@@ -558,7 +561,7 @@ class VectorSandboxEnv:
                 reset_outs = self.pool.reset_batch(
                     [self.env_ids[i] for i in done_indices],
                     seeds=reset_seeds,
-                    configs=[self.init_config] * len(done_indices),
+                    configs=[self._env_configs[i] for i in done_indices],
                 )
                 for o in reset_outs:
                     if o.status != 0 or o.trap_kind is not None:
@@ -594,4 +597,5 @@ class VectorSandboxEnv:
         self._terminated = []
         self._truncated = []
         self._last_obs = []
+        self._env_configs = []
         return removed

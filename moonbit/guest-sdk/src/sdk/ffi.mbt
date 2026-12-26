@@ -787,11 +787,19 @@ pub fn write_json_str_utf8(buf : Buffer, s : String) -> Unit {
     }
   }
   if simple {
-    buf.write_byte(b'"')
-    for i = 0; i < len; i = i + 1 {
-      buf.write_byte(s.at(i).to_byte())
+    if len >= 64 {
+      let arr = FixedArray::make(len + 2, b'"')
+      for i = 0; i < len; i = i + 1 {
+        arr.unsafe_set(i + 1, s.at(i).to_byte())
+      }
+      buf.write_bytesview(Bytes::from_array(arr[:])[:])
+    } else {
+      buf.write_byte(b'"')
+      for i = 0; i < len; i = i + 1 {
+        buf.write_byte(s.at(i).to_byte())
+      }
+      buf.write_byte(b'"')
     }
-    buf.write_byte(b'"')
   } else {
     buf.write_string_utf8(Json::string(s).stringify()[:])
   }
@@ -833,7 +841,12 @@ pub fn json_scan_quoted_end_mem(pos : Int32, end : Int32) -> Int32 {
     return -1
   }
   let mut i = pos + 1
+  let end4 = end - 3
   while i < end {
+    if i < end4 && word_is_simple_json_ascii(mem_load32(i)) {
+      i = i + 4
+      continue
+    }
     let c = mem_load8_u(i)
     if c == 34 {
       return i
@@ -953,7 +966,11 @@ fn mp_write_f64(buf : Buffer, d : Double) -> Unit {
   if d != d || d > 1.7976931348623157e308 || d < -1.7976931348623157e308 {
     write_raw_ascii(buf, b"null")
   } else {
-    buf.write_string_utf8(d.to_string()[:])
+    let s = d.to_string()
+    buf.write_string_utf8(s[:])
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+      write_raw_ascii(buf, b".0")
+    }
   }
 }
 
@@ -1248,7 +1265,7 @@ pub fn read_payload_utf8(addr : Int32, len : Int32) -> String {
     return ""
   }
   let b0 = mem_load8_u(addr)
-  if b0 < 0x80 {
+  if b0 < 0x80 && (len > 1 || (b0 >= 48 && b0 <= 57)) {
     return read_utf8(addr, len)
   }
   let cur = Ref(addr)

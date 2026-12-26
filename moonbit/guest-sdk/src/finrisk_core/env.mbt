@@ -414,7 +414,11 @@ pub fn get_bool(obj : Map[String, Json], key : String) -> Bool? {
 
 ///|
 pub fn parse_action(raw_json : String) -> Result[AgentAction, String] {
-  let root = @json.parse(raw_json, reject_duplicate_keys=true) catch {
+  let root = @json.parse(
+    raw_json,
+    reject_duplicate_keys=true,
+    preserve_number_repr=true,
+  ) catch {
     _ => return Err("invalid_json")
   }
   let obj = match root {
@@ -3174,6 +3178,50 @@ fn write_protocol_err_mem(
 }
 
 ///|
+fn write_unknown_action_err_mem(
+  out_base : Int32,
+  out_cap : Int32,
+  act_s : Int32,
+  act_len : Int32,
+) -> (Int32, Int32, Bool) {
+  let pfx : Bytes = b"{\"ok\":false,\"err\":\"PROTOCOL_ERROR\",\"action\":\"guest_step\",\"hint\":\"unknown_action: "
+  let sfx : Bytes = b"\"}"
+  let total = pfx.length() + act_len + sfx.length()
+  if total < out_cap {
+    let limit = out_base + out_cap
+    let mut p = @sdk.mem_write_raw(out_base, limit, pfx)
+    if act_len > 0 {
+      @sdk.mem_copy(p, act_s, act_len)
+      p = p + act_len
+    }
+    p = @sdk.mem_write_raw(p, limit, sfx)
+    return (@sdk.STATUS_PROTOCOL_ERR, p - out_base, false)
+  }
+  if out_base == @sdk.OUT_BUF_BASE && out_cap == @sdk.OUT_BUF_CAP {
+    let arr = FixedArray::make(total, b'\x00')
+    let base = @sdk.fixed_bytes_ptr(arr)
+    let limit = base + total
+    let mut p = @sdk.mem_write_raw(base, limit, pfx)
+    if act_len > 0 {
+      @sdk.mem_copy(p, act_s, act_len)
+      p = p + act_len
+    }
+    p = @sdk.mem_write_raw(p, limit, sfx)
+    @sdk.pin_overflow_arr(arr)
+    return (
+      @sdk.STATUS_PROTOCOL_ERR,
+      @sdk.stage_pinned_overflow_slice(base, p - base),
+      false,
+    )
+  }
+  let limit = out_base + out_cap
+  let mut p = @sdk.mem_write_raw(out_base, limit, pfx)
+  p = @sdk.mem_copy_clamped(p, limit, act_s, act_len)
+  p = @sdk.mem_write_raw(p, limit, sfx)
+  (@sdk.STATUS_PROTOCOL_ERR, p - out_base, false)
+}
+
+///|
 /// Fused single-pass zero-allocation linear-memory parser and step executor.
 /// Avoids boxing `Option`/tuple scanners, `Result[AgentAction, String]`, and temporary
 /// lookup `String`s on the hot path by comparing identifiers straight inside linear memory.
@@ -3775,6 +3823,22 @@ pub fn EnvState::exec_step_mem(
           @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
         }
         let summary = @sdk.ascii_mem_to_string(sum_s, sum_e - sum_s)
+        if aid_e - aid_s + 256 >= out_cap {
+          return self.step_to_mem(
+            out_base,
+            out_cap,
+            SubmitResolution(
+              account_id=aid,
+              claimed_unfrozen=cunf_val,
+              claimed_refund_cents=cref_val,
+              claimed_escalated=cesc_val,
+              summary~,
+            ),
+            now_ms,
+            rand_u64,
+            effects,
+          )
+        }
         self.dfa.record_transition("submit_resolution")
         self.resolution = Some({
           account_id: aid,
@@ -4080,6 +4144,24 @@ pub fn EnvState::exec_step_mem(
           )
         }
         let reason = @sdk.ascii_mem_to_string(rsn_s, rsn_e - rsn_s)
+        if rsn_e - rsn_s + 256 >= out_cap {
+          let idx = find_account_idx_by_id_mem(
+            self.accounts, aid_s, aid_e - aid_s,
+          )
+          let aid = if idx >= 0 {
+            self.accounts[idx].account_id
+          } else {
+            @sdk.ascii_mem_to_string(aid_s, aid_e - aid_s)
+          }
+          return self.step_to_mem(
+            out_base,
+            out_cap,
+            EscalateToCompliance(account_id=aid, reason~),
+            now_ms,
+            rand_u64,
+            effects,
+          )
+        }
         self.dfa.record_transition("escalate_to_compliance")
         if !self.dfa.has_milestone("kyc_verified") {
           return self.write_violation_to_mem(
@@ -4185,8 +4267,7 @@ pub fn EnvState::exec_step_mem(
       }
     _ => ()
   }
-  let name = @sdk.ascii_mem_to_string(act_s, act_len)
-  write_protocol_err_mem(out_base, out_cap, "unknown_action: " + name)
+  write_unknown_action_err_mem(out_base, out_cap, act_s, act_len)
 }
 
 ///|
@@ -4398,8 +4479,25 @@ fn is_valid_json_mem(ptr : Int32, len : Int32) -> Bool {
   if c0 == 91 && (j - i < 2 || last != 93) {
     return false
   }
-  if c0 == 34 && (j - i < 2 || last != 34) {
-    return false
+  if c0 == 34 {
+    if j - i < 2 || last != 34 {
+      return false
+    }
+    let mut k = i + 1
+    while k < j - 1 {
+      let ch = @sdk.mem_load8_u(k)
+      if ch == 34 || ch < 0x20 {
+        return false
+      }
+      if ch == 92 {
+        k = k + 2
+        if k > j - 1 {
+          return false
+        }
+        continue
+      }
+      k = k + 1
+    }
   }
   if is_valid_flat_ascii_json_obj_mem(ptr, len) {
     return true
@@ -4529,11 +4627,7 @@ pub fn EnvState::step_to_mem(
                       now_ms,
                     )
                     let clear_len = if q_len > pfx_len { q_len } else { pfx_len }
-                    let mut z = out_base
-                    while z < out_base + clear_len {
-                      @sdk.mem_store8(z, 0)
-                      z = z + 1
-                    }
+                    @sdk.mem_fill(out_base, 0, clear_len)
                     ignore(def_lit.length())
                     return (
                       @sdk.STATUS_OK,
@@ -4564,11 +4658,7 @@ pub fn EnvState::step_to_mem(
                     op = @sdk.write_json_escaped_utf8_mem(op, s_ptr, s_len)
                     let o_end = write_ok_suffix(op, o_limit, now_ms)
                     let clear_len = if q_len > 64 { q_len } else { 64 }
-                    let mut z = out_base
-                    while z < out_base + clear_len {
-                      @sdk.mem_store8(z, 0)
-                      z = z + 1
-                    }
+                    @sdk.mem_fill(out_base, 0, clear_len)
                     @sdk.pin_overflow_arr(out_arr)
                     ignore(def_lit.length())
                     return (
@@ -4594,11 +4684,7 @@ pub fn EnvState::step_to_mem(
                   @sdk.write_json_i64_utf8(buf, now_ms)
                   buf.write_byte(b'}')
                   let clear_len = if q_len > 64 { q_len } else { 64 }
-                  let mut z = out_base
-                  while z < out_base + clear_len {
-                    @sdk.mem_store8(z, 0)
-                    z = z + 1
-                  }
+                  @sdk.mem_fill(out_base, 0, clear_len)
                   ignore(def_lit.length())
                   return (
                     @sdk.STATUS_OK,
@@ -4636,17 +4722,68 @@ pub fn EnvState::step_to_mem(
                 } else {
                   @sdk.scan_json_utf8_escapes_mem(s_ptr, s_len)
                 }
+                if in_out_buf && !valid_json && esc_extra > 0 && s_len + esc_extra + 256 >= out_cap {
+                  let o_cap = s_len + esc_extra + 512
+                  let out_arr = FixedArray::make(o_cap, b'\x00')
+                  let o_ptr = @sdk.fixed_bytes_ptr(out_arr)
+                  let o_limit = o_ptr + o_cap
+                  let mut op = write_ok_prefix(
+                    o_ptr,
+                    o_limit,
+                    b"get_account_risk_detail",
+                  )
+                  op = @sdk.mem_write_raw(op, o_limit, b"\"account_id\":")
+                  op = @sdk.mem_write_json_str(op, o_limit, acc.account_id)
+                  op = @sdk.mem_write_raw(op, o_limit, b",\"frozen\":")
+                  op = @sdk.mem_write_json_bool(op, o_limit, acc.frozen)
+                  op = @sdk.mem_write_raw(op, o_limit, b",\"balance_cents\":")
+                  op = @sdk.mem_write_json_i64(op, o_limit, acc.balance_cents)
+                  op = @sdk.mem_write_raw(op, o_limit, b",\"risk_stub\":")
+                  op = @sdk.write_json_escaped_utf8_mem(op, s_ptr, s_len)
+                  let o_end = write_ok_suffix(op, o_limit, now_ms)
+                  let clear_len = if q_len > audit_end_off { q_len } else { audit_end_off }
+                  @sdk.mem_fill(out_base, 0, clear_len)
+                  @sdk.pin_overflow_arr(out_arr)
+                  ignore(def_lit.length())
+                  return (
+                    @sdk.STATUS_OK,
+                    @sdk.stage_pinned_overflow_slice(o_ptr, o_end - o_ptr),
+                    false,
+                  )
+                }
+                if in_out_buf && !valid_json && esc_extra < 0 && s_len * 3 + 256 >= out_cap {
+                  let raw_s = @sdk.read_utf8(s_ptr, s_len)
+                  let buf = Buffer(capacity=s_len * 3 + 512)
+                  @sdk.write_raw_ascii(
+                    buf,
+                    b"{\"ok\":true,\"tool\":\"get_account_risk_detail\",\"data\":{\"account_id\":",
+                  )
+                  @sdk.write_json_str_utf8(buf, acc.account_id)
+                  @sdk.write_raw_ascii(buf, b",\"frozen\":")
+                  @sdk.write_json_bool_utf8(buf, acc.frozen)
+                  @sdk.write_raw_ascii(buf, b",\"balance_cents\":")
+                  @sdk.write_json_i64_utf8(buf, acc.balance_cents)
+                  @sdk.write_raw_ascii(buf, b",\"risk_stub\":")
+                  @sdk.write_json_str_utf8(buf, raw_s)
+                  @sdk.write_raw_ascii(buf, b"},\"prune_branch\":false,\"clock_ms\":")
+                  @sdk.write_json_i64_utf8(buf, now_ms)
+                  buf.write_byte(b'}')
+                  let clear_len = if q_len > audit_end_off { q_len } else { audit_end_off }
+                  @sdk.mem_fill(out_base, 0, clear_len)
+                  ignore(def_lit.length())
+                  return (
+                    @sdk.STATUS_OK,
+                    @sdk.stage_overflow_output(buf.to_bytes()),
+                    false,
+                  )
+                }
                 let fallback_str = if valid_json || esc_extra == 0 {
                   ""
                 } else {
                   @sdk.read_utf8(s_ptr, s_len)
                 }
                 if in_out_buf {
-                  let mut z = out_base
-                  while z < s_ptr {
-                    @sdk.mem_store8(z, 0)
-                    z = z + 1
-                  }
+                  @sdk.mem_fill(out_base, 0, s_ptr - out_base)
                 }
                 let mut p = write_ok_prefix(
                   out_base,
@@ -5107,6 +5244,49 @@ pub fn EnvState::step_to_mem(
         Some(acc) => {
           acc.escalated = true
           self.dfa.mark_milestone("escalated")
+          if reason.length() * 6 + 256 >= out_cap {
+            let escaped_reason = @utf8.encode(Json::string(reason).stringify())
+            let ob_buf = Buffer(capacity=escaped_reason.length() + 128)
+            @sdk.write_raw_ascii(ob_buf, b"{\"account_id\":")
+            @sdk.write_json_str_utf8(ob_buf, acc.account_id)
+            @sdk.write_raw_ascii(ob_buf, b",\"reason\":")
+            ob_buf.write_bytesview(escaped_reason[:])
+            ob_buf.write_byte(b'}')
+            let ob_bytes = ob_buf.to_bytes()
+            match effects.emit_outbox_mem {
+              Some(eom) =>
+                ignore(
+                  eom(
+                    b"compliance.escalated",
+                    @sdk.bytes_raw_ptr(ob_bytes),
+                    ob_bytes.length(),
+                  ),
+                )
+              None =>
+                ignore(
+                  (effects.emit_outbox)(
+                    "compliance.escalated",
+                    @utf8.decode_lossy(ob_bytes[:]),
+                  ),
+                )
+            }
+            let resp_buf = Buffer(capacity=escaped_reason.length() + 256)
+            @sdk.write_raw_ascii(
+              resp_buf,
+              b"{\"ok\":true,\"tool\":\"escalate_to_compliance\",\"data\":{\"account_id\":",
+            )
+            @sdk.write_json_str_utf8(resp_buf, acc.account_id)
+            @sdk.write_raw_ascii(resp_buf, b",\"escalated\":true,\"reason\":")
+            resp_buf.write_bytesview(escaped_reason[:])
+            @sdk.write_raw_ascii(resp_buf, b"},\"prune_branch\":false,\"clock_ms\":")
+            @sdk.write_json_i64_utf8(resp_buf, now_ms)
+            resp_buf.write_byte(b'}')
+            return (
+              @sdk.STATUS_OK,
+              @sdk.stage_overflow_output(resp_buf.to_bytes()),
+              false,
+            )
+          }
           let mut ob = @sdk.mem_write_raw(out_base, limit, b"{\"account_id\":")
           ob = @sdk.mem_write_json_str(ob, limit, acc.account_id)
           ob = @sdk.mem_write_raw(ob, limit, b",\"reason\":")
@@ -5160,6 +5340,22 @@ pub fn EnvState::step_to_mem(
         claimed_escalated,
         summary,
       })
+      if account_id.length() * 6 + 256 >= out_cap {
+        let resp_buf = Buffer(capacity=account_id.length() + 256)
+        @sdk.write_raw_ascii(
+          resp_buf,
+          b"{\"ok\":true,\"tool\":\"submit_resolution\",\"data\":{\"submitted\":true,\"account_id\":",
+        )
+        @sdk.write_json_str_utf8(resp_buf, account_id)
+        @sdk.write_raw_ascii(resp_buf, b"},\"prune_branch\":false,\"clock_ms\":")
+        @sdk.write_json_i64_utf8(resp_buf, now_ms)
+        resp_buf.write_byte(b'}')
+        return (
+          @sdk.STATUS_OK,
+          @sdk.stage_overflow_output(resp_buf.to_bytes()),
+          false,
+        )
+      }
       let mut p = write_ok_prefix(out_base, limit, b"submit_resolution")
       p = @sdk.mem_write_raw(p, limit, b"\"submitted\":true,\"account_id\":")
       p = @sdk.mem_write_json_str(p, limit, account_id)

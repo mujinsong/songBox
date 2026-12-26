@@ -798,7 +798,11 @@ fn test_round5_eval_scanner_init_keys_8kb_audit_rollback_step_idx_and_codemode_w
             None,
         )
         .unwrap();
-    assert_eq!(det.status, 0);
+    assert_eq!(
+        det.status, 0,
+        "det resp: {}",
+        &det.response_json[..det.response_json.len().min(300)]
+    );
     let audit = pool
         .read_memfs(e0, "/audit/ACC-1001.log")
         .unwrap()
@@ -1081,7 +1085,11 @@ fn test_round7_12kb_http_stub_codemode_e4021_e4032_e4033_eager_memfs_traj_and_sk
             None,
         )
         .unwrap();
-    assert_eq!(det.status, 0);
+    assert_eq!(
+        det.status, 0,
+        "det resp: {}",
+        &det.response_json[..det.response_json.len().min(300)]
+    );
     assert!(
         det.response_json.contains("big12k") && det.response_json.len() > 12_000,
         "expected full 12KB stub, got len={}",
@@ -1252,7 +1260,11 @@ fn test_round8_40kb_http_stub_fast_reset_cow_eager_hashes_det_traj_and_single_qu
             None,
         )
         .unwrap();
-    assert_eq!(det.status, 0);
+    assert_eq!(
+        det.status, 0,
+        "det resp: {}",
+        &det.response_json[..det.response_json.len().min(300)]
+    );
     assert!(det.response_json.len() > 40_000);
     let det_val: serde_json::Value =
         serde_json::from_str(&det.response_json).expect("40KB response must be valid JSON");
@@ -1450,7 +1462,11 @@ fn test_round9_stub_memo_policy_non_json_40kb_nullable_mbti_lsp_notif_and_eager_
             None,
         )
         .unwrap();
-    assert_eq!(det.status, 0);
+    assert_eq!(
+        det.status, 0,
+        "det resp: {}",
+        &det.response_json[..det.response_json.len().min(300)]
+    );
     let det_val: serde_json::Value =
         serde_json::from_str(&det.response_json).expect("non-JSON 40KB stub must be JSON-escaped");
     assert_eq!(det_val["data"]["risk_stub"].as_str(), Some(non_json_40k.as_str()));
@@ -1557,6 +1573,286 @@ fn test_round9_stub_memo_policy_non_json_40kb_nullable_mbti_lsp_notif_and_eager_
     let arr = batch.as_array().unwrap();
     assert_eq!(arr.len(), 1, "expected only ping response, got {batch_raw}");
     assert_eq!(arr[0]["id"], 9);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_round10_overflow_symbols_anyof_and_batch_telemetry() {
+    let cache_dir = temp_cache_dir("round10");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    cfg.default_fuel_budget = 10_000_000;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+
+    // 1. 36 KiB escalate_to_compliance reason with quotes/newlines must not truncate response or outbox.
+    let [e0] = pool.create_envs(1, 101, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e0,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let _ = pool.drain_outbox(e0).unwrap();
+    let reason = format!("escalate \"q\"\n{}", "r".repeat(36_000));
+    let esc_act = json!({
+        "action": "escalate_to_compliance",
+        "args": { "account_id": "ACC-1001", "reason": reason }
+    })
+    .to_string();
+    let esc = pool.step_transactional(e0, &esc_act, None, None).unwrap();
+    assert_eq!(esc.status, 0, "esc resp: {}", &esc.response_json[..esc.response_json.len().min(200)]);
+    let esc_val: serde_json::Value = serde_json::from_str(&esc.response_json).expect("valid JSON");
+    assert_eq!(esc_val["data"]["reason"].as_str(), Some(reason.as_str()));
+    let ob = pool.drain_outbox(e0).unwrap();
+    assert_eq!(ob.len(), 1);
+    assert_eq!(ob[0].topic, "compliance.escalated");
+    let ob_val: serde_json::Value = serde_json::from_str(&ob[0].payload_json).expect("valid outbox JSON");
+    assert_eq!(ob_val["reason"].as_str(), Some(reason.as_str()));
+    let follow = pool
+        .step_transactional(
+            e0,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(follow.status, 0);
+    let snap = pool.snapshot(e0).unwrap();
+    let (logical, stored, _reused, _is_cow) = pool.snapshot_stats(snap).unwrap();
+    assert!(
+        stored <= 128 * 1024 && stored < logical,
+        "expected freed overflow pages zero-suppressed: stored={stored} logical={logical}"
+    );
+
+    // 1b. Payloads exceeding MAX_DYNAMIC_INPUT_BYTES (256 KiB) are rejected cleanly.
+    let huge_reason = "x".repeat(270_000);
+    let huge_act = json!({
+        "action": "escalate_to_compliance",
+        "args": { "account_id": "ACC-1001", "reason": huge_reason }
+    })
+    .to_string();
+    let huge_res = pool.step_transactional(e0, &huge_act, None, None).unwrap();
+    assert_eq!(huge_res.status, 3);
+    assert!(
+        huge_res.response_json.contains("INPUT_TOO_LARGE"),
+        "got: {}",
+        huge_res.response_json
+    );
+
+    // 1c. >16 KiB whitespace-padded init_config_json survives guest_init abi_reset_header.
+    let large_init = format!("{}{{\"scenario\":\"high_risk_aml\"}}", " ".repeat(20_000));
+    let [e_init] = pool.create_envs(1, 103, &large_init).unwrap().try_into().unwrap();
+    let rst = pool
+        .reset_batch(&[e_init], &[104], &[large_init])
+        .unwrap();
+    assert_eq!(rst[0].status, 0);
+    assert!(
+        rst[0].response_json.contains("high_risk_aml"),
+        "expected high_risk_aml in reset resp, got: {}",
+        rst[0].response_json
+    );
+
+    // 1d. 40 KiB unknown action overflows compact error cleanly as valid JSON and releases pins.
+    let [e_unk] = pool.create_envs(1, 106, "{}").unwrap().try_into().unwrap();
+    let unknown_40k = format!(r#"{{"action":"{}"}}"#, "u".repeat(40_000));
+    let unk_res = pool
+        .step(e_unk, &unknown_40k, None, None)
+        .unwrap();
+    assert_eq!(unk_res.status, 3);
+    let unk_val: serde_json::Value =
+        serde_json::from_str(&unk_res.response_json).expect("40KB error must be valid JSON");
+    assert_eq!(unk_val["err"], "PROTOCOL_ERROR");
+    let unk_snap = pool.snapshot(e_unk).unwrap();
+    let (_u_logical, u_stored, _u_reused, _u_cow) = pool.snapshot_stats(unk_snap).unwrap();
+    assert!(
+        u_stored < 56 * 1024,
+        "expected <56KB stored after 40KB error, got stored={u_stored}"
+    );
+
+    // 1e. Msgpack codec parity: scalar "5" and float 68000.0 match JSON codec behavior.
+    let mut mp_cfg = PoolConfig::new(finrisk_wasm_path());
+    mp_cfg.cache_dir = cache_dir.clone();
+    mp_cfg.num_workers = 1;
+    mp_cfg.codec = songbox_core::AbiCodec::Msgpack;
+    let mp_pool = SandboxPool::new(mp_cfg).expect("mp pool init");
+    let [e_mp] = mp_pool.create_envs(1, 105, "{}").unwrap().try_into().unwrap();
+    let sc_res = mp_pool.step_transactional(e_mp, "5", None, None).unwrap();
+    assert_eq!(sc_res.status, 3);
+    assert!(
+        sc_res.response_json.contains("action_must_be_object"),
+        "got: {}",
+        sc_res.response_json
+    );
+    let fl_res = mp_pool
+        .step_transactional(
+            e_mp,
+            r#"{"action":"issue_refund","args":{"account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000.0}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(fl_res.status, 3);
+    assert!(
+        fl_res
+            .response_json
+            .contains("missing account_id, order_id, or amount_cents"),
+        "got: {}",
+        fl_res.response_json
+    );
+
+    // 2. 22 KiB raw non-JSON stub full of quotes expands > 44 KiB when JSON-escaped; must overflow cleanly.
+    let [e_quote] = pool.create_envs(1, 102, "{}").unwrap().try_into().unwrap();
+    pool.step_transactional(
+        e_quote,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let quotes_22k = "\"".repeat(22_000);
+    pool.register_http_stub(
+        "/risk/detail",
+        r#"{"tier":"gold","account_id":"ACC-1001"}"#,
+        &quotes_22k,
+    );
+    let det = pool
+        .step_transactional(
+            e_quote,
+            r#"{"action":"get_account_risk_detail","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        det.status, 0,
+        "det resp: {}",
+        &det.response_json[..det.response_json.len().min(300)]
+    );
+    let det_val: serde_json::Value = serde_json::from_str(&det.response_json).expect("valid escaped JSON");
+    assert_eq!(det_val["data"]["risk_stub"].as_str(), Some(quotes_22k.as_str()));
+    let q_snap = pool.snapshot(e_quote).unwrap();
+    let (_q_logical, q_stored, _q_reused, q_is_cow) = pool.snapshot_stats(q_snap).unwrap();
+    assert!(
+        !q_is_cow && q_stored < 56 * 1024,
+        "expected <56KB stored on fresh quote env, got stored={q_stored} is_cow={q_is_cow}"
+    );
+
+    // 3. CodeModeEngine::new discovers `mut`, `pub mut`, and `Type::method` symbols cleanly.
+    let ws = cache_dir.join("ws");
+    std::fs::create_dir_all(ws.join("src/tools")).unwrap();
+    std::fs::create_dir_all(ws.join("src/runner")).unwrap();
+    std::fs::write(
+        ws.join("src/tools/sym.mbt"),
+        r#"
+pub(all) struct Foo {
+  mut mut_only_field : Int64 // trailing comment
+  pub mut pub_mut_field : String
+}
+
+pub(all) struct InlineBar { mut inline_balance : Int64; pub inline_tag : String }
+
+pub fn Foo::custom_method(_self : Foo) -> Int32 {
+  0
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("moon.mod"),
+        "name = \"songbox/r10\"\nversion = \"0.1.0\"\npreferred_target = \"wasm\"\nsource = \"src\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/tools/moon.pkg"), "").unwrap();
+    std::fs::write(
+        ws.join("src/runner/moon.pkg"),
+        "import {\n  \"songbox/r10/tools\",\n}\n",
+    )
+    .unwrap();
+    let local_moon = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.toolchains/moon/bin/moon");
+    let moon_bin = if local_moon.exists() {
+        local_moon
+    } else {
+        std::env::var("MOON_HOME")
+            .map(|h| PathBuf::from(h).join("bin/moon"))
+            .unwrap_or_else(|_| PathBuf::from("moon"))
+    };
+    let cm = CodeModeEngine::new(
+        &ws,
+        cache_dir.join("cm"),
+        moon_bin,
+        std::env::var_os("MOON_HOME").map(PathBuf::from),
+    )
+    .expect("codemode init");
+    let d1 = cm
+        .check_and_distill(
+            "pub fn skill_run(x : @tools.Foo) -> Int64 { x.mut_only_fild }\n",
+        )
+        .unwrap();
+    assert!(!d1.ok && d1.compact_prompt.contains("mut_only_field"), "got: {}", d1.compact_prompt);
+    let d2 = cm
+        .check_and_distill(
+            "pub fn skill_run(x : @tools.Foo) -> String { x.pub_mut_fild }\n",
+        )
+        .unwrap();
+    assert!(!d2.ok && d2.compact_prompt.contains("pub_mut_field"), "got: {}", d2.compact_prompt);
+    let d3 = cm
+        .check_and_distill(
+            "pub fn skill_run(x : @tools.Foo) -> Int32 { x.custom_mthod() }\n",
+        )
+        .unwrap();
+    assert!(!d3.ok && d3.compact_prompt.contains("custom_method"), "got: {}", d3.compact_prompt);
+    let d4 = cm
+        .check_and_distill(
+            "pub fn skill_run(x : @tools.InlineBar) -> Int64 { x.inline_balnce }\n",
+        )
+        .unwrap();
+    assert!(!d4.ok && d4.compact_prompt.contains("inline_balance"), "got: {}", d4.compact_prompt);
+
+    // 4. schema_to_mbti handles OpenAI/Pydantic anyOf/oneOf nullable types.
+    let contract = schema_to_mbti(
+        "songbox/r10",
+        &[ToolContract {
+            name: "fetch".to_string(),
+            description: "Fetch".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "q": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+                    "limit": { "oneOf": [{ "type": "integer" }, { "type": "null" }] },
+                    "mixed": { "anyOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }] }
+                },
+                "required": ["q"]
+            }),
+            returns: Some("String".to_string()),
+        }],
+    );
+    assert!(contract.mbti.contains("q: String?"), "got: {}", contract.mbti);
+    assert!(contract.mbti.contains("limit: Int64?"), "got: {}", contract.mbti);
+    assert!(contract.mbti.contains("mixed: Json?"), "got: {}", contract.mbti);
+    assert!(!contract.mbti.contains("??"), "got: {}", contract.mbti);
+
+    // 5. Chunk-sticky state_hash_batch and evaluate_batch aggregate exact telemetry counts.
+    let envs = pool.create_envs(40, 1000, "{}").unwrap();
+    let t0 = pool.telemetry_snapshot();
+    let hashes = pool.state_hash_batch(&envs).unwrap();
+    assert_eq!(hashes.len(), 40);
+    let t1 = pool.telemetry_snapshot();
+    let delta_hm_hash =
+        (t1.worker_hot_hits - t0.worker_hot_hits) + (t1.worker_hot_misses - t0.worker_hot_misses);
+    assert!(delta_hm_hash >= 1, "expected hash batch telemetry update, got {delta_hm_hash}");
+
+    let t2 = pool.telemetry_snapshot();
+    let evals = pool.evaluate_batch(&envs).unwrap();
+    assert_eq!(evals.len(), 40);
+    let t3 = pool.telemetry_snapshot();
+    assert_eq!(t3.total_verifications - t2.total_verifications, 40);
+    let delta_hm_eval =
+        (t3.worker_hot_hits - t2.worker_hot_hits) + (t3.worker_hot_misses - t2.worker_hot_misses);
+    assert_eq!(delta_hm_eval, 40);
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

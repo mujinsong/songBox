@@ -21,7 +21,7 @@ pub struct AotArtifactInfo {
     pub can_fast_reset: bool,
 }
 
-/// Returns `true` when the module has exactly 1 memory, no mutable imported globals,
+/// Returns `true` when the module has at most 1 memory, no mutable imported globals,
 /// no exception tags, and no bulk-memory/table mutation operators that cannot be reset
 /// solely by restoring linear memory and exported mutable globals.
 pub fn check_can_fast_reset(wasm_bytes: &[u8]) -> bool {
@@ -74,7 +74,7 @@ pub fn check_can_fast_reset(wasm_bytes: &[u8]) -> bool {
             _ => {}
         }
     }
-    num_memories == 1
+    num_memories <= 1
 }
 
 fn check_mutable_global_valtype(vt: wasmparser::ValType) -> Result<()> {

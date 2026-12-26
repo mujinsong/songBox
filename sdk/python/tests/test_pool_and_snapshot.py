@@ -595,6 +595,92 @@ def test_round9_infinite_generator_step_batch_and_40kb_non_json_overflow(tmp_pat
     assert h_after != h_before
 
 
+def test_round10_large_escalate_and_escaped_expansion_stub(tmp_path):
+    pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "r10_pool",
+        num_workers=2,
+        default_fuel_budget=10_000_000,
+    )
+    [e0] = pool.create_envs(1, base_seed=101)
+    pool.step_transactional(
+        e0, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    pool.drain_outbox(e0)
+
+    reason = 'escalate "q"\n' + ("r" * 36_000)
+    esc = pool.step_transactional(
+        e0,
+        {"action": "escalate_to_compliance", "args": {"account_id": "ACC-1001", "reason": reason}},
+        fuel_budget=10_000_000,
+    )
+    assert esc.status == 0
+    assert esc.response["data"]["reason"] == reason
+    events = pool.drain_outbox(e0)
+    assert len(events) == 1 and events[0]["topic"] == "compliance.escalated"
+    assert json.loads(events[0]["payload_json"])["reason"] == reason
+    follow = pool.step_transactional(
+        e0, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+    )
+    assert follow.status == 0
+    snap0 = pool.snapshot(e0)
+    logical0, stored0, _, _ = pool.snapshot_stats(snap0)
+    assert stored0 <= 128 * 1024 and stored0 < logical0
+
+    [e1] = pool.create_envs(1, base_seed=102)
+    pool.step_transactional(
+        e1, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}
+    )
+    quotes_22k = '"' * 22_000
+    pool.register_http_stub(
+        "/risk/detail",
+        {"tier": "gold", "account_id": "ACC-1001"},
+        quotes_22k,
+    )
+    det = pool.step_transactional(
+        e1,
+        {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}},
+        fuel_budget=10_000_000,
+    )
+    assert det.status == 0
+    assert det.response["data"]["risk_stub"] == quotes_22k
+    snap = pool.snapshot(e1)
+    _, stored, _, is_cow = pool.snapshot_stats(snap)
+    assert is_cow is False and stored < 56 * 1024
+
+    # >16 KiB whitespace-padded init_config survives guest_init abi_reset_header.
+    large_init = (" " * 20_000) + '{"scenario":"high_risk_aml"}'
+    [e_init] = pool.create_envs(1, base_seed=103, init_config=large_init)
+    rst = pool.reset_batch([e_init], seeds=[104], configs=[large_init])
+    assert rst[0].status == 0 and rst[0].response["scenario"] == "high_risk_aml"
+
+    # 40 KiB unknown action overflows compact error cleanly as valid JSON.
+    unk = pool.step_transactional(
+        e_init,
+        json.dumps({"action": "u" * 40_000}),
+        fuel_budget=10_000_000,
+    )
+    assert unk.status == 3
+    assert unk.response["err"] == "PROTOCOL_ERROR"
+
+    # Msgpack codec parity: scalar "5" and float 68000.0 match JSON codec behavior.
+    mp_pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "r10_pool",
+        num_workers=1,
+        codec="msgpack",
+    )
+    [e_mp] = mp_pool.create_envs(1, base_seed=105)
+    sc = mp_pool.step_transactional(e_mp, "5")
+    assert sc.status == 3 and "action_must_be_object" in sc.response_json
+    fl = mp_pool.step_transactional(
+        e_mp,
+        '{"action":"issue_refund","args":{"account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000.0}}',
+    )
+    assert fl.status == 3 and "missing account_id, order_id, or amount_cents" in fl.response_json
+
+
+
 
 
 

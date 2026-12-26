@@ -705,6 +705,57 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err := json.Unmarshal([]byte(lspBatchRaw), &lspBatch); err != nil || len(lspBatch) != 1 || int(lspBatch[0]["id"].(float64)) != 19 {
 		t.Fatalf("expected only ping response id=19, got %s err=%v", lspBatchRaw, err)
 	}
+
+	// Round 10: 36 KiB escalate_to_compliance overflow staging + outbox integrity & anyOf nullable SchemaToMBTI.
+	reason36k := "go_esc \"q\"\n" + strings.Repeat("r", 36000)
+	escPayload, err := json.Marshal(map[string]any{
+		"action": "escalate_to_compliance",
+		"args": map[string]any{
+			"account_id": "ACC-1001",
+			"reason":     reason36k,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal escalate payload failed: %v", err)
+	}
+	_, _ = bigPool.DrainOutbox(bigEnvs[0])
+	escRes, err := bigPool.StepTransactional(bigEnvs[0], string(escPayload), 10_000_000)
+	if err != nil || escRes.Status != 0 {
+		t.Fatalf("Go 36KB escalate failed: status=%d err=%v", escRes.Status, err)
+	}
+	var parsedEsc map[string]any
+	if err := json.Unmarshal([]byte(escRes.ResponseJSON), &parsedEsc); err != nil {
+		t.Fatalf("36KB escalate response is not valid JSON: %v", err)
+	}
+	if got := fmtString(parsedEsc["data"].(map[string]any)["reason"]); got != reason36k {
+		t.Fatalf("36KB escalate reason mismatch: got len=%d want len=%d", len(got), len(reason36k))
+	}
+	escOutbox, err := bigPool.DrainOutbox(bigEnvs[0])
+	if err != nil || len(escOutbox) != 1 || escOutbox[0].Topic != "compliance.escalated" {
+		t.Fatalf("unexpected escalate outbox: %+v err=%v", escOutbox, err)
+	}
+	var obBody map[string]any
+	if err := json.Unmarshal([]byte(escOutbox[0].PayloadJSON), &obBody); err != nil || fmtString(obBody["reason"]) != reason36k {
+		t.Fatalf("36KB escalate outbox reason mismatch: err=%v len=%d", err, len(fmtString(obBody["reason"])))
+	}
+	anyOfContract, err := SchemaToMBTI("songbox/r10", `[{"name":"fetch","description":"Fetch","input_schema":{"type":"object","properties":{"q":{"anyOf":[{"type":"string"},{"type":"null"}]},"limit":{"oneOf":[{"type":"integer"},{"type":"null"}]}},"required":["q"]},"returns":"String"}]`)
+	if err != nil || !strings.Contains(anyOfContract.MBTI, "q: String?") || !strings.Contains(anyOfContract.MBTI, "limit: Int64?") || strings.Contains(anyOfContract.MBTI, "??") {
+		t.Fatalf("unexpected anyOf MBTI contract: %+v err=%v", anyOfContract, err)
+	}
+	largeInit := strings.Repeat(" ", 20000) + `{"scenario":"high_risk_aml"}`
+	largeInitEnvs, err := bigPool.CreateEnvs(1, 103, largeInit)
+	if err != nil || len(largeInitEnvs) != 1 {
+		t.Fatalf("Go >16KB initConfigJSON CreateEnvs failed: %v %v", largeInitEnvs, err)
+	}
+	unk40k := `{"action":"` + strings.Repeat("u", 40000) + `"}`
+	unkRes, err := bigPool.StepTransactional(largeInitEnvs[0], unk40k, 10_000_000)
+	if err != nil || unkRes.Status != 3 {
+		t.Fatalf("Go 40KB unknown action failed: status=%d err=%v", unkRes.Status, err)
+	}
+	var parsedUnk map[string]any
+	if err := json.Unmarshal([]byte(unkRes.ResponseJSON), &parsedUnk); err != nil || fmtString(parsedUnk["err"]) != "PROTOCOL_ERROR" {
+		t.Fatalf("40KB unknown action error must be valid JSON PROTOCOL_ERROR: %v %s", err, unkRes.ResponseJSON[:min(len(unkRes.ResponseJSON), 200)])
+	}
 }
 
 func fmtString(v any) string {

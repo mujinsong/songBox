@@ -773,22 +773,52 @@ impl SandboxPool {
             eager,
         ));
         let next_gen = env.generation.wrapping_add(1);
+        let state_hash_hex = if eager {
+            match w.try_compute_canonical_hash_and_repin(env_id, next_gen, &next_snap) {
+                Ok(Some(h)) => {
+                    let _ = next_snap.canonical_state_hash.set(h);
+                    hex_hash(&h)
+                }
+                Ok(None) => String::new(),
+                Err(err) => {
+                    let trap_kind = crate::worker::classify_trap(&err);
+                    w.invalidate_pin();
+                    self.telemetry.record_step_counters(
+                        exec.fuel_consumed,
+                        exec.memory_bytes,
+                        true,
+                        false,
+                        true,
+                    );
+                    let (sh, mh) =
+                        self.ensure_eager_hashes(&mut w, env_id, env.generation, &env.state);
+                    return Ok(StepOutcome {
+                        env_id,
+                        status: 3,
+                        response_json: format!(
+                            r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
+                            serde_json::to_string(&err.to_string())
+                                .unwrap_or_else(|_| "\"trap\"".into())
+                        ),
+                        prune_branch: false,
+                        fuel_consumed: exec.fuel_consumed,
+                        memory_bytes: exec.memory_bytes,
+                        latency_us: t0.elapsed().as_micros() as u64,
+                        trap_kind: Some(trap_kind),
+                        rolled_back: true,
+                        state_hash_hex: sh,
+                        memory_hash_hex: mh,
+                    });
+                }
+            }
+        } else {
+            w.pinned_env_id = Some(env_id);
+            w.pinned_generation = next_gen;
+            opt_hex_hash(next_snap.canonical_state_hash.get())
+        };
         env.state = Arc::clone(&next_snap);
         env.generation = next_gen;
         env.step_idx = 0;
-        w.pinned_env_id = Some(env_id);
-        w.pinned_generation = next_gen;
-        let state_hash_hex = if eager {
-            match w.try_compute_canonical_hash_and_repin(env_id, next_gen, &env.state) {
-                Ok(Some(h)) => {
-                    let _ = env.state.canonical_state_hash.set(h);
-                    hex_hash(&h)
-                }
-                _ => String::new(),
-            }
-        } else {
-            opt_hex_hash(next_snap.canonical_state_hash.get())
-        };
         Ok(StepOutcome {
             env_id,
             status: exec.status,
@@ -1472,14 +1502,23 @@ impl SandboxPool {
                 out.extend(computed);
             } else {
                 let chunk_len = (rest.len() / (threads * 4)).clamp(8, 256);
-                let chunks: Vec<Vec<String>> = self.rayon_pool.install(|| {
+                let chunks: Vec<(Vec<String>, u64, u64)> = self.rayon_pool.install(|| {
                     rest.par_chunks(chunk_len)
                         .map(|slice| {
                             let lease = self.workers.acquire(0);
                             let mut w = lease.worker();
                             let mut local = Vec::with_capacity(slice.len());
+                            let mut local_hits = 0u64;
+                            let mut local_misses = 0u64;
                             for &id in slice {
-                                let env_arc = self.get_env_arc(id)?;
+                                let env_arc = match self.get_env_arc(id) {
+                                    Ok(a) => a,
+                                    Err(e) => {
+                                        self.telemetry
+                                            .record_worker_hits_misses(local_hits, local_misses);
+                                        return Err(e);
+                                    }
+                                };
                                 let (snap, gen) = {
                                     let env = env_arc.lock();
                                     (Arc::clone(&env.state), env.generation)
@@ -1492,34 +1531,54 @@ impl SandboxPool {
                                     && w.pinned_generation == gen
                                 {
                                     self.sync_worker_stubs(&mut w);
-                                    self.telemetry.record_worker_hit();
+                                    local_hits += 1;
                                     match w.try_compute_canonical_hash_and_repin(id, gen, &snap) {
                                         Ok(Some(h)) => h,
                                         Ok(None) => {
+                                            self.telemetry.record_worker_hits_misses(
+                                                local_hits,
+                                                local_misses,
+                                            );
                                             return Err(SongBoxError::ProtocolError(
                                                 "guest_canonical_state returned invalid MMIO output"
                                                     .into(),
                                             ));
                                         }
                                         Err(e) => {
+                                            self.telemetry.record_worker_hits_misses(
+                                                local_hits,
+                                                local_misses,
+                                            );
                                             return Err(SongBoxError::ProtocolError(format!(
                                                 "guest_canonical_state trapped: {e}"
                                             )));
                                         }
                                     }
                                 } else {
-                                    self.telemetry.record_worker_miss();
-                                    w.restore_triplet(id, gen, &snap)?;
+                                    local_misses += 1;
+                                    if let Err(e) = w.restore_triplet(id, gen, &snap) {
+                                        self.telemetry
+                                            .record_worker_hits_misses(local_hits, local_misses);
+                                        return Err(e);
+                                    }
                                     self.sync_worker_stubs(&mut w);
                                     match w.try_compute_canonical_hash_for(&snap) {
                                         Ok(Some(h)) => h,
                                         Ok(None) => {
+                                            self.telemetry.record_worker_hits_misses(
+                                                local_hits,
+                                                local_misses,
+                                            );
                                             return Err(SongBoxError::ProtocolError(
                                                 "guest_canonical_state returned invalid MMIO output"
                                                     .into(),
                                             ));
                                         }
                                         Err(e) => {
+                                            self.telemetry.record_worker_hits_misses(
+                                                local_hits,
+                                                local_misses,
+                                            );
                                             return Err(SongBoxError::ProtocolError(format!(
                                                 "guest_canonical_state trapped: {e}"
                                             )));
@@ -1529,13 +1588,19 @@ impl SandboxPool {
                                 let _ = snap.canonical_state_hash.set(hash);
                                 local.push(hex_hash(&hash));
                             }
-                            Ok(local)
+                            Ok((local, local_hits, local_misses))
                         })
                         .collect::<Result<Vec<_>>>()
                 })?;
-                for chunk in chunks {
+                let mut total_hits = 0u64;
+                let mut total_misses = 0u64;
+                for (chunk, hits, misses) in chunks {
+                    total_hits += hits;
+                    total_misses += misses;
                     out.extend(chunk);
                 }
+                self.telemetry
+                    .record_worker_hits_misses(total_hits, total_misses);
             }
         }
         Ok(out)
@@ -1580,10 +1645,6 @@ impl SandboxPool {
         } else if let Some(h) = exec.canonical_state_hash {
             let _ = snap.canonical_state_hash.set(h);
             hex_hash(&h)
-        } else if let Some(ref canon) = exec.canonical_guest_json {
-            let h = TripletSnapshot::compute_canonical_state_hash(canon, &snap.host_ctx);
-            let _ = snap.canonical_state_hash.set(h);
-            hex_hash(&h)
         } else {
             String::new()
         };
@@ -1626,25 +1687,38 @@ impl SandboxPool {
             return results.into_iter().collect();
         }
         let chunk_len = (env_ids.len() / (threads * 4)).clamp(8, 256);
-        let chunks: Vec<Vec<EvalOutcome>> = self.rayon_pool.install(|| {
+        let chunks: Vec<(Vec<EvalOutcome>, u64, u64, u64)> = self.rayon_pool.install(|| {
             env_ids
                 .par_chunks(chunk_len)
                 .map(|slice| {
                     let lease = self.workers.acquire(0);
                     let mut w = lease.worker();
                     let mut local = Vec::with_capacity(slice.len());
+                    let mut local_hits = 0u64;
+                    let mut local_misses = 0u64;
+                    let mut local_verifies = 0u64;
                     for &env_id in slice {
                         let t0 = Instant::now();
-                        let env_arc = self.get_env_arc(env_id)?;
+                        let env_arc = match self.get_env_arc(env_id) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                self.telemetry.record_verifies(
+                                    local_verifies,
+                                    local_hits,
+                                    local_misses,
+                                );
+                                return Err(e);
+                            }
+                        };
                         let (snap, gen) = {
                             let env = env_arc.lock();
                             (Arc::clone(&env.state), env.generation)
                         };
                         let cached_hash = snap.canonical_state_hash.get().copied();
-                        let exec = if w.pinned_env_id == Some(env_id)
+                        let exec_res = if w.pinned_env_id == Some(env_id)
                             && w.pinned_generation == gen
                         {
-                            self.telemetry.record_worker_hit();
+                            local_hits += 1;
                             self.sync_worker_stubs(&mut w);
                             w.call_verify_and_repin(
                                 env_id,
@@ -1653,34 +1727,45 @@ impl SandboxPool {
                                 self.config.default_fuel_budget,
                                 self.config.default_epoch_deadline_ms,
                                 cached_hash.is_none(),
-                            )?
+                            )
                         } else {
-                            self.telemetry.record_worker_miss();
-                            w.restore_triplet(env_id, gen, &snap)?;
+                            local_misses += 1;
+                            if let Err(e) = w.restore_triplet(env_id, gen, &snap) {
+                                self.telemetry.record_verifies(
+                                    local_verifies,
+                                    local_hits,
+                                    local_misses,
+                                );
+                                return Err(e);
+                            }
                             self.sync_worker_stubs(&mut w);
                             w.call_verify_for(
                                 &snap,
                                 self.config.default_fuel_budget,
                                 self.config.default_epoch_deadline_ms,
                                 cached_hash.is_none(),
-                            )?
+                            )
+                        };
+                        let exec = match exec_res {
+                            Ok(x) => x,
+                            Err(e) => {
+                                self.telemetry.record_verifies(
+                                    local_verifies,
+                                    local_hits,
+                                    local_misses,
+                                );
+                                return Err(e);
+                            }
                         };
                         let state_hash_hex = if let Some(h) = cached_hash {
                             hex_hash(&h)
                         } else if let Some(h) = exec.canonical_state_hash {
                             let _ = snap.canonical_state_hash.set(h);
                             hex_hash(&h)
-                        } else if let Some(ref canon) = exec.canonical_guest_json {
-                            let h = TripletSnapshot::compute_canonical_state_hash(
-                                canon,
-                                &snap.host_ctx,
-                            );
-                            let _ = snap.canonical_state_hash.set(h);
-                            hex_hash(&h)
                         } else {
                             String::new()
                         };
-                        self.telemetry.record_verify();
+                        local_verifies += 1;
                         let (score, hard_gate_passed) =
                             extract_eval_score_and_gate(&exec.response_json, exec.status);
                         local.push(EvalOutcome {
@@ -1694,14 +1779,22 @@ impl SandboxPool {
                             hard_gate_passed,
                         });
                     }
-                    Ok(local)
+                    Ok((local, local_verifies, local_hits, local_misses))
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
         let mut out = Vec::with_capacity(env_ids.len());
-        for chunk in chunks {
+        let mut total_verifies = 0u64;
+        let mut total_hits = 0u64;
+        let mut total_misses = 0u64;
+        for (chunk, verifies, hits, misses) in chunks {
+            total_verifies += verifies;
+            total_hits += hits;
+            total_misses += misses;
             out.extend(chunk);
         }
+        self.telemetry
+            .record_verifies(total_verifies, total_hits, total_misses);
         Ok(out)
     }
 

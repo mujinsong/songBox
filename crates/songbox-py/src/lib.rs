@@ -522,8 +522,9 @@ impl PySandboxPool {
             .map_err(py_err)
     }
 
-    fn memory_hash(&self, env_id: u64) -> PyResult<String> {
-        self.inner.memory_hash_hex(env_id).map_err(py_err)
+    fn memory_hash(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
+        py.allow_threads(|| self.inner.memory_hash_hex(env_id))
+            .map_err(py_err)
     }
 
     fn evaluate(&self, py: Python<'_>, env_id: u64) -> PyResult<PyEvalOutcome> {
@@ -555,12 +556,17 @@ impl PySandboxPool {
         Ok(opt.map(|bytes| PyBytes::new(py, &bytes)))
     }
 
-    fn write_memfs(&self, env_id: u64, path: &str, data: &[u8]) -> PyResult<bool> {
-        self.inner.write_memfs(env_id, path, data).map_err(py_err)
+    fn write_memfs(&self, py: Python<'_>, env_id: u64, path: &str, data: &[u8]) -> PyResult<bool> {
+        let p = path.to_string();
+        let buf = data.to_vec();
+        py.allow_threads(|| self.inner.write_memfs(env_id, &p, &buf))
+            .map_err(py_err)
     }
 
-    fn drain_outbox(&self, env_id: u64) -> PyResult<String> {
-        let events = self.inner.drain_outbox(env_id).map_err(py_err)?;
+    fn drain_outbox(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
+        let events = py
+            .allow_threads(|| self.inner.drain_outbox(env_id))
+            .map_err(py_err)?;
         serde_json::to_string(&events).map_err(py_err)
     }
 

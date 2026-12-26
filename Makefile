@@ -33,7 +33,7 @@ test: moon-build py-install
 	cd moonbit/guest-sdk && moon test --target wasm
 	cargo test --workspace --release --offline
 	$(ROOT)/.venv/bin/pytest -v sdk/python/tests
-	cd sdk/go && CGO_ENABLED=1 go test -v ./...
+	cd sdk/go && CGO_ENABLED=1 go test -count=1 -v ./...
 
 bench: py-install
 	$(ROOT)/.venv/bin/python benchmarks/run_benchmark.py

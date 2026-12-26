@@ -599,3 +599,42 @@ def test_round9_batch_groups_reclaims_roots_and_escaped_terminal_action(tmp_path
         assert 0 in info["eval_outcomes"]
 
 
+def test_round10_autoreset_preserves_per_env_configs(tmp_path):
+    from songbox.rl import _extract_action_name
+
+    assert (
+        _extract_action_name(
+            '{"action":"submit\\/resolution","args":{}}', {"submit/resolution"}
+        )
+        == "submit/resolution"
+    )
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r10_rl", num_workers=2)
+    with VectorSandboxEnv(
+        pool,
+        num_envs=2,
+        base_seed=10,
+        init_config={"scenario": "false_positive_refund"},
+        max_turns=4,
+        autoreset=True,
+    ) as vec:
+        vec.reset(
+            configs=[
+                {"scenario": "high_risk_aml"},
+                {"scenario": "false_positive_refund"},
+            ]
+        )
+        # Trigger R1 compliance violation termination on env 0 only.
+        obs, rewards, term, trunc, info = vec.step(
+            [
+                {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},
+                {"action": "lookup_customer", "args": {"user_id": "USR-1001"}},
+            ]
+        )
+        assert term == [True, False]
+        assert trunc == [False, False]
+        assert rewards[0] == -1.0
+        assert obs[0]["scenario"] == "high_risk_aml"
+        assert info["final_observation"][0]["err"] == "COMPLIANCE_VIOLATION"
+
+
+

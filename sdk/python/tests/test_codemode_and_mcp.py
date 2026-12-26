@@ -544,4 +544,57 @@ def test_round9_nullable_mbti_and_lsp_notifications(tmp_path):
     assert len(batch) == 1 and batch[0]["id"] == 5
 
 
+def test_round10_anyof_mbti_and_mut_field_discovery(tmp_path):
+    contract = CodeModeEngine.schema_to_mbti(
+        "songbox/r10",
+        [
+            {
+                "name": "fetch",
+                "description": "Fetch",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "q": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "limit": {"oneOf": [{"type": "integer"}, {"type": "null"}]},
+                    },
+                    "required": ["q"],
+                },
+                "returns": "String",
+            }
+        ],
+    )
+    assert "q: String?" in contract["mbti"]
+    assert "limit: Int64?" in contract["mbti"]
+    assert "??" not in contract["mbti"]
+
+    ws = tmp_path / "r10_ws"
+    (ws / "src" / "tools").mkdir(parents=True)
+    (ws / "src" / "runner").mkdir(parents=True)
+    (ws / "moon.mod").write_text(
+        'name = "songbox/r10"\nversion = "0.1.0"\npreferred_target = "wasm"\nsource = "src"\n',
+        encoding="utf-8",
+    )
+    (ws / "src" / "tools" / "moon.pkg").write_text("", encoding="utf-8")
+    (ws / "src" / "tools" / "sym.mbt").write_text(
+        "pub(all) struct Foo {\n  mut mut_only_field : Int64 // trailing\n  pub mut pub_mut_field : String\n}\n"
+        "pub(all) struct InlineBar { mut inline_balance : Int64; pub inline_tag : String }\n"
+        "pub fn Foo::custom_method(_self : Foo) -> Int32 { 0 }\n",
+        encoding="utf-8",
+    )
+    (ws / "src" / "runner" / "moon.pkg").write_text(
+        'import {\n  "songbox/r10/tools",\n}\n',
+        encoding="utf-8",
+    )
+    cm = CodeModeEngine(ws, cache_dir=tmp_path / "r10_cm", moon_bin=MOON_BIN, moon_home=MOON_HOME)
+    d1 = cm.check_and_distill("pub fn skill_run(x : @tools.Foo) -> Int64 { x.mut_only_fild }\n")
+    assert d1.ok is False and "mut_only_field" in d1.compact_prompt
+    d2 = cm.check_and_distill("pub fn skill_run(x : @tools.Foo) -> String { x.pub_mut_fild }\n")
+    assert d2.ok is False and "pub_mut_field" in d2.compact_prompt
+    d3 = cm.check_and_distill("pub fn skill_run(x : @tools.Foo) -> Int32 { x.custom_mthod() }\n")
+    assert d3.ok is False and "custom_method" in d3.compact_prompt
+    d4 = cm.check_and_distill("pub fn skill_run(x : @tools.InlineBar) -> Int64 { x.inline_balnce }\n")
+    assert d4.ok is False and "inline_balance" in d4.compact_prompt
+
+
+
 

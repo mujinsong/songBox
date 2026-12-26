@@ -76,6 +76,10 @@ class McpSandboxServer:
                 and "id" not in parsed
             )
             resp = self.handle_request(line)
-            if not is_notification and not (isinstance(resp, list) and len(resp) == 0):
+            if (
+                resp is not None
+                and not is_notification
+                and not (isinstance(resp, list) and len(resp) == 0)
+            ):
                 sys.stdout.write(json.dumps(resp) + "\n")
                 sys.stdout.flush()

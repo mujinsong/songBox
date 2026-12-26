@@ -289,6 +289,22 @@ impl TelemetryHub {
         self.total_verifications.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_worker_hits_misses(&self, hits: u64, misses: u64) {
+        if hits > 0 {
+            self.worker_hot_hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses > 0 {
+            self.worker_hot_misses.fetch_add(misses, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_verifies(&self, count: u64, hits: u64, misses: u64) {
+        if count > 0 {
+            self.total_verifications.fetch_add(count, Ordering::Relaxed);
+        }
+        self.record_worker_hits_misses(hits, misses);
+    }
+
     pub fn record_worker_hit(&self) {
         self.worker_hot_hits.fetch_add(1, Ordering::Relaxed);
     }

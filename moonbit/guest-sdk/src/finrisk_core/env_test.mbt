@@ -1371,3 +1371,88 @@ test "r9_40kb_non_json_risk_detail_and_staged_out_free" {
   assert_eq(out_buf.length(), 65536)
   assert_eq(heap_arr.length(), raw_bytes.length() + 512)
 }
+
+///|
+test "r10_escalate_large_reason_overflow_staging" {
+  let out_buf = FixedArray::make(32768, b'\x00')
+  let out_ptr = @sdk.fixed_bytes_ptr(out_buf)
+  let emitted : Array[(String, String)] = []
+  let fx : @finrisk_core.HostEffects = {
+    http_call: fn(_e, _q) { Err("unused") },
+    fs_write: fn(_p, _d) { true },
+    emit_outbox: fn(topic, payload) {
+      emitted.push((topic, payload))
+      true
+    },
+    emit_outbox_mem: None,
+    http_call_mem: None,
+    fs_write_mem: None,
+  }
+  let env = @finrisk_core.EnvState::init_scenario("false_positive_refund")
+  ignore(env.step(VerifyKyc(user_id="USR-1001", kyc_pin="4829"), 100L, 0UL, fx))
+  let reason = "note \"q\"\n" + String::make(34991, 'r')
+  assert_eq(reason.length(), 35000)
+  let act = @finrisk_core.AgentAction::EscalateToCompliance(
+    account_id="ACC-1001",
+    reason~,
+  )
+  let (st, out_len, prune) = env.step_to_mem(out_ptr, 32768, act, 200L, 0UL, fx)
+  assert_eq(st, @sdk.STATUS_OK)
+  assert_false(prune)
+  assert_true(out_len > 35000)
+  assert_eq(emitted.length(), 1)
+  assert_eq(emitted[0].0, "compliance.escalated")
+  match @json.parse(emitted[0].1) {
+    Json::Object(m) => {
+      assert_eq(@finrisk_core.get_str(m, "account_id"), Some("ACC-1001"))
+      assert_eq(@finrisk_core.get_str(m, "reason"), Some(reason))
+    }
+    _ => fail("expected emitted outbox JSON object")
+  }
+  let saved_hdr = FixedArray::make(8, 0)
+  for i = 0; i < 8; i = i + 1 {
+    saved_hdr[i] = @sdk.mem_load32(i * 4)
+  }
+  let dyn_ptr = @sdk.abi_alloc(20000)
+  assert_true(dyn_ptr >= @sdk.OUT_BUF_BASE + @sdk.OUT_BUF_CAP)
+  @sdk.mem_store8(dyn_ptr, 0x5A)
+  @sdk.mem_store8(dyn_ptr + 128, 0x5A)
+  @sdk.abi_reset_header()
+  assert_eq(@sdk.mem_load8_u(dyn_ptr + 128), 0x5A)
+  assert_eq(@sdk.abi_alloc(300000), -1)
+  @sdk.abi_free(dyn_ptr, 20000)
+  assert_eq(@sdk.mem_load8_u(dyn_ptr), 0)
+  assert_eq(@sdk.mem_load8_u(dyn_ptr + 128), 0)
+  @sdk.abi_free(out_ptr, 0)
+  for i = 0; i < 8; i = i + 1 {
+    @sdk.mem_store32(i * 4, saved_hdr[i])
+  }
+
+  let mp_scalar : FixedArray[Byte] = [b'\x05']
+  assert_eq(@sdk.read_payload_utf8(@sdk.fixed_bytes_ptr(mp_scalar), 1), "5")
+
+  // MessagePack map {"action":"issue_refund","account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000.0}
+  let mp_float : FixedArray[Byte] = [
+    b'\x84',
+    b'\xa6', b'a', b'c', b't', b'i', b'o', b'n',
+    b'\xac', b'i', b's', b's', b'u', b'e', b'_', b'r', b'e', b'f', b'u', b'n', b'd',
+    b'\xaa', b'a', b'c', b'c', b'o', b'u', b'n', b't', b'_', b'i', b'd',
+    b'\xa8', b'A', b'C', b'C', b'-', b'1', b'0', b'0', b'1',
+    b'\xa8', b'o', b'r', b'd', b'e', b'r', b'_', b'i', b'd',
+    b'\xa8', b'O', b'R', b'D', b'-', b'9', b'0', b'0', b'1',
+    b'\xac', b'a', b'm', b'o', b'u', b'n', b't', b'_', b'c', b'e', b'n', b't', b's',
+    b'\xcb', b'\x40', b'\xf0', b'\x9a', b'\x00', b'\x00', b'\x00', b'\x00', b'\x00',
+  ]
+  let decoded = @sdk.read_payload_utf8(
+    @sdk.fixed_bytes_ptr(mp_float),
+    mp_float.length(),
+  )
+  assert_true(decoded.contains("68000.0"))
+  match @finrisk_core.parse_action(decoded) {
+    Ok(_) => fail("expected float amount_cents to be rejected")
+    Err(_) => ()
+  }
+  assert_eq(mp_scalar.length(), 1)
+  assert_eq(mp_float.length(), 81)
+  assert_eq(out_buf.length(), 32768)
+}

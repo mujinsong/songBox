@@ -2,6 +2,9 @@
 /// Core Wasm linear-memory MMIO ABI runtime helpers.
 
 ///|
+const MAX_DYNAMIC_INPUT_BYTES : Int32 = 262144
+
+///|
 pub fn abi_reset_header() -> Unit {
   mem_store32(HDR_MAGIC, MMIO_MAGIC)
   mem_store32(HDR_VERSION, MMIO_VERSION)
@@ -29,6 +32,12 @@ pub fn abi_alloc(size : Int32) -> Int32 {
   } else if size <= IN_BUF_CAP {
     mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE + size)
     IN_BUF_BASE
+  } else if size <= MAX_DYNAMIC_INPUT_BYTES {
+    clear_overflow_in_pin()
+    let arr = FixedArray::make(size, b'\x00')
+    let ptr = fixed_bytes_ptr(arr)
+    overflow_in_pin.val = arr
+    ptr
   } else {
     -1
   }
@@ -37,6 +46,11 @@ pub fn abi_alloc(size : Int32) -> Int32 {
 ///|
 pub fn abi_free(ptr : Int32, _size : Int32) -> Unit {
   mem_store32(HDR_ALLOC_CURSOR, IN_BUF_BASE)
+  let in_arr = overflow_in_pin.val
+  if in_arr.length() > 0 && ptr == fixed_bytes_ptr(in_arr) {
+    clear_overflow_in_pin()
+    return
+  }
   if ptr >= OUT_BUF_BASE + OUT_BUF_CAP {
     clear_overflow_pins()
   }
@@ -98,6 +112,9 @@ pub fn commit_mmio_output(
 }
 
 ///|
+let overflow_in_pin : Ref[FixedArray[Byte]] = Ref([])
+
+///|
 let overflow_out_pin : Ref[Bytes] = Ref(b"")
 
 ///|
@@ -108,6 +125,16 @@ let staged_overflow_out : Ref[Bytes?] = Ref(None)
 
 ///|
 let staged_overflow_slice : Ref[(Int32, Int32)?] = Ref(None)
+
+///|
+fn clear_overflow_in_pin() -> Unit {
+  let arr = overflow_in_pin.val
+  if arr.length() > 0 {
+    mem_fill(fixed_bytes_ptr(arr), 0, arr.length())
+    ignore(arr.length())
+    overflow_in_pin.val = []
+  }
+}
 
 ///|
 fn clear_overflow_arr_pin() -> Unit {

@@ -284,9 +284,18 @@ func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]
 	if configs == nil {
 		configs = []string{}
 	}
-	idsB, _ := json.Marshal(envIDs)
-	seedsB, _ := json.Marshal(seeds)
-	cfgsB, _ := json.Marshal(configs)
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return nil, err
+	}
+	seedsB, err := json.Marshal(seeds)
+	if err != nil {
+		return nil, err
+	}
+	cfgsB, err := json.Marshal(configs)
+	if err != nil {
+		return nil, err
+	}
 	cIDs := C.CString(string(idsB))
 	cSeeds := C.CString(string(seedsB))
 	cCfgs := C.CString(string(cfgsB))
@@ -321,8 +330,14 @@ func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, 
 	if actions == nil {
 		actions = []string{}
 	}
-	idsB, _ := json.Marshal(envIDs)
-	actsB, _ := json.Marshal(actions)
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return nil, err
+	}
+	actsB, err := json.Marshal(actions)
+	if err != nil {
+		return nil, err
+	}
 	cIDs := C.CString(string(idsB))
 	cActs := C.CString(string(actsB))
 	defer C.free(unsafe.Pointer(cIDs))
@@ -659,7 +674,10 @@ func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
 	if len(envIDs) == 0 {
 		return []string{}, nil
 	}
-	idsB, _ := json.Marshal(envIDs)
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return nil, err
+	}
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
 	runtime.LockOSThread()
@@ -701,7 +719,10 @@ func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
 	if len(envIDs) == 0 {
 		return []EvalOutcome{}, nil
 	}
-	idsB, _ := json.Marshal(envIDs)
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return nil, err
+	}
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
 	runtime.LockOSThread()
@@ -777,7 +798,10 @@ func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
 	if len(envIDs) == 0 {
 		return 0, nil
 	}
-	idsB, _ := json.Marshal(envIDs)
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return 0, err
+	}
 	cIDs := C.CString(string(idsB))
 	defer C.free(unsafe.Pointer(cIDs))
 	runtime.LockOSThread()

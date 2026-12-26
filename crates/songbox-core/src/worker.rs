@@ -33,7 +33,6 @@ pub struct WorkerExecResult {
     pub fuel_consumed: u64,
     pub memory_bytes: usize,
     pub trap_kind: Option<String>,
-    pub canonical_guest_json: Option<Vec<u8>>,
     pub canonical_state_hash: Option<[u8; 32]>,
 }
 
@@ -139,6 +138,9 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          out_cap: i32|
          -> i32 {
             caller.data_mut().bus_touched = true;
+            if !caller.data().host_ctx.policy.allow_memfs {
+                return -1;
+            }
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -183,6 +185,12 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          data_len: i32|
          -> i32 {
             caller.data_mut().bus_touched = true;
+            {
+                let pol = &caller.data().host_ctx.policy;
+                if !pol.allow_memfs || data_len < 0 || (data_len as usize) > pol.max_memfs_bytes {
+                    return -1;
+                }
+            }
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -225,6 +233,9 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          out_cap: i32|
          -> i32 {
             caller.data_mut().bus_touched = true;
+            if caller.data().host_ctx.policy.allowed_http_prefixes.is_empty() {
+                return -1;
+            }
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -269,6 +280,12 @@ pub fn build_songbox_linker(engine: &Engine) -> Result<Linker<StoreData>> {
          data_len: i32|
          -> i32 {
             caller.data_mut().bus_touched = true;
+            {
+                let ctx = &caller.data().host_ctx;
+                if !ctx.policy.allow_outbox || ctx.outbox.len() >= ctx.policy.max_outbox_entries {
+                    return -1;
+                }
+            }
             let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                 return -1;
             };
@@ -843,92 +860,6 @@ impl HotWorker {
         )
     }
 
-    fn try_read_canonical_guest_state(
-        &mut self,
-    ) -> std::result::Result<Option<Vec<u8>>, anyhow::Error> {
-        if self.fn_canonical.is_none() {
-            return Ok(Some(Vec::new()));
-        }
-        self.clear_loaded_stamps();
-        let _ = self
-            .store
-            .set_fuel(self.default_fuel_budget.max(1_000_000));
-        self.store
-            .set_epoch_deadline(self.default_epoch_deadline_ms.max(50));
-        let Some(ref fn_canon) = self.fn_canonical else {
-            return Ok(Some(Vec::new()));
-        };
-        fn_canon.call(&mut self.store, ())?;
-        let extracted = {
-            let data = self.memory.data(&self.store);
-            if data.len() < HDR_END {
-                None
-            } else {
-                let read_u32 = |off: usize| -> u32 {
-                    u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
-                };
-                if read_u32(HDR_MAGIC) != MMIO_MAGIC || read_u32(HDR_VERSION) != MMIO_VERSION {
-                    None
-                } else {
-                    let out_ptr = read_u32(HDR_OUT_PTR) as usize;
-                    let out_len = read_u32(HDR_OUT_LEN) as usize;
-                    out_ptr
-                        .checked_add(out_len)
-                        .filter(|&end| end <= data.len())
-                        .map(|end| (data[out_ptr..end].to_vec(), out_ptr, out_len))
-                }
-            }
-        };
-        match extracted {
-            Some((bytes, out_ptr, out_len)) => {
-                self.zero_dirty_mmio(0, 0, out_ptr, out_len);
-                Ok(Some(bytes))
-            }
-            None => {
-                self.zero_dirty_mmio(0, 0, 0, 0);
-                Ok(None)
-            }
-        }
-    }
-
-    fn read_canonical_guest_state(&mut self) -> Option<Vec<u8>> {
-        self.try_read_canonical_guest_state().ok().flatten()
-    }
-
-    /// Computes canonical guest state bytes on demand when `state_hash()` is called on an uncached snapshot.
-    /// Preserves known-zero MMIO prefix pointers on success while invalidating heap pinning.
-    pub fn compute_canonical_guest_state(&mut self) -> Vec<u8> {
-        match self.read_canonical_guest_state() {
-            Some(bytes) => {
-                self.invalidate_heap_pin();
-                bytes
-            }
-            None => {
-                self.invalidate_pin();
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn try_compute_canonical_guest_state(
-        &mut self,
-    ) -> std::result::Result<Option<Vec<u8>>, anyhow::Error> {
-        match self.try_read_canonical_guest_state() {
-            Ok(Some(bytes)) => {
-                self.invalidate_heap_pin();
-                Ok(Some(bytes))
-            }
-            Ok(None) => {
-                self.invalidate_pin();
-                Ok(None)
-            }
-            Err(e) => {
-                self.invalidate_pin();
-                Err(e)
-            }
-        }
-    }
-
     fn try_hash_canonical_guest_state(
         &mut self,
         host_ctx: &HostCtx,
@@ -1078,68 +1009,6 @@ impl HotWorker {
         self.dirty_high_water = mem_len;
     }
 
-    pub fn try_compute_canonical_guest_state_for(
-        &mut self,
-        snap: &TripletSnapshot,
-    ) -> std::result::Result<Option<Vec<u8>>, anyhow::Error> {
-        match self.try_read_canonical_guest_state() {
-            Ok(Some(bytes)) => {
-                self.preserve_clean_stamps_after_readonly(snap);
-                Ok(Some(bytes))
-            }
-            Ok(None) => {
-                self.invalidate_pin();
-                Ok(None)
-            }
-            Err(e) => {
-                self.invalidate_pin();
-                Err(e)
-            }
-        }
-    }
-
-    /// Computes canonical guest state bytes and repairs any scratch heap diffs in place so
-    /// this worker remains hot-pinned to `(env_id, generation)`.
-    pub fn compute_canonical_and_repin(
-        &mut self,
-        env_id: u64,
-        generation: u64,
-        snap: &TripletSnapshot,
-    ) -> Vec<u8> {
-        match self.read_canonical_guest_state() {
-            Some(bytes) => {
-                self.repin_after_readonly(env_id, generation, snap);
-                bytes
-            }
-            None => {
-                self.invalidate_pin();
-                Vec::new()
-            }
-        }
-    }
-
-    pub fn try_compute_canonical_and_repin(
-        &mut self,
-        env_id: u64,
-        generation: u64,
-        snap: &TripletSnapshot,
-    ) -> std::result::Result<Option<Vec<u8>>, anyhow::Error> {
-        match self.try_read_canonical_guest_state() {
-            Ok(Some(bytes)) => {
-                self.repin_after_readonly(env_id, generation, snap);
-                Ok(Some(bytes))
-            }
-            Ok(None) => {
-                self.invalidate_pin();
-                Ok(None)
-            }
-            Err(e) => {
-                self.invalidate_pin();
-                Err(e)
-            }
-        }
-    }
-
     pub fn init_fresh(
         &mut self,
         host_ctx: HostCtx,
@@ -1285,44 +1154,6 @@ impl HotWorker {
         }
     }
 
-    pub fn call_verify(
-        &mut self,
-        fuel_budget: u64,
-        epoch_deadline_ticks: u64,
-        need_canonical_state: bool,
-    ) -> Result<WorkerExecResult> {
-        let res = self.exec_with_payload(
-            CallKind::Verify,
-            "",
-            fuel_budget,
-            epoch_deadline_ticks,
-            false,
-        );
-        // Temporary Perceus allocations during `guest_verify` must not leave stale pinned heap state,
-        // while keeping known-zero MMIO prefix pointers intact on clean non-trapping returns.
-        match res {
-            Ok(mut exec) if exec.trap_kind.is_none() => {
-                if need_canonical_state {
-                    match self.try_read_canonical_guest_state() {
-                        Ok(Some(bytes)) => {
-                            exec.canonical_guest_json = Some(bytes);
-                        }
-                        Ok(None) | Err(_) => {
-                            self.invalidate_pin();
-                            return Ok(exec);
-                        }
-                    }
-                }
-                self.invalidate_heap_pin();
-                Ok(exec)
-            }
-            other => {
-                self.invalidate_pin();
-                other
-            }
-        }
-    }
-
     fn exec_with_payload(
         &mut self,
         kind: CallKind,
@@ -1343,7 +1174,6 @@ impl HotWorker {
                 fuel_consumed: 0,
                 memory_bytes: self.memory.data_size(&self.store),
                 trap_kind: None,
-                canonical_guest_json: None,
                 canonical_state_hash: None,
             });
         }
@@ -1379,8 +1209,7 @@ impl HotWorker {
                         fuel_consumed: start_fuel.saturating_sub(remaining_fuel),
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: None,
-                        canonical_guest_json: None,
-                        canonical_state_hash: None,
+                                canonical_state_hash: None,
                     });
                 }
                 Err(e) => {
@@ -1397,8 +1226,7 @@ impl HotWorker {
                         fuel_consumed: start_fuel.saturating_sub(remaining_fuel),
                         memory_bytes: self.memory.data_size(&self.store),
                         trap_kind: Some(trap_kind),
-                        canonical_guest_json: None,
-                        canonical_state_hash: None,
+                                canonical_state_hash: None,
                     });
                 }
             }
@@ -1423,8 +1251,7 @@ impl HotWorker {
                     fuel_consumed: start_fuel.saturating_sub(remaining_fuel),
                     memory_bytes: mem_size,
                     trap_kind: Some("MemoryOutOfBounds".to_string()),
-                    canonical_guest_json: None,
-                    canonical_state_hash: None,
+                        canonical_state_hash: None,
                 });
             };
             self.memory.data_mut(&mut self.store)[start..end].copy_from_slice(&encoded);
@@ -1456,16 +1283,19 @@ impl HotWorker {
                 fuel_consumed,
                 memory_bytes: mem_bytes,
                 trap_kind: Some(trap_kind),
-                canonical_guest_json: None,
                 canonical_state_hash: None,
             });
         }
 
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
+        let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
         if len > 0 && !use_static_in_buf {
+            let _ = self.store.set_fuel(effective_budget.max(100_000));
+            self.store
+                .set_epoch_deadline(epoch_deadline_ticks.max(50));
             if let Err(err) = self.fn_free.call(&mut self.store, (ptr, len)) {
                 let trap_kind = classify_trap(&err);
-                let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-                let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
                 if commit_outbox_on_ok {
                     self.store.data_mut().host_ctx.rollback_uncommitted_outbox();
                 }
@@ -1474,20 +1304,17 @@ impl HotWorker {
                     status: 3,
                     response_json: format!(
                         r#"{{"ok":false,"err":"TRAP","trap":"{trap_kind}","detail":{}}}"#,
-                        serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"trap\"".into())
+                        serde_json::to_string(&err.to_string())
+                            .unwrap_or_else(|_| "\"trap\"".into())
                     ),
                     prune_branch: false,
                     fuel_consumed,
                     memory_bytes: mem_bytes,
                     trap_kind: Some(trap_kind),
-                    canonical_guest_json: None,
                     canonical_state_hash: None,
                 });
             }
         }
-        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-        let fuel_consumed = start_fuel.saturating_sub(remaining_fuel);
-        let (status, response_json, prune_branch, out_ptr, out_len) = self.read_mmio_output();
         if commit_outbox_on_ok && out_ptr >= MMIO_SCRATCH_END && out_len > 0 {
             if let (Ok(fp), Ok(fl)) = (i32::try_from(out_ptr), i32::try_from(out_len)) {
                 let _ = self.store.set_fuel(effective_budget.max(100_000));
@@ -1508,8 +1335,7 @@ impl HotWorker {
                         fuel_consumed,
                         memory_bytes: mem_bytes,
                         trap_kind: Some(trap_kind),
-                        canonical_guest_json: None,
-                        canonical_state_hash: None,
+                                canonical_state_hash: None,
                     });
                 }
             }
@@ -1535,7 +1361,6 @@ impl HotWorker {
             fuel_consumed,
             memory_bytes: mem_bytes,
             trap_kind: None,
-            canonical_guest_json: None,
             canonical_state_hash: None,
         })
     }

@@ -143,6 +143,34 @@ fn zero_dirty_chunks(slice: &mut [u8]) {
     }
 }
 
+fn push_struct_field_decl(decl: &str, out: &mut Vec<String>) {
+    let Some((lhs, _)) = decl.split_once(':') else {
+        return;
+    };
+    let mut f = lhs.trim();
+    loop {
+        if let Some(r) = f.strip_prefix("pub(all)") {
+            f = r.trim_start();
+        } else if let Some(r) = f.strip_prefix("pub(readonly)") {
+            f = r.trim_start();
+        } else if let Some(r) = f.strip_prefix("pub(open)") {
+            f = r.trim_start();
+        } else if let Some(r) = f.strip_prefix("pub ") {
+            f = r.trim_start();
+        } else if let Some(r) = f.strip_prefix("mut ") {
+            f = r.trim_start();
+        } else {
+            break;
+        }
+    }
+    if !f.is_empty()
+        && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !out.iter().any(|s| s == f)
+    {
+        out.push(f.to_string());
+    }
+}
+
 fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
     let src_dir = workspace_dir.join("src");
     if !src_dir.is_dir() {
@@ -161,8 +189,8 @@ fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
         let mut in_struct = false;
         let mut brace_depth = 0usize;
         for line in text.lines() {
-            let t = line.trim();
-            if t.starts_with("//") || t.is_empty() {
+            let code = line.split("//").next().unwrap_or("").trim();
+            if code.is_empty() {
                 continue;
             }
             if !in_struct {
@@ -174,41 +202,51 @@ fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
                     "pub enum ",
                     "pub(all) enum ",
                 ] {
-                    if let Some(rest) = t.strip_prefix(pfx) {
+                    if let Some(rest) = code.strip_prefix(pfx) {
                         let ident: String = rest
                             .chars()
                             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                             .collect();
                         if !ident.is_empty() && !out.contains(&ident) {
-                            out.push(ident);
+                            out.push(ident.clone());
                         }
-                        if pfx.contains("struct") && t.contains('{') && !t.contains('}') {
-                            in_struct = true;
-                            brace_depth = t.matches('{').count() - t.matches('}').count();
+                        if pfx.contains("fn ") {
+                            if let Some(after_sep) =
+                                rest[ident.len()..].strip_prefix("::")
+                            {
+                                let method_ident: String = after_sep
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                    .collect();
+                                if !method_ident.is_empty() && !out.contains(&method_ident) {
+                                    out.push(method_ident);
+                                }
+                            }
+                        }
+                        if pfx.contains("struct") {
+                            if code.contains('{') && code.contains('}') {
+                                if let Some((_, after_open)) = code.split_once('{') {
+                                    if let Some((inside, _)) = after_open.split_once('}') {
+                                        for part in inside.split([',', ';']) {
+                                            push_struct_field_decl(part, out);
+                                        }
+                                    }
+                                }
+                            } else if code.contains('{') && !code.contains('}') {
+                                in_struct = true;
+                                brace_depth = code
+                                    .matches('{')
+                                    .count()
+                                    .saturating_sub(code.matches('}').count());
+                            }
                         }
                         break;
                     }
                 }
             } else {
-                if let Some((lhs, _)) = t.split_once(':') {
-                    let field = lhs
-                        .trim()
-                        .strip_prefix("mut ")
-                        .unwrap_or(lhs.trim())
-                        .strip_prefix("pub ")
-                        .unwrap_or(lhs.trim())
-                        .trim();
-                    if !field.is_empty()
-                        && field
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        && !out.iter().any(|s| s == field)
-                    {
-                        out.push(field.to_string());
-                    }
-                }
-                brace_depth = brace_depth.saturating_add(t.matches('{').count());
-                brace_depth = brace_depth.saturating_sub(t.matches('}').count());
+                push_struct_field_decl(code, out);
+                brace_depth = brace_depth.saturating_add(code.matches('{').count());
+                brace_depth = brace_depth.saturating_sub(code.matches('}').count());
                 if brace_depth == 0 {
                     in_struct = false;
                 }
@@ -385,7 +423,7 @@ pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContra
                 if k_ident != *k {
                     known_symbols.push(k_ident.clone());
                 }
-                let (ty, is_nullable) = json_schema_type_to_mbt(v.get("type"));
+                let (ty, is_nullable) = json_schema_prop_to_mbt(v);
                 let is_req = required.contains(&k.as_str());
                 let mbt_ty = if is_req && !is_nullable {
                     ty.to_string()
@@ -431,6 +469,40 @@ pub fn schema_to_mbti(pkg_name: &str, tools: &[ToolContract]) -> GeneratedContra
         mbti_chars,
         compression_ratio,
     }
+}
+
+fn json_schema_prop_to_mbt(prop: &Value) -> (&'static str, bool) {
+    if prop.get("type").is_some() {
+        return json_schema_type_to_mbt(prop.get("type"));
+    }
+    if let Some(variants) = prop
+        .get("anyOf")
+        .or_else(|| prop.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let mut is_nullable = false;
+        let mut non_null: Option<&str> = None;
+        let mut extra_non_null = false;
+        for var in variants {
+            match var.get("type").and_then(Value::as_str) {
+                Some("null") => is_nullable = true,
+                Some(other) => {
+                    if non_null.is_none() {
+                        non_null = Some(other);
+                    } else if non_null != Some(other) {
+                        extra_non_null = true;
+                    }
+                }
+                None => extra_non_null = true,
+            }
+        }
+        return if extra_non_null {
+            ("Json", is_nullable)
+        } else {
+            (json_type_to_mbt(non_null), is_nullable)
+        };
+    }
+    ("Json", false)
 }
 
 fn json_schema_type_to_mbt(ty_val: Option<&Value>) -> (&'static str, bool) {

@@ -281,7 +281,7 @@ class SandboxPool:
     def export_snapshot(self, snapshot_id: int) -> bytes:
         return bytes(self._inner.export_snapshot(int(snapshot_id)))
 
-    def import_snapshot(self, blob: bytes) -> int:
+    def import_snapshot(self, blob: bytes | bytearray | memoryview) -> int:
         return int(self._inner.import_snapshot(bytes(blob)))
 
     def handle_mcp_rpc(
