@@ -23,7 +23,7 @@
 
 ### 2.1 高密度吞吐底座（破局算力倒挂与内存墙）
 
-- **AOT `.cwasm` 代码页共享**：`crates/songbox-core/src/aot_cache.rs` 按 `BLAKE3(engine_config_tag || instrumented_wasm)` 缓存编译产物；加载时使用 `Module::deserialize_file` 通过操作系统 `mmap` 在成千上万个逻辑实例间共享只读原生机器码页。
+- **AOT `.cwasm` 代码页共享与缓存加固**：`crates/songbox-core/src/aot_cache.rs` 按 `BLAKE3(engine_config_tag || instrumented_wasm)` 缓存编译产物，并强制缓存目录 `0o700`、`O_EXCL` `0o600` 临时文件原子落盘与 `symlink_metadata` 非软链/非组写校验；加载时使用 `Module::deserialize_file` 通过操作系统 `mmap` 在成千上万个逻辑实例间共享只读原生机器码页。
 - **收敛 64 位 Wasm 4 GiB 虚拟地址预留**：`crates/songbox-core/src/worker.rs` 显式配置：
   - `memory_reservation(max_memory_bytes)`（默认 `2 MiB`）
   - `memory_guard_size(64 * 1024)`
@@ -70,7 +70,7 @@
 1. **契约高密度注入**：`schema_to_mbti()` 将冗长 JSON Schema / MCP Tool 列表转换为极简 `.mbti` 签名与强类型桩函数，大幅压缩上下文 Token。
 2. **常驻热检与报错蒸馏**：基于预热的 `moonbit/codemode-workspace/` 调用 `moon check --target wasm --output-json`，解析 NDJSON 结构化诊断并用 Levenshtein 编辑距离在已知符号表中模糊匹配拼写错误（如 `balnce_cents` → `did you mean balance_cents?`），同时为类型不匹配、`match` 漏分支（`Partial match` / `missing case`）、`Option` 与未处理 `raise` 受检错误生成高密度纠错提示，压缩为几十 Token。
 3. **快照兜底的原子执行**：`run_atomic_workflow()` 在静态检查通过后先对环境拍下 `TripletSnapshot`，再执行 JIT 模块与工具调用序列；任一环节失败或触发违规即刻无损回滚。
-4. **动态脚本跨进程池化 JIT 晋升**：`CodeModeEngine` 使用 32 槽位 `PoolingAllocationConfig`（`linear_memory_keep_resident = 128 KiB`）、自动扫描工作区 `pub fn`/`struct`/`enum`/字段符号、按规范路径跨实例共享的工作区互斥锁、预构建并共享的 `jit_linker`、后台 1ms `EpochTicker` 看门狗、编译期自动尝试 `wasm-opt --all-features -O3`，并将相对 `workspace_dir`/`moon_bin`/`moon_home` 规范化为绝对路径；验证通过的脚本写入进程内 `skill_cache`（最多缓存 16 个受 `can_fast_reset` 保护并裁剪非零区仅恢复脏块的 `WarmJitSlot`）与持久化 `<cache_dir>/skills/<hash>.wasm` 磁盘缓存（实测 **`1.0 µs` `p50` / `1.0 µs` `p99`**）。
+4. **动态脚本跨进程池化 JIT 晋升与编译子进程加固**：`CodeModeEngine` 使用 32 槽位 `PoolingAllocationConfig`（`linear_memory_keep_resident = 128 KiB`）、自动扫描工作区 `pub fn`/`struct`/`enum`（含变体构造器与限定名）/字段/`const`/`let`/`typealias` 符号、按规范路径跨实例共享的工作区互斥锁、预构建并共享的空导入 `jit_linker`、后台 1ms `EpochTicker` 看门狗、编译前 `max_script_bytes`（默认 `128 KiB`）与软链 `script.mbt` 拒绝、`env_clear()` 环境变量白名单隔离、有界 stdout/stderr 管道与进程组 `SIGKILL` `compile_timeout_ms`（默认 `15 s`）、编译期自动尝试 `wasm-opt --all-features -O3`（超时 `5 s`），并将相对 `workspace_dir`/`moon_bin`/`moon_home` 规范化为绝对路径；验证通过的脚本写入进程内 `skill_cache`（最多缓存 16 个受 `can_fast_reset` 保护并裁剪非零区仅恢复脏块的 `WarmJitSlot`）与 `0o700`/`0o600` 加固的持久化 `<cache_dir>/skills/<hash>.wasm` 磁盘缓存（实测 **`1.0 µs` `p50` / `1.0 µs` `p99`**）。
 
 ### 2.5 多租户 MCP 插件细粒度隔离与可观测性
 

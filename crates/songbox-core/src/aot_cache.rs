@@ -1,6 +1,7 @@
 use crate::error::{Result, SongBoxError};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wasm_encoder::{ExportKind, ExportSection, Module as EncodedModule, RawSection};
@@ -272,6 +273,63 @@ pub fn collect_mutable_export_names(wasm_bytes: &[u8]) -> Result<Vec<String>> {
     Ok(exports.into_iter().map(|(_, name)| name).collect())
 }
 
+pub(crate) fn ensure_secure_cache_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(SongBoxError::ProtocolError(format!(
+                "refusing non-directory or symlinked cache path: {}",
+                dir.display()
+            )));
+        }
+    }
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(SongBoxError::ProtocolError(format!(
+            "refusing non-directory or symlinked cache path: {}",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_private_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+pub(crate) fn is_safe_cached_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        let _ = fs::remove_file(path);
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o022) != 0 {
+            let _ = fs::remove_file(path);
+            return false;
+        }
+    }
+    true
+}
+
 pub struct AotCacheManager {
     cache_dir: PathBuf,
     engine_config_tag: String,
@@ -280,7 +338,7 @@ pub struct AotCacheManager {
 impl AotCacheManager {
     pub fn new(cache_dir: impl AsRef<Path>, engine_config_tag: impl Into<String>) -> Result<Self> {
         let dir = cache_dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        ensure_secure_cache_dir(&dir)?;
         Ok(Self {
             cache_dir: dir,
             engine_config_tag: engine_config_tag.into(),
@@ -302,10 +360,11 @@ impl AotCacheManager {
         let key_hex = hasher.finalize().to_hex().to_string();
         let cwasm_path = self.cache_dir.join(format!("{key_hex}.cwasm"));
 
-        if cwasm_path.exists() {
-            let cwasm_len = fs::metadata(&cwasm_path)?.len() as usize;
-            // SAFETY: Cache file is keyed by BLAKE3 of engine config tag and instrumented wasm
-            // produced atomically by this exact process/version.
+        if is_safe_cached_file(&cwasm_path) {
+            let cwasm_len = fs::symlink_metadata(&cwasm_path)?.len() as usize;
+            // SAFETY: Cache file is verified to be a non-symlink regular file (not
+            // group/world-writable) inside a 0700 cache directory keyed by BLAKE3 of
+            // engine config tag and instrumented wasm produced atomically by this version.
             match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
                 Ok(module) => {
                     return Ok((
@@ -333,10 +392,16 @@ impl AotCacheManager {
         let tmp_path = self
             .cache_dir
             .join(format!("{key_hex}.{}.{seq}.tmp", std::process::id()));
-        fs::write(&tmp_path, &cwasm_bytes)?;
+        write_private_new_file(&tmp_path, &cwasm_bytes)?;
         if let Err(e) = fs::rename(&tmp_path, &cwasm_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
+        }
+        if !fs::symlink_metadata(&cwasm_path)?.file_type().is_file() {
+            let _ = fs::remove_file(&cwasm_path);
+            return Err(SongBoxError::ProtocolError(
+                "refusing non-regular .cwasm cache file".into(),
+            ));
         }
 
         // Reload via deserialize_file so OS mmap shares read-only native code pages.

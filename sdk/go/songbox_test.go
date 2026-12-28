@@ -810,6 +810,33 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || wsStats.LogicalBytes != 128*1024 || wsStats.IsCowTier || wsStats.StoredBytes >= 56*1024 {
 		t.Fatalf("expected 128KB non-CoW snapshot after 30KB padded JSON, got %+v err=%v", wsStats, err)
 	}
+
+	// Round 12: Anti-jailbreak MemFS path traversal isolation & CodeMode MaxScriptBytes guard.
+	if ok, err := bigPool.WriteMemFS(wsEnvs[0], "../../../../etc/passwd", []byte("go-guest-only")); err != nil || !ok {
+		t.Fatalf("WriteMemFS path traversal failed: ok=%v err=%v", ok, err)
+	}
+	if data, found, err := bigPool.ReadMemFS(wsEnvs[0], "../../../../etc/passwd"); err != nil || !found || string(data) != "go-guest-only" {
+		t.Fatalf("ReadMemFS path traversal failed: data=%q found=%v err=%v", string(data), found, err)
+	}
+	if etcBytes, err := os.ReadFile("/etc/passwd"); err == nil && string(etcBytes) == "go-guest-only" {
+		t.Fatalf("host /etc/passwd was modified!")
+	}
+	cmSec, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir:     wsCopy,
+		CacheDir:         t.TempDir(),
+		MoonBin:          moonBin,
+		MoonHome:         moonHome,
+		MaxScriptBytes:   256,
+		CompileTimeoutMs: 5000,
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine security limits failed: %v", err)
+	}
+	defer cmSec.Close()
+	overRes, err := cmSec.RunScriptJIT(strings.Repeat("a", 512), 0, 100_000)
+	if err != nil || overRes.OK || overRes.TrapKind == nil || *overRes.TrapKind != "ScriptTooLarge" {
+		t.Fatalf("expected ScriptTooLarge rejection, got %+v err=%v", overRes, err)
+	}
 }
 
 func fmtString(v any) string {

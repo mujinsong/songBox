@@ -1303,6 +1303,28 @@ pub unsafe extern "C" fn songbox_codemode_create(
         };
         let engine = CodeModeEngine::new(workspace_dir, cache_dir, moon_bin, moon_home)
             .map_err(|e| e.to_string())?;
+        if let Some(v) = val.get("max_script_bytes") {
+            if !v.is_null() {
+                let n = v
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| "max_script_bytes must be a positive integer".to_string())?;
+                engine
+                    .set_max_script_bytes(n as usize)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(v) = val.get("compile_timeout_ms") {
+            if !v.is_null() {
+                let ms = v
+                    .as_u64()
+                    .filter(|&ms| ms > 0)
+                    .ok_or_else(|| "compile_timeout_ms must be a positive integer".to_string())?;
+                engine
+                    .set_compile_timeout_ms(ms)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         Ok::<_, String>(Box::into_raw(Box::new(SongBoxCodeMode(engine))))
     }));
     match res {

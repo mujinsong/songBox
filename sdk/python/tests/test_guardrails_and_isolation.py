@@ -78,3 +78,60 @@ def test_strict_low_fuel_budget_not_clamped(pool):
     assert trap.rolled_back is True
     assert trap.fuel_consumed <= 1_000
     assert pool.state_hash(env_id) == pre_hash
+
+
+def test_round12_anti_jailbreak_codemode_limits_path_traversal_and_cache_perms(tmp_path):
+    import os
+    import shutil
+    import stat
+    from songbox import CodeModeEngine
+
+    cache_dir = tmp_path / "secure_pool_cache"
+    pool = SandboxPool(WASM_PATH, cache_dir=cache_dir, num_workers=2)
+    assert stat.S_IMODE(os.stat(cache_dir).st_mode) == 0o700
+
+    [e0] = pool.create_envs(1, base_seed=121)
+    assert pool.write_memfs(e0, "../../../../etc/passwd", b"guest-virtual-only") is True
+    assert pool.read_memfs(e0, "../../../../etc/passwd") == b"guest-virtual-only"
+    assert Path("/etc/passwd").read_bytes() != b"guest-virtual-only"
+
+    ws_src = ROOT / "moonbit/codemode-workspace"
+    ws_copy = tmp_path / "ws12"
+    shutil.copytree(
+        ws_src,
+        ws_copy,
+        ignore=shutil.ignore_patterns("target", "_build"),
+    )
+    fake_moon = tmp_path / "fake_moon.sh"
+    fake_moon.write_text("#!/bin/sh\nsleep 15\n", encoding="utf-8")
+    os.chmod(fake_moon, 0o755)
+
+    cm_cache = tmp_path / "secure_cm_cache"
+    cm = CodeModeEngine(
+        ws_copy,
+        cache_dir=cm_cache,
+        moon_bin=str(fake_moon),
+        max_script_bytes=256,
+        compile_timeout_ms=150,
+    )
+    assert stat.S_IMODE(os.stat(cm_cache).st_mode) == 0o700
+    assert stat.S_IMODE(os.stat(cm_cache / "skills").st_mode) == 0o700
+
+    big_src = "x" * 512
+    big_diag = cm.check_and_distill(big_src)
+    assert big_diag.ok is False and "[LIMIT]" in big_diag.compact_prompt
+    big_res = cm.run_script_jit(big_src, param=0, fuel_budget=100_000)
+    assert big_res.ok is False and big_res.trap_kind == "ScriptTooLarge"
+
+    hang_res = cm.run_script_jit("pub fn skill_run(x : Int32) -> Int32 { x }\n", param=0)
+    assert hang_res.ok is False and hang_res.trap_kind == "CompileTimeout"
+
+    wf = cm.run_atomic_workflow(
+        pool,
+        e0,
+        "pub fn skill_run(x : Int32) -> Int32 { x }\n",
+        lambda _r: [],
+    )
+    assert wf["ok"] is False and wf["stage"] == "static_check"
+    assert wf["rolled_back"] is False
+    assert "[TIMEOUT]" in wf["diagnostics"].compact_prompt

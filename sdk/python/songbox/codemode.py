@@ -68,6 +68,8 @@ class CodeModeEngine:
         cache_dir: str | Path = ".songbox_cache/codemode",
         moon_bin: str = "moon",
         moon_home: Optional[str | Path] = None,
+        max_script_bytes: int = 131_072,
+        compile_timeout_ms: int = 15_000,
     ) -> None:
         resolved_home = str(moon_home) if moon_home is not None else os.environ.get("MOON_HOME")
         self._inner = _native.NativeCodeModeEngine(
@@ -75,6 +77,8 @@ class CodeModeEngine:
             cache_dir=str(cache_dir),
             moon_bin=str(moon_bin),
             moon_home=resolved_home,
+            max_script_bytes=int(max_script_bytes),
+            compile_timeout_ms=int(compile_timeout_ms),
         )
 
     @staticmethod

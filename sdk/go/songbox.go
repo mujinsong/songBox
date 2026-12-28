@@ -97,10 +97,12 @@ type DistilledDiagnostics struct {
 
 // CodeModeConfig configures a warm MoonBit CodeModeEngine instance.
 type CodeModeConfig struct {
-	WorkspaceDir string `json:"workspace_dir"`
-	CacheDir     string `json:"cache_dir,omitempty"`
-	MoonBin      string `json:"moon_bin,omitempty"`
-	MoonHome     string `json:"moon_home,omitempty"`
+	WorkspaceDir     string `json:"workspace_dir"`
+	CacheDir         string `json:"cache_dir,omitempty"`
+	MoonBin          string `json:"moon_bin,omitempty"`
+	MoonHome         string `json:"moon_home,omitempty"`
+	MaxScriptBytes   uint64 `json:"max_script_bytes,omitempty"`
+	CompileTimeoutMs uint64 `json:"compile_timeout_ms,omitempty"`
 }
 
 // CodeModeExecResult reports compilation, cache hit, Fuel, and result of a JIT skill run.

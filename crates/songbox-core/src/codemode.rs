@@ -1,4 +1,6 @@
-use crate::aot_cache::AotCacheManager;
+use crate::aot_cache::{
+    ensure_secure_cache_dir, is_safe_cached_file, write_private_new_file, AotCacheManager,
+};
 use crate::error::{Result, SongBoxError};
 use crate::worker::EpochTicker;
 use parking_lot::Mutex;
@@ -6,18 +8,139 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wasmtime::{
     Config, Engine, Global, InstanceAllocationStrategy, Linker, Memory, Module,
     PoolingAllocationConfig, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, Val,
 };
 
+pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 128 * 1024;
+pub const DEFAULT_COMPILE_TIMEOUT_MS: u64 = 15_000;
+const WASM_OPT_TIMEOUT_MS: u64 = 5_000;
+const MAX_COMPILER_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_WARM_JIT_SLOTS: usize = 16;
+const ALLOWED_SUBPROCESS_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "MOON_HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "SYSTEMROOT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
 static NEXT_CM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn scrub_command_env(cmd: &mut Command, moon_home: Option<&Path>) {
+    cmd.env_clear();
+    for key in ALLOWED_SUBPROCESS_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    if let Some(home) = moon_home {
+        cmd.env("MOON_HOME", home);
+    }
+}
+
+fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        if out.len() < cap {
+            let take = (cap - out.len()).min(n);
+            out.extend_from_slice(&buf[..take]);
+        }
+    }
+    out
+}
+
+enum SubprocessOutcome {
+    Finished {
+        status: ExitStatus,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    TimedOut,
+}
+
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> std::io::Result<SubprocessOutcome> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || match stdout_pipe {
+        Some(r) => read_bounded_stream(r, max_output_bytes),
+        None => Vec::new(),
+    });
+    let err_handle = std::thread::spawn(move || match stderr_pipe {
+        Some(r) => read_bounded_stream(r, max_output_bytes),
+        None => Vec::new(),
+    });
+    let start = Instant::now();
+    let poll_interval = Duration::from_millis(5);
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break Some(st),
+            None => {
+                if start.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    {
+                        extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        if let Ok(pgid) = i32::try_from(child.id()) {
+                            if pgid > 1 {
+                                unsafe {
+                                    let _ = kill(-pgid, 9);
+                                }
+                            }
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(poll_interval);
+            }
+        }
+    };
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    match status {
+        Some(status) => Ok(SubprocessOutcome::Finished {
+            status,
+            stdout,
+            stderr,
+        }),
+        None => Ok(SubprocessOutcome::TimedOut),
+    }
+}
 
 fn shared_workspace_lock(workspace_dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -94,18 +217,24 @@ fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_dir: &Path) 
     let seq = NEXT_CM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let in_path = work_dir.join(format!(".opt_in_{pid}_{seq}.wasm"));
     let out_path = work_dir.join(format!(".opt_out_{pid}_{seq}.wasm"));
-    if fs::write(&in_path, &wasm_bytes).is_err() {
+    if write_private_new_file(&in_path, &wasm_bytes).is_err() {
         return wasm_bytes;
     }
-    let ok = Command::new(opt_bin)
-        .args(["--all-features", "-O3"])
+    let mut cmd = Command::new(opt_bin);
+    scrub_command_env(&mut cmd, moon_home);
+    cmd.args(["--all-features", "-O3"])
         .arg(&in_path)
         .arg("-o")
-        .arg(&out_path)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let result = if ok {
+        .arg(&out_path);
+    let ok = matches!(
+        run_command_with_timeout(
+            &mut cmd,
+            Duration::from_millis(WASM_OPT_TIMEOUT_MS),
+            MAX_COMPILER_OUTPUT_BYTES,
+        ),
+        Ok(SubprocessOutcome::Finished { status, .. }) if status.success()
+    );
+    let result = if ok && is_safe_cached_file(&out_path) {
         fs::read(&out_path).unwrap_or(wasm_bytes)
     } else {
         wasm_bytes
@@ -969,6 +1098,8 @@ pub struct CodeModeEngine {
     total_warm_slots: AtomicUsize,
     known_symbols: Mutex<Vec<String>>,
     workspace_lock: Arc<Mutex<()>>,
+    max_script_bytes: AtomicUsize,
+    compile_timeout_ms: AtomicU64,
 }
 
 impl CodeModeEngine {
@@ -1014,7 +1145,8 @@ impl CodeModeEngine {
         let jit_linker = Arc::new(Linker::new(&jit_engine));
         let epoch_ticker = EpochTicker::start(jit_engine.clone(), 1);
         let skills_dir = cache_dir.join("skills");
-        fs::create_dir_all(&skills_dir)?;
+        ensure_secure_cache_dir(&cache_dir)?;
+        ensure_secure_cache_dir(&skills_dir)?;
         let aot_cache = AotCacheManager::new(&cache_dir, "songbox:codemode:jit:v2:pool32")?;
 
         let mut default_symbols = vec![
@@ -1044,7 +1176,29 @@ impl CodeModeEngine {
             total_warm_slots: AtomicUsize::new(0),
             known_symbols: Mutex::new(default_symbols),
             workspace_lock,
+            max_script_bytes: AtomicUsize::new(DEFAULT_MAX_SCRIPT_BYTES),
+            compile_timeout_ms: AtomicU64::new(DEFAULT_COMPILE_TIMEOUT_MS),
         })
+    }
+
+    pub fn set_max_script_bytes(&self, max_bytes: usize) -> Result<()> {
+        if max_bytes == 0 {
+            return Err(SongBoxError::InvalidArgument(
+                "max_script_bytes must be at least 1".into(),
+            ));
+        }
+        self.max_script_bytes.store(max_bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn set_compile_timeout_ms(&self, timeout_ms: u64) -> Result<()> {
+        if timeout_ms == 0 {
+            return Err(SongBoxError::InvalidArgument(
+                "compile_timeout_ms must be at least 1".into(),
+            ));
+        }
+        self.compile_timeout_ms.store(timeout_ms, Ordering::Relaxed);
+        Ok(())
     }
 
     pub fn register_symbols(&self, symbols: Vec<String>) {
@@ -1065,28 +1219,95 @@ impl CodeModeEngine {
 
     fn moon_cmd(&self) -> Command {
         let mut cmd = Command::new(&self.moon_bin);
+        scrub_command_env(&mut cmd, self.moon_home.as_deref());
         cmd.current_dir(&self.workspace_dir);
-        if let Some(ref home) = self.moon_home {
-            cmd.env("MOON_HOME", home);
-        }
         cmd
     }
 
+    fn script_too_large_diag(&self, len: usize) -> DistilledDiagnostics {
+        let max_bytes = self.max_script_bytes.load(Ordering::Relaxed);
+        let prompt = format!("[LIMIT] script_src ({len} B) exceeds max_script_bytes ({max_bytes} B)");
+        DistilledDiagnostics {
+            ok: false,
+            check_latency_ms: 0.0,
+            error_count: 1,
+            estimated_tokens: (prompt.len() / 4).max(1),
+            compact_prompt: prompt.clone(),
+            items: vec![DistilledItem {
+                error_code: -1,
+                loc: "?".to_string(),
+                raw_message: prompt,
+                suggestion: Some("shrink script size below max_script_bytes".to_string()),
+            }],
+        }
+    }
+
+    fn compile_timeout_diag(label: &str, timeout_ms: u64, elapsed_ms: f64) -> DistilledDiagnostics {
+        let prompt = format!("[TIMEOUT] {label} exceeded {timeout_ms}ms");
+        DistilledDiagnostics {
+            ok: false,
+            check_latency_ms: elapsed_ms,
+            error_count: 1,
+            estimated_tokens: (prompt.len() / 4).max(1),
+            compact_prompt: prompt.clone(),
+            items: vec![DistilledItem {
+                error_code: -2,
+                loc: "?".to_string(),
+                raw_message: prompt,
+                suggestion: Some(
+                    "reduce script complexity or raise compile_timeout_ms".to_string(),
+                ),
+            }],
+        }
+    }
+
+    fn ensure_script_not_symlink(script_path: &Path) -> Result<()> {
+        if fs::symlink_metadata(script_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(SongBoxError::ProtocolError(
+                "refusing symlinked script.mbt".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn check_and_distill(&self, script_src: &str) -> Result<DistilledDiagnostics> {
+        let max_bytes = self.max_script_bytes.load(Ordering::Relaxed);
+        if script_src.len() > max_bytes {
+            return Ok(self.script_too_large_diag(script_src.len()));
+        }
         let _guard = self.workspace_lock.lock();
         let script_path = self.script_path();
+        Self::ensure_script_not_symlink(&script_path)?;
         let _restore = ScriptRestoreGuard::capture(script_path.clone());
         fs::write(&script_path, script_src)?;
+        let timeout_ms = self.compile_timeout_ms.load(Ordering::Relaxed);
         let t0 = Instant::now();
-        let output = self
-            .moon_cmd()
-            .args(["check", "--target", "wasm", "--output-json"])
-            .output()?;
+        let mut cmd = self.moon_cmd();
+        cmd.args(["check", "--target", "wasm", "--output-json"]);
+        let outcome = run_command_with_timeout(
+            &mut cmd,
+            Duration::from_millis(timeout_ms),
+            MAX_COMPILER_OUTPUT_BYTES,
+        )?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (status, stdout_bytes, stderr_bytes) = match outcome {
+            SubprocessOutcome::Finished {
+                status,
+                stdout,
+                stderr,
+            } => (status, stdout, stderr),
+            SubprocessOutcome::TimedOut => {
+                return Ok(Self::compile_timeout_diag(
+                    "moon check",
+                    timeout_ms,
+                    elapsed_ms,
+                ));
+            }
+        };
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let symbols = self.known_symbols.lock().clone();
-        if output.status.success() {
+        if status.success() {
             return Ok(DistilledDiagnostics {
                 ok: true,
                 check_latency_ms: elapsed_ms,
@@ -1101,7 +1322,7 @@ impl CodeModeEngine {
             diag,
             &stdout,
             &stderr,
-            output.status,
+            status,
             elapsed_ms,
         ))
     }
@@ -1119,6 +1340,20 @@ impl CodeModeEngine {
             return Err(SongBoxError::InvalidArgument(
                 "fuel_budget must be at least 1".into(),
             ));
+        }
+        let max_bytes = self.max_script_bytes.load(Ordering::Relaxed);
+        if script_src.len() > max_bytes {
+            return Ok(CodeModeExecResult {
+                ok: false,
+                cache_hit: false,
+                compile_ms: 0.0,
+                exec_us: 0,
+                return_value: 0,
+                fuel_consumed: 0,
+                skill_hash: String::new(),
+                trap_kind: Some("ScriptTooLarge".to_string()),
+                diagnostics: Some(self.script_too_large_diag(script_src.len())),
+            });
         }
         let mut skill_hasher = blake3::Hasher::new();
         skill_hasher.update(b"songbox:jit:v2:");
@@ -1147,7 +1382,7 @@ impl CodeModeEngine {
         // Level-2 persistent disk JIT cache: loads precompiled `.cwasm` via mmap across
         // process restarts without invoking `moon build` or requiring the `moon` CLI.
         let disk_wasm_path = self.skills_dir.join(format!("{skill_hash}.wasm"));
-        if disk_wasm_path.exists() {
+        if is_safe_cached_file(&disk_wasm_path) {
             let t_load = Instant::now();
             if let Ok(wasm_bytes) = fs::read(&disk_wasm_path) {
                 if let Ok((module, artifact)) =
@@ -1196,7 +1431,7 @@ impl CodeModeEngine {
                 diagnostics: None,
             });
         }
-        if disk_wasm_path.exists() {
+        if is_safe_cached_file(&disk_wasm_path) {
             let t_load = Instant::now();
             if let Ok(wasm_bytes) = fs::read(&disk_wasm_path) {
                 if let Ok((module, artifact)) =
@@ -1228,32 +1463,58 @@ impl CodeModeEngine {
             }
         }
         let script_path = self.script_path();
+        Self::ensure_script_not_symlink(&script_path)?;
         let _restore = ScriptRestoreGuard::capture(script_path.clone());
         fs::write(&script_path, script_src)?;
+        let timeout_ms = self.compile_timeout_ms.load(Ordering::Relaxed);
         let t0 = Instant::now();
-        let output = self
-            .moon_cmd()
-            .args([
-                "build",
-                "--target",
-                "wasm",
-                "--release",
-                "--target-dir",
-                "target",
-                "--output-json",
-            ])
-            .output()?;
+        let mut cmd = self.moon_cmd();
+        cmd.args([
+            "build",
+            "--target",
+            "wasm",
+            "--release",
+            "--target-dir",
+            "target",
+            "--output-json",
+        ]);
+        let outcome = run_command_with_timeout(
+            &mut cmd,
+            Duration::from_millis(timeout_ms),
+            MAX_COMPILER_OUTPUT_BYTES,
+        )?;
         let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (status, stdout_bytes, stderr_bytes) = match outcome {
+            SubprocessOutcome::Finished {
+                status,
+                stdout,
+                stderr,
+            } => (status, stdout, stderr),
+            SubprocessOutcome::TimedOut => {
+                let diag = Self::compile_timeout_diag("moon build", timeout_ms, compile_ms);
+                return Ok(CodeModeExecResult {
+                    ok: false,
+                    cache_hit: false,
+                    compile_ms,
+                    exec_us: 0,
+                    return_value: 0,
+                    fuel_consumed: 0,
+                    skill_hash,
+                    trap_kind: Some("CompileTimeout".to_string()),
+                    diagnostics: Some(diag),
+                });
+            }
+        };
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
 
-        if !output.status.success() {
+        if !status.success() {
             let symbols = self.known_symbols.lock().clone();
             let diag = ensure_failed_diagnostics(
                 distill_moon_json_output(&stdout, &stderr, &symbols, compile_ms),
                 &stdout,
                 &stderr,
-                output.status,
+                status,
                 compile_ms,
             );
             return Ok(CodeModeExecResult {
@@ -1289,7 +1550,7 @@ impl CodeModeEngine {
         let tmp_wasm = self
             .skills_dir
             .join(format!("{skill_hash}.{}.{seq}.tmp", std::process::id()));
-        if fs::write(&tmp_wasm, &wasm_bytes).is_ok() {
+        if write_private_new_file(&tmp_wasm, &wasm_bytes).is_ok() {
             if fs::rename(&tmp_wasm, &disk_wasm_path).is_err() {
                 let _ = fs::remove_file(&tmp_wasm);
             }

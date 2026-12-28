@@ -2082,3 +2082,297 @@ pub(all) enum InlineMode { FastMode; SafeMode }
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round12_anti_jailbreak_wasi_reject_env_scrub_timeout_and_symlink_guards() {
+    use std::time::{Duration, Instant};
+
+    let cache_dir = temp_cache_dir("round12");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Malicious Wasm module importing `wasi_snapshot_preview1::proc_exit` is rejected.
+    let mut wasi_wasm: Vec<u8> = vec![
+        0x00, 0x61, 0x73, 0x6d, // magic
+        0x01, 0x00, 0x00, 0x00, // version
+        0x01, 0x05, 0x01, 0x60, 0x01, 0x7f, 0x00, // type section: (i32) -> ()
+        0x02, 0x24, 0x01, // import section: 1 import, 36 bytes
+    ];
+    wasi_wasm.push(b"wasi_snapshot_preview1".len() as u8);
+    wasi_wasm.extend_from_slice(b"wasi_snapshot_preview1");
+    wasi_wasm.push(b"proc_exit".len() as u8);
+    wasi_wasm.extend_from_slice(b"proc_exit");
+    wasi_wasm.extend_from_slice(&[0x00, 0x00]); // func import, type 0
+    let wasi_path = cache_dir.join("evil_wasi.wasm");
+    std::fs::write(&wasi_path, &wasi_wasm).unwrap();
+    let wasi_cache = cache_dir.join("wasi_cache");
+    let mut wasi_cfg = PoolConfig::new(&wasi_path);
+    wasi_cfg.cache_dir = wasi_cache.clone();
+    wasi_cfg.num_workers = 1;
+    let wasi_err = SandboxPool::new(wasi_cfg)
+        .err()
+        .expect("WASI module must be rejected by SandboxPool");
+    assert!(
+        wasi_err.to_string().contains("wasi_snapshot_preview1")
+            || wasi_err.to_string().contains("unknown import"),
+        "unexpected WASI reject err: {wasi_err}"
+    );
+
+    // 2. Cache dir permissions are locked to 0700 and symlinked .cwasm is ignored/removed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&wasi_cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "expected 0700 cache dir, got {mode:o}");
+    }
+
+    let pool_cache = cache_dir.join("pool_cache");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = pool_cache.clone();
+    cfg.num_workers = 1;
+    cfg.default_fuel_budget = 10_000_000;
+    cfg.policy.allowed_http_prefixes = vec!["/risk/".to_string()];
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    let cwasm_path = pool.artifact_info().cwasm_path.clone();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&pool_cache).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "expected 0700 pool cache dir, got {mode:o}");
+        let cwasm_mode = std::fs::symlink_metadata(&cwasm_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(cwasm_mode & 0o022, 0, "cwasm must not be group/world writable");
+
+        // Replace .cwasm with a symlink to a bogus file; re-opening must reject symlink and recompile.
+        let decoy = cache_dir.join("decoy.cwasm");
+        std::fs::write(&decoy, b"not-a-cwasm").unwrap();
+        let _ = std::fs::remove_file(&cwasm_path);
+        std::os::unix::fs::symlink(&decoy, &cwasm_path).unwrap();
+        let mut cfg2 = PoolConfig::new(finrisk_wasm_path());
+        cfg2.cache_dir = pool_cache.clone();
+        cfg2.num_workers = 1;
+        cfg2.default_fuel_budget = 10_000_000;
+        cfg2.policy.allowed_http_prefixes = vec!["/risk/".to_string()];
+        let pool2 = SandboxPool::new(cfg2).expect("pool2 should recover from symlinked cwasm");
+        assert!(!pool2.pool_metrics().cwasm_cache_hit);
+        assert!(std::fs::symlink_metadata(&cwasm_path)
+            .unwrap()
+            .file_type()
+            .is_file());
+    }
+
+    // 3. MemFS path traversal, SSRF prefix blocking, and single-worker cross-tenant canary isolation.
+    let [attacker, victim] = pool.create_envs(2, 121, "{}").unwrap().try_into().unwrap();
+    let canary = "SECRET_CANARY_".to_string() + &"X".repeat(35_000);
+    assert!(pool
+        .write_memfs(attacker, "../../../../etc/passwd", b"fake-guest-only")
+        .unwrap());
+    let read_back = pool.read_memfs(attacker, "../../../../etc/passwd").unwrap();
+    assert_eq!(read_back.as_deref(), Some(b"fake-guest-only".as_slice()));
+    assert_eq!(pool.read_memfs(victim, "../../../../etc/passwd").unwrap(), None);
+    let host_etc = std::fs::read("/etc/passwd").unwrap_or_default();
+    assert_ne!(host_etc.as_slice(), b"fake-guest-only");
+
+    // SSRF endpoint outside allowed_http_prefixes is blocked even if stub is registered.
+    pool.register_http_stub(
+        "http://169.254.169.254/latest/meta-data/",
+        "{}",
+        r#"{"iam":"stolen"}"#,
+    );
+    pool.step_transactional(
+        attacker,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let esc_act = json!({
+        "action": "escalate_to_compliance",
+        "args": { "account_id": "ACC-1001", "reason": canary }
+    })
+    .to_string();
+    let esc = pool.step_transactional(attacker, &esc_act, None, None).unwrap();
+    assert_eq!(esc.status, 0);
+    let v_res = pool
+        .step_transactional(
+            victim,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(v_res.status, 0);
+    assert!(!v_res.response_json.contains("SECRET_CANARY_"));
+    assert_eq!(pool.drain_outbox(victim).unwrap().len(), 0);
+
+    // 4. CodeMode: host-import escape rejected (empty Linker), max_script_bytes, env_clear, timeout kill, symlink script.mbt.
+    let ws = cache_dir.join("ws12");
+    std::fs::create_dir_all(ws.join("src/tools")).unwrap();
+    std::fs::create_dir_all(ws.join("src/runner")).unwrap();
+    std::fs::write(
+        ws.join("moon.mod"),
+        "name = \"songbox/r12\"\nversion = \"0.1.0\"\npreferred_target = \"wasm\"\nsource = \"src\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/tools/moon.pkg"), "").unwrap();
+    std::fs::write(
+        ws.join("src/runner/moon.pkg"),
+        "import {\n  \"songbox/r12/tools\",\n}\n\npkgtype(kind: \"foreign_library\")\n\noptions(\n  link: {\n    \"wasm\": {\n      \"export-memory-name\": \"memory\",\n      \"heap-start-address\": 65536,\n      \"memory-limits\": { \"min\": 2, \"max\": 8 },\n    },\n  },\n)\n",
+    )
+    .unwrap();
+    let orig_script = "///|\n#export_name(\"skill_run\")\npub fn skill_run(x : Int32) -> Int32 { x }\n";
+    let script_path = ws.join("src/runner/script.mbt");
+    std::fs::write(&script_path, orig_script).unwrap();
+
+    let local_moon = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.toolchains/moon/bin/moon");
+    let moon_bin = if local_moon.exists() {
+        local_moon
+    } else {
+        std::env::var("MOON_HOME")
+            .map(|h| PathBuf::from(h).join("bin/moon"))
+            .unwrap_or_else(|_| PathBuf::from("moon"))
+    };
+    let cm_cache = cache_dir.join("cm12");
+    let cm = CodeModeEngine::new(
+        &ws,
+        &cm_cache,
+        moon_bin,
+        std::env::var_os("MOON_HOME").map(PathBuf::from),
+    )
+    .expect("cm init");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&cm_cache).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(cm_cache.join("skills"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+
+    // 4a. Script attempting to import host function is rejected before persisting to skills/.
+    let escape_src = "///|\nextern \"wasm\" fn escape() -> Int64 = \"songbox\" \"host_clock_now_ms\"\n#export_name(\"skill_run\")\npub fn skill_run(_x : Int32) -> Int32 { escape().to_int() }\n";
+    let escape_res = cm.run_script_jit(escape_src, 0, 1_000_000);
+    match escape_res {
+        Ok(r) => assert!(!r.ok, "escape script must not succeed: {r:?}"),
+        Err(e) => assert!(
+            e.to_string().contains("unknown import") || e.to_string().contains("songbox"),
+            "unexpected escape error: {e}"
+        ),
+    }
+    let skill_files: Vec<_> = std::fs::read_dir(cm_cache.join("skills"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(skill_files.is_empty(), "escape script must not persist .wasm");
+
+    // 4b. Script size limit enforced before touching workspace.
+    cm.set_max_script_bytes(128).unwrap();
+    let big_src = "a".repeat(256);
+    let big_diag = cm.check_and_distill(&big_src).unwrap();
+    assert!(!big_diag.ok && big_diag.compact_prompt.contains("[LIMIT]"));
+    let big_run = cm.run_script_jit(&big_src, 0, 100_000).unwrap();
+    assert!(!big_run.ok && big_run.trap_kind.as_deref() == Some("ScriptTooLarge"));
+
+    // 4c. Env scrubbing + process-group timeout kill with fake moon binary.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::set_var("SONGBOX_REDTEAM_SECRET_R12", "do_not_leak_me");
+        let env_dump = cache_dir.join("env_dump.txt");
+        let fake_env_moon = cache_dir.join("fake_env_moon.sh");
+        std::fs::write(
+            &fake_env_moon,
+            format!("#!/bin/sh\nenv > '{}'\nexit 1\n", env_dump.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_env_moon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cm_env = CodeModeEngine::new(&ws, cache_dir.join("cm_env"), &fake_env_moon, None)
+            .expect("cm_env init");
+        let _ = cm_env.check_and_distill(orig_script).unwrap();
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        std::env::remove_var("SONGBOX_REDTEAM_SECRET_R12");
+        assert!(
+            !dumped.contains("SONGBOX_REDTEAM_SECRET_R12") && !dumped.contains("do_not_leak_me"),
+            "host secret leaked to compiler subprocess: {dumped}"
+        );
+
+        let pid_file = cache_dir.join("grandchild.pid");
+        let fake_hang_moon = cache_dir.join("fake_hang_moon.sh");
+        std::fs::write(
+            &fake_hang_moon,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_hang_moon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cm_hang = CodeModeEngine::new(&ws, cache_dir.join("cm_hang"), &fake_hang_moon, None)
+            .expect("cm_hang init");
+        cm_hang.set_compile_timeout_ms(120).unwrap();
+        let t0 = Instant::now();
+        let hang_res = cm_hang.run_script_jit(orig_script, 0, 100_000).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(!hang_res.ok && hang_res.trap_kind.as_deref() == Some("CompileTimeout"));
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt timeout kill, took {elapsed:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&script_path).unwrap(), orig_script);
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid_str.trim().parse::<i32>() {
+                extern "C" {
+                    fn kill(pid: i32, sig: i32) -> i32;
+                }
+                let mut alive = true;
+                for _ in 0..25 {
+                    let kill_zero = unsafe { kill(pid, 0) } == 0;
+                    let is_zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|s| {
+                            let idx = s.rfind(')')?;
+                            s[idx + 1..]
+                                .split_whitespace()
+                                .next()
+                                .map(|st| st.starts_with('Z') || st.starts_with('X'))
+                        })
+                        .unwrap_or(false);
+                    if !kill_zero || is_zombie {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!alive, "grandchild pid {pid} survived process-group kill");
+            }
+        }
+
+        // 4d. Symlinked script.mbt is refused cleanly.
+        let target_file = cache_dir.join("outside.mbt");
+        std::fs::write(&target_file, b"outside").unwrap();
+        let _ = std::fs::remove_file(&script_path);
+        std::os::unix::fs::symlink(&target_file, &script_path).unwrap();
+        let sym_err = cm
+            .check_and_distill("x")
+            .err()
+            .expect("symlinked script.mbt must be rejected");
+        assert!(
+            sym_err.to_string().contains("symlinked script.mbt"),
+            "unexpected symlink error: {sym_err}"
+        );
+        assert_eq!(std::fs::read_to_string(&target_file).unwrap(), "outside");
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

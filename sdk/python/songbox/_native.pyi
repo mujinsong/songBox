@@ -143,6 +143,8 @@ class NativeCodeModeEngine:
         cache_dir: str = ".songbox_cache/codemode",
         moon_bin: str = "moon",
         moon_home: Optional[str] = None,
+        max_script_bytes: int = 131072,
+        compile_timeout_ms: int = 15000,
     ) -> None: ...
     @staticmethod
     def schema_to_mbti(pkg_name: str, tools_json: str) -> str: ...

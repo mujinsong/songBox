@@ -638,12 +638,21 @@ pub struct PyCodeModeEngine {
 #[pymethods]
 impl PyCodeModeEngine {
     #[new]
-    #[pyo3(signature = (workspace_dir, cache_dir = ".songbox_cache/codemode", moon_bin = "moon", moon_home = None))]
+    #[pyo3(signature = (
+        workspace_dir,
+        cache_dir = ".songbox_cache/codemode",
+        moon_bin = "moon",
+        moon_home = None,
+        max_script_bytes = 131072,
+        compile_timeout_ms = 15000,
+    ))]
     fn new(
         workspace_dir: &str,
         cache_dir: &str,
         moon_bin: &str,
         moon_home: Option<&str>,
+        max_script_bytes: usize,
+        compile_timeout_ms: u64,
     ) -> PyResult<Self> {
         let engine = CodeModeEngine::new(
             workspace_dir,
@@ -652,6 +661,10 @@ impl PyCodeModeEngine {
             moon_home.map(PathBuf::from),
         )
         .map_err(py_err)?;
+        engine.set_max_script_bytes(max_script_bytes).map_err(py_err)?;
+        engine
+            .set_compile_timeout_ms(compile_timeout_ms)
+            .map_err(py_err)?;
         Ok(Self { inner: engine })
     }
 
