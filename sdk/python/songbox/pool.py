@@ -8,6 +8,7 @@ from . import _native
 
 StepOutcome = _native.StepOutcome
 EvalOutcome = _native.EvalOutcome
+ATIF_SCHEMA_VERSION = "ATIF-v1.6"
 
 
 def _ensure_seq(val: Any, name: str) -> None:
@@ -266,6 +267,100 @@ class SandboxPool:
 
     def export_trajectories_jsonl(self, path: str | Path) -> int:
         return int(self._inner.export_trajectories_jsonl(str(path)))
+
+    def export_atif(
+        self,
+        env_id: int,
+        *,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Exports one environment's full episode history as a Harbor ATIF-v1.6 dict."""
+        raw = self._inner.export_atif_json(
+            int(env_id),
+            agent_name=agent_name,
+            agent_version=agent_version,
+            model_name=model_name,
+            session_id_prefix=session_id_prefix,
+            notes=notes,
+        )
+        return json.loads(raw)
+
+    def export_atif_batch(
+        self,
+        env_ids: Sequence[int],
+        *,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Exports multiple environments' episode histories as Harbor ATIF-v1.6 dicts."""
+        _ensure_seq(env_ids, "env_ids")
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
+        raw = self._inner.export_atif_batch_json(
+            id_list,
+            agent_name=agent_name,
+            agent_version=agent_version,
+            model_name=model_name,
+            session_id_prefix=session_id_prefix,
+            notes=notes,
+        )
+        return json.loads(raw)
+
+    def save_atif(
+        self,
+        env_id: int,
+        path: str | Path,
+        *,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> int:
+        """Writes one environment's Harbor ATIF-v1.6 trajectory as pretty JSON; returns step count."""
+        return int(
+            self._inner.write_atif_file(
+                int(env_id),
+                str(path),
+                agent_name=agent_name,
+                agent_version=agent_version,
+                model_name=model_name,
+                session_id_prefix=session_id_prefix,
+                notes=notes,
+            )
+        )
+
+    def export_atif_jsonl(
+        self,
+        env_ids: Sequence[int],
+        path: str | Path,
+        *,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> int:
+        """Writes multiple environments' Harbor ATIF-v1.6 trajectories as JSONL; returns count written."""
+        _ensure_seq(env_ids, "env_ids")
+        id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
+        return int(
+            self._inner.export_atif_jsonl(
+                id_list,
+                str(path),
+                agent_name=agent_name,
+                agent_version=agent_version,
+                model_name=model_name,
+                session_id_prefix=session_id_prefix,
+                notes=notes,
+            )
+        )
 
     def remove_env(self, env_id: int) -> bool:
         return bool(self._inner.remove_env(int(env_id)))

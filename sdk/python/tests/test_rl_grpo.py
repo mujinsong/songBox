@@ -665,4 +665,165 @@ def test_round11_rl_rejects_bare_dict_or_str_sequences(tmp_path):
             vec.step('{"action":"lookup_customer","args":{"user_id":"USR-1001"}}')  # type: ignore[arg-type]
 
 
+def _validate_atif_v1_6_strict(doc):
+    assert isinstance(doc, dict)
+    assert set(doc.keys()) <= {
+        "schema_version",
+        "session_id",
+        "agent",
+        "steps",
+        "notes",
+        "final_metrics",
+        "extra",
+    }
+    assert doc["schema_version"] == "ATIF-v1.6"
+    assert isinstance(doc["session_id"], str) and doc["session_id"]
+
+    agent = doc["agent"]
+    assert set(agent.keys()) <= {"name", "version", "model_name", "extra"}
+    assert isinstance(agent["name"], str) and agent["name"]
+    assert isinstance(agent["version"], str) and agent["version"]
+
+    steps = doc["steps"]
+    assert isinstance(steps, list) and len(steps) >= 1
+    for i, step in enumerate(steps, start=1):
+        assert set(step.keys()) <= {
+            "step_id",
+            "timestamp",
+            "source",
+            "model_name",
+            "reasoning_content",
+            "message",
+            "tool_calls",
+            "observation",
+            "metrics",
+            "extra",
+        }
+        assert step["step_id"] == i
+        assert step["source"] in {"system", "user", "agent"}
+        assert isinstance(step["message"], str)
+        if step["source"] != "agent":
+            assert "tool_calls" not in step and "observation" not in step
+        else:
+            call_ids = set()
+            for tc in step.get("tool_calls", []):
+                assert set(tc.keys()) <= {"tool_call_id", "function_name", "arguments"}
+                assert isinstance(tc["arguments"], dict)
+                call_ids.add(tc["tool_call_id"])
+            if "observation" in step:
+                obs = step["observation"]
+                assert set(obs.keys()) <= {"results"}
+                for res in obs["results"]:
+                    assert set(res.keys()) <= {"source_call_id", "content"}
+                    if "source_call_id" in res:
+                        assert res["source_call_id"] in call_ids
+
+    if "final_metrics" in doc:
+        fm = doc["final_metrics"]
+        assert set(fm.keys()) <= {
+            "total_prompt_tokens",
+            "total_completion_tokens",
+            "total_cached_tokens",
+            "total_cost_usd",
+            "total_steps",
+            "extra",
+        }
+        assert fm["total_steps"] == len(steps)
+
+
+def test_round13_atif_v1_6_export_grpo_and_vector_env(tmp_path):
+    import json
+    from songbox import ATIF_SCHEMA_VERSION
+
+    assert ATIF_SCHEMA_VERSION == "ATIF-v1.6"
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r13_atif", num_workers=2)
+    env_id = pool.create_envs(1, base_seed=77, init_config={"scenario": "high_risk_aml"})[0]
+    pool.step_transactional(env_id, {"action": "lookup_customer", "args": {"user_id": "USR-1001"}})
+    traj = pool.export_atif(env_id, agent_name="py-agent", model_name="py-model")
+    _validate_atif_v1_6_strict(traj)
+    assert len(traj["steps"]) == 2
+
+    single_path = tmp_path / "env.atif.json"
+    assert pool.save_atif(env_id, single_path, agent_name="py-agent") == 2
+    _validate_atif_v1_6_strict(json.loads(single_path.read_text(encoding="utf-8")))
+
+    jsonl_path = tmp_path / "envs.atif.jsonl"
+    assert pool.export_atif_jsonl([env_id], jsonl_path) == 1
+    lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    _validate_atif_v1_6_strict(json.loads(lines[0]))
+
+    runner = GRPOGroupRunner(pool)
+
+    def grpo_policy(branch_idx, turn, _last):
+        if branch_idx == 0 and turn == 0:
+            # Immediate compliance violation (R1)
+            return {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}}
+        if turn == 0:
+            return {"action": "verify_kyc", "args": {"user_id": "USR-1001"}}
+        return None
+
+    res = runner.rollout_group(
+        env_id,
+        2,
+        grpo_policy,
+        max_turns=3,
+        cleanup_branches=True,
+        record_atif=True,
+        agent_name="grpo-agent",
+        model_name="grpo-model",
+    )
+    assert res.atif_trajectories is not None and len(res.atif_trajectories) == 2
+    for idx, t in enumerate(res.atif_trajectories):
+        _validate_atif_v1_6_strict(t)
+        extra = t["final_metrics"]["extra"]
+        assert extra["grpo_reward"] == res.rewards[idx]
+        assert extra["grpo_advantage"] == res.advantages[idx]
+        assert extra["pruned"] == res.pruned_mask[idx]
+
+    batch_res = runner.rollout_batch_groups(
+        [{"scenario": "high_risk_aml"}, {"scenario": "false_positive_refund"}],
+        2,
+        lambda _p, b, t, _o: grpo_policy(b, t, _o),
+        max_turns=2,
+        cleanup_branches=True,
+        record_atif=True,
+        agent_name="batch-agent",
+    )
+    assert len(batch_res) == 2
+    for g in batch_res:
+        assert g.atif_trajectories is not None and len(g.atif_trajectories) == 2
+        for t in g.atif_trajectories:
+            _validate_atif_v1_6_strict(t)
+            assert "grpo_reward" in t["final_metrics"]["extra"]
+
+    with VectorSandboxEnv(
+        pool,
+        num_envs=2,
+        base_seed=99,
+        init_config={"scenario": "high_risk_aml"},
+        max_turns=4,
+        autoreset=True,
+        record_atif=True,
+        agent_name="vec-agent",
+        model_name="vec-model",
+    ) as vec:
+        vec.reset()
+        _obs, _rew, term, _trunc, info = vec.step(
+            [
+                {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},
+                {"action": "lookup_customer", "args": {"user_id": "USR-1001"}},
+            ]
+        )
+        assert term == [True, False]
+        assert 0 in info["final_atif"]
+        _validate_atif_v1_6_strict(info["final_atif"][0])
+        assert len(info["final_atif"][0]["steps"]) == 2
+        cur = vec.export_atif([0, 1])
+        assert len(cur) == 2
+        assert len(cur[0]["steps"]) == 1  # reset back to init after autoreset
+        assert len(cur[1]["steps"]) == 2  # still holds lookup_customer
+
+
+
 

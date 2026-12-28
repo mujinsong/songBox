@@ -2376,3 +2376,230 @@ fn test_round12_anti_jailbreak_wasi_reject_env_scrub_timeout_and_symlink_guards(
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+fn assert_strict_atif_v1_6(v: &serde_json::Value) {
+    let root_allowed = [
+        "schema_version",
+        "session_id",
+        "agent",
+        "steps",
+        "notes",
+        "final_metrics",
+        "extra",
+    ];
+    let agent_allowed = ["name", "version", "model_name", "extra"];
+    let step_allowed = [
+        "step_id",
+        "timestamp",
+        "source",
+        "model_name",
+        "reasoning_content",
+        "message",
+        "tool_calls",
+        "observation",
+        "metrics",
+        "extra",
+    ];
+    let tc_allowed = ["tool_call_id", "function_name", "arguments"];
+    let obs_allowed = ["results"];
+    let obs_res_allowed = ["source_call_id", "content"];
+    let fm_allowed = [
+        "total_prompt_tokens",
+        "total_completion_tokens",
+        "total_cached_tokens",
+        "total_cost_usd",
+        "total_steps",
+        "extra",
+    ];
+    let check_keys = |obj: &serde_json::Map<String, serde_json::Value>, allowed: &[&str], ctx: &str| {
+        for k in obj.keys() {
+            assert!(
+                allowed.contains(&k.as_str()),
+                "unexpected ATIF-v1.6 key '{k}' in {ctx}"
+            );
+        }
+    };
+
+    let root = v.as_object().expect("trajectory must be object");
+    check_keys(root, &root_allowed, "Trajectory");
+    assert_eq!(root["schema_version"], "ATIF-v1.6");
+    assert!(root["session_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let agent = root["agent"].as_object().expect("agent must be object");
+    check_keys(agent, &agent_allowed, "Agent");
+    assert!(agent["name"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(agent["version"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let steps = root["steps"].as_array().expect("steps must be array");
+    assert!(!steps.is_empty(), "ATIF-v1.6 requires at least 1 step");
+    for (idx, step_v) in steps.iter().enumerate() {
+        let step = step_v.as_object().expect("step must be object");
+        check_keys(step, &step_allowed, "Step");
+        assert_eq!(step["step_id"].as_u64(), Some((idx + 1) as u64));
+        let source = step["source"].as_str().expect("source must be str");
+        assert!(matches!(source, "system" | "user" | "agent"));
+        assert!(step["message"].is_string());
+        if let Some(ts) = step.get("timestamp").and_then(|t| t.as_str()) {
+            assert!(
+                ts.len() == 24 && ts.ends_with('Z') && ts.contains('T'),
+                "bad ISO-8601 UTC timestamp: {ts}"
+            );
+        }
+        if source != "agent" {
+            assert!(
+                !step.contains_key("tool_calls") && !step.contains_key("observation"),
+                "non-agent step must not contain tool_calls or observation"
+            );
+        } else {
+            let mut call_ids = Vec::new();
+            if let Some(tcs) = step.get("tool_calls").and_then(|t| t.as_array()) {
+                for tc_v in tcs {
+                    let tc = tc_v.as_object().expect("tool_call must be object");
+                    check_keys(tc, &tc_allowed, "ToolCall");
+                    assert!(tc["arguments"].is_object(), "arguments must be JSON object");
+                    call_ids.push(tc["tool_call_id"].as_str().unwrap().to_string());
+                }
+            }
+            if let Some(obs_v) = step.get("observation") {
+                let obs = obs_v.as_object().expect("observation must be object");
+                check_keys(obs, &obs_allowed, "Observation");
+                let results = obs["results"].as_array().expect("results must be array");
+                for r_v in results {
+                    let r = r_v.as_object().expect("obs result must be object");
+                    check_keys(r, &obs_res_allowed, "ObservationResult");
+                    if let Some(sid) = r.get("source_call_id").and_then(|s| s.as_str()) {
+                        assert!(call_ids.iter().any(|c| c == sid));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(fm_v) = root.get("final_metrics") {
+        let fm = fm_v.as_object().expect("final_metrics must be object");
+        check_keys(fm, &fm_allowed, "FinalMetrics");
+        assert_eq!(fm["total_steps"].as_u64(), Some(steps.len() as u64));
+    }
+}
+
+#[test]
+fn test_round13_atif_v1_6_fork_rollback_schema_strictness_and_jsonl() {
+    use songbox_core::{format_unix_ms_iso8601, AtifExportOptions, ATIF_SCHEMA_VERSION};
+    assert_eq!(ATIF_SCHEMA_VERSION, "ATIF-v1.6");
+    assert_eq!(
+        format_unix_ms_iso8601(1_700_000_000_000),
+        "2023-11-14T22:13:20.000Z"
+    );
+
+    let cache_dir = temp_cache_dir("round13_atif");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    cfg.base_clock_ms = 1_700_000_000_000;
+    cfg.clock_step_delta_ms = 1_000;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+
+    let env_id = pool
+        .create_envs(1, 42, r#"{"scenario":"high_risk_aml"}"#)
+        .unwrap()[0];
+    pool.step_transactional(
+        env_id,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let snap = pool.snapshot(env_id).unwrap();
+
+    let branches = pool.fork_n(snap, 2, Some(100)).unwrap();
+    let (b_a, b_b) = (branches[0], branches[1]);
+
+    // Branch A takes a malformed action (wrapped as {"_raw": ...}) and evaluates.
+    pool.step_transactional(b_a, "not-json-at-all", None, None)
+        .unwrap();
+    let ev_a = pool.evaluate(b_a).unwrap();
+
+    // Branch B takes a valid action and then rolls back to snapshot.
+    pool.step_transactional(
+        b_b,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let opts = AtifExportOptions {
+        agent_name: Some("songbox-test".into()),
+        agent_version: Some("0.1.0".into()),
+        model_name: Some("test-model".into()),
+        session_id_prefix: Some("aml".into()),
+        notes: Some("Round 13 strict ATIF".into()),
+    };
+    let before_rb = pool.atif_trajectory(b_b, &opts).unwrap();
+    assert_eq!(before_rb.steps.len(), 3); // init + lookup + verify_kyc
+
+    pool.rollback(b_b, snap).unwrap();
+    let after_rb = pool.atif_trajectory(b_b, &opts).unwrap();
+    assert_eq!(after_rb.steps.len(), 2); // init + lookup only
+    assert!(after_rb.final_metrics.as_ref().unwrap().extra.as_ref().unwrap().get("eval_score").is_none());
+
+    // Parent env was unaffected by branch divergence.
+    let parent_json = pool.export_atif_json(env_id, &opts).unwrap();
+    let parent_val: serde_json::Value = serde_json::from_str(&parent_json).unwrap();
+    assert_strict_atif_v1_6(&parent_val);
+    assert_eq!(parent_val["steps"].as_array().unwrap().len(), 2);
+
+    // Branch A preserves prefix, wraps malformed payload as {"_raw": ...}, and carries eval summary.
+    let a_json = pool.export_atif_json(b_a, &opts).unwrap();
+    let a_val: serde_json::Value = serde_json::from_str(&a_json).unwrap();
+    assert_strict_atif_v1_6(&a_val);
+    assert_eq!(a_val["session_id"], format!("aml-{b_a}"));
+    assert_eq!(a_val["steps"].as_array().unwrap().len(), 3);
+    let tc = &a_val["steps"][2]["tool_calls"][0];
+    assert_eq!(tc["function_name"], "unknown");
+    assert_eq!(tc["arguments"]["_raw"], "not-json-at-all");
+    let fm_extra = &a_val["final_metrics"]["extra"];
+    assert_eq!(fm_extra["parent_snapshot_id"], snap);
+    assert_eq!(fm_extra["eval_score"].as_f64().unwrap(), ev_a.score);
+
+    // File and JSONL export helpers.
+    let one_file = cache_dir.join("branch_a.atif.json");
+    let written_steps = pool.write_atif_file(b_a, &one_file, &opts).unwrap();
+    assert_eq!(written_steps, 3);
+    let file_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&one_file).unwrap()).unwrap();
+    assert_strict_atif_v1_6(&file_val);
+
+    let jsonl_file = cache_dir.join("batch.atif.jsonl");
+    let written_lines = pool.export_atif_jsonl(&[env_id, b_a, b_b], &jsonl_file, &opts).unwrap();
+    assert_eq!(written_lines, 3);
+    let content = std::fs::read_to_string(&jsonl_file).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for line in lines {
+        let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_strict_atif_v1_6(&parsed);
+    }
+
+    // Zero-overhead mode (max_trajectory_records = 0) does not record turns.
+    let mut cfg0 = PoolConfig::new(finrisk_wasm_path());
+    cfg0.cache_dir = cache_dir.join("zero");
+    cfg0.num_workers = 1;
+    cfg0.max_trajectory_records = 0;
+    let pool0 = SandboxPool::new(cfg0).expect("pool0 init");
+    let e0 = pool0.create_envs(1, 1, "{}").unwrap()[0];
+    pool0
+        .step_transactional(
+            e0,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    let z_val: serde_json::Value =
+        serde_json::from_str(&pool0.export_atif_json(e0, &AtifExportOptions::default()).unwrap())
+            .unwrap();
+    assert_strict_atif_v1_6(&z_val);
+    assert_eq!(z_val["steps"].as_array().unwrap().len(), 1); // fallback init step only
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

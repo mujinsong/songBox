@@ -66,7 +66,7 @@ Deep dive, MMIO register layout, and invariants: **[docs/ARCHITECTURE.md](./docs
 2. **Microsecond ABA-Free Stamped CoW & In-Place Unshared Reuse**: Locks MoonBit `--target wasm` (compile-time Perceus RC, linear memory, zero background GC pauses). Wraps 4 KiB / 64 KiB blocks in monotonic 64-bit stamped **`CowChunk<N>`** (immune to allocator ABA); all-zero blocks stay `None`. When an env is unshared (`Arc::strong_count == 1`), `update_or_capture_clean_triplet()` (for **both** `SmallCowChunks` and `LargeCowPages`!) and `write_memfs`/`drain_outbox` mutate **in place via `Arc::get_mut`**, preserving hot worker pinning (`sync_pinned_host_ctx`) and skipping redundant `memcmp` on unshared chunks during `refresh_clean_stamps`. Zero-allocation in-place `try_hash_canonical_guest_state` streams binary `SBFK` v1 straight into BLAKE3 (**1.31M hashes/s** single / **1.92M hashes/s** cached batch / **120.7k/s** cold binary). Exports/imports BLAKE3-verified sparse **`SBSN` v1** blobs (`44.39 KB`, `13.00 µs` export / `15.37 µs` import).
 3. **Deterministic Virtual Bus & Stamp-Preserving Co-located Verifier**: Zero ambient guest authority—logical clock, `ChaCha8Rng`, `CoWMemFS` ($O(1)$ quota tracking), semantic HTTP stubs (dropping ephemeral keys like `request_id`/`trace_id`/`nonce`), and transactional Outbox (truncated on non-zero status). Strict `preserve_number_repr=true` JSON/MessagePack decoding rejects float tokens for `Int64` fields, promotes 1-byte MessagePack positive fixints to `uint8` (`0xcc`), and handles 1-byte ASCII digits identically across both codecs. `ComplianceDFA` lives in the same linear memory so forks clone compliance state and short-circuit violations immediately. `evaluate()` and `state_hash()` use `repin_after_readonly()` to preserve hot worker pinning (**`10.0 µs` hot / `15.0 µs` cold `p50`**), while rotating chunk-sticky misses preserve clean chunk stamps and aggregate exact telemetry counts via `record_worker_hits_misses` / `record_verifies`. `EvalOutcome` exposes native `score` / `hard_gate_passed` fields (zero GIL `json.loads` in RL reward loops).
 4. **Code Mode Self-Healing, `wasm-opt` & Hardened Warm JIT Cache**: Converts JSON Schema (including OpenAI Strict nullable unions `["string", "null"]` and `anyOf`/`oneOf` → `String?`) or `SKILL.md` (single/double quote-aware `split_top_level_commas`) to compact `.mbti` contracts; auto-discovers workspace `pub fn`/`Type::method`/`struct` (single- and multi-line `mut`/`pub mut` fields)/`enum` (including variant constructors and qualified `Type::Variant` errors)/`pub const`/`pub let`/`pub typealias` symbols for Levenshtein repair; collapses multiline diagnostics to single-line `compact_prompt`; snapshots before execution for atomic rollback; hardens compiler subprocesses with `max_script_bytes` (default `128 KiB`), `env_clear()` secret scrubbing, bounded stdout/stderr pipes, symlink refusal, and process-group `SIGKILL` `compile_timeout_ms` (default `15 s`); optimizes compiled scripts with best-effort `wasm-opt --all-features -O3`; persists `<cache_dir>/skills/<hash>.wasm` across restarts (`0o700` dirs, `0o600` `O_EXCL` atomic writes, symlink rejection); and reuses up to 16 `can_fast_reset`-guarded `WarmJitSlot` instances with trimmed dirty-only restore (**`1.0 µs` `p50` / `1.0 µs` `p99`**).
-5. **Full Python & Go 4-Layer Parity, Least-Privilege `SKILL.md` & RL Adapters**: Fuel + 1 ms Epoch + `StoreLimits` hard fuses (with MMIO-first reads and fuel/epoch/trap-hardened dynamic input & overflow `fn_free`, plus pre-commit eager hash validation in `reset_one`); `VecDeque` $O(1)$ trajectory ring flushed in deterministic `[0..n]` batch order with zero-AST `extract_action_name` + cached OpenTelemetry tracer; `SkillDir` least-privilege auto-binding and full MCP 2024-11-05 (`initialize`, `ping`, `notifications/*`, `$/` LSP notifications, unknown notification suppression, `tools/list`, `tools/call`, batch arrays) in **both Python and Go SDKs** (Go checks all `json.Marshal` errors and includes `Step`, `Telemetry`, `Metrics`, `ExportTrajectoriesJSONL`, `MemoryHash`, `ReadMemFS`, `WriteMemFS`, `DrainOutbox`, `DrainTrajectories`, alongside `CodeModeEngine`, `ExportOpenAITools`, `ExportSkillMBTI`, and `SchemaToMBTI`); Python releases the GIL on `memory_hash`/`write_memfs`/`drain_outbox`, widens PEP 561 buffer hints (`bytes | bytearray | memoryview`), bounds `step_batch` iterators at `len(env_ids)` to prevent infinite-generator OOMs, rejects bare `str`/`dict`/`bytes` in `GRPOGroupRunner` and `VectorSandboxEnv`, and preserves per-env `configs` across `VectorSandboxEnv(..., autoreset=True)`.
+5. **Full Python & Go 4-Layer Parity, Least-Privilege `SKILL.md`, RL Adapters & Harbor `ATIF-v1.6` Export**: Fuel + 1 ms Epoch + `StoreLimits` hard fuses (with MMIO-first reads and fuel/epoch/trap-hardened dynamic input & overflow `fn_free`, plus pre-commit eager hash validation in `reset_one`); `VecDeque` $O(1)$ trajectory ring flushed in deterministic `[0..n]` batch order with zero-AST `extract_action_name` + cached OpenTelemetry tracer; zero-overhead CoW fork-aware **Harbor `ATIF-v1.6`** trajectory export (strict `ConfigDict(extra="forbid")` compliance, `export_atif` / `export_atif_batch` / `save_atif` / `export_atif_jsonl`, `GRPOGroupRunner(..., record_atif=True)`, `VectorSandboxEnv(..., record_atif=True)` / `info["final_atif"]`, and Go `ExportATIF` / `ExportATIFJSON` / `ExportATIFJSONL`); `SkillDir` least-privilege auto-binding and full MCP 2024-11-05 (`initialize`, `ping`, `notifications/*`, `$/` LSP notifications, unknown notification suppression, `tools/list`, `tools/call`, batch arrays) in **both Python and Go SDKs** (Go checks all `json.Marshal` errors and includes `Step`, `Telemetry`, `Metrics`, `ExportTrajectoriesJSONL`, `MemoryHash`, `ReadMemFS`, `WriteMemFS`, `DrainOutbox`, `DrainTrajectories`, alongside `CodeModeEngine`, `ExportOpenAITools`, `ExportSkillMBTI`, and `SchemaToMBTI`); Python releases the GIL on `memory_hash`/`write_memfs`/`drain_outbox`, widens PEP 561 buffer hints (`bytes | bytearray | memoryview`), bounds `step_batch` iterators at `len(env_ids)` to prevent infinite-generator OOMs, rejects bare `str`/`dict`/`bytes` in `GRPOGroupRunner` and `VectorSandboxEnv`, and preserves per-env `configs` across `VectorSandboxEnv(..., autoreset=True)`.
 
 ## 10,000-Environment Benchmark (2 vCPU)
 
@@ -148,7 +148,7 @@ source ./activate_env.sh
 # Build MoonBit Wasm + Rust kernel + PEP 561 typed wheel (dist/songbox-0.1.0-py3-none-any.whl)
 make wheel
 
-# Run all 4 test suites (MoonBit 21/21 + Rust 14/14 + Python 54/54 + Go 2/2 PASS)
+# Run all 4 test suites (MoonBit 21/21 + Rust 15/15 + Python 56/56 + Go 2/2 PASS)
 make test
 
 # Run standalone demos (768 batched GRPO trajectories finish in ~51 ms)
@@ -178,12 +178,18 @@ groups = runner.rollout_batch_groups(
     prefix_actions_fn=lambda p_idx, cfg: [{"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}}],
     max_turns=6,
     cleanup_branches=True,
+    record_atif=True,
+    agent_name="songbox-grpo",
+    model_name="policy-v1",
 )
+# Export Harbor ATIF-v1.6 trajectories directly from live or GRPO-cleaned envs
+atif_doc = groups[0].atif_trajectories[0]
 
-# Gymnasium-style vectorized env with autoreset
-vec = VectorSandboxEnv(pool, num_envs=16, max_turns=6, autoreset=True)
+# Gymnasium-style vectorized env with autoreset + ATIF capture before reset
+vec = VectorSandboxEnv(pool, num_envs=16, max_turns=6, autoreset=True, record_atif=True)
 obs, info = vec.reset()
 obs, rewards, terminated, truncated, info = vec.step([...])
+finished_atif = info.get("final_atif", {})
 vec.close()
 
 # Distributed sparse SBSN v1 snapshot export/import across workers/nodes
@@ -191,6 +197,7 @@ vec.close()
 snap = pool.snapshot(env_id)
 blob = pool.export_snapshot(snap)  # ~44 KB BLAKE3-protected sparse blob
 snap2 = pool.import_snapshot(blob)
+pool.export_atif_jsonl([env_id], "trajectories.atif.jsonl", agent_name="songbox-agent")
 ```
 
 ### 2. Python `CodeModeEngine`: Contract Compression, Self-Healing & Persistent JIT Cache
@@ -266,6 +273,9 @@ func main() {
 	siblings, _ := pool.ForkN(imported, 4, nil)
 	evals, _ := pool.EvaluateBatch(siblings)
 	fmt.Println("evaluated:", len(evals), "score[0]:", evals[0].Score, "sparse_bytes:", len(blob))
+	atifDoc, _ := pool.ExportATIF(siblings[0], &songbox.AtifExportOptions{AgentName: "go-agent"})
+	fmt.Println("atif version:", atifDoc.SchemaVersion, "steps:", len(atifDoc.Steps))
+	_, _ = pool.ExportATIFJSONL(siblings, "trajectories.atif.jsonl", &songbox.AtifExportOptions{AgentName: "go-agent"})
 	_, _ = pool.RemoveEnvs(siblings)
 	_, _ = pool.RemoveSnapshot(imported)
 

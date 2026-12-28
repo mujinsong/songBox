@@ -154,6 +154,88 @@ type TrajectoryRecord struct {
 	NextStateHash string  `json:"next_state_hash"`
 }
 
+// AtifSchemaVersion is the supported Harbor ATIF specification version.
+const AtifSchemaVersion = "ATIF-v1.6"
+
+// AtifExportOptions customizes exported Harbor ATIF-v1.6 trajectory metadata.
+type AtifExportOptions struct {
+	AgentName       string `json:"agent_name,omitempty"`
+	AgentVersion    string `json:"agent_version,omitempty"`
+	ModelName       string `json:"model_name,omitempty"`
+	SessionIDPrefix string `json:"session_id_prefix,omitempty"`
+	Notes           string `json:"notes,omitempty"`
+}
+
+// AtifAgent describes the agent metadata in an ATIF-v1.6 trajectory.
+type AtifAgent struct {
+	Name      string                 `json:"name"`
+	Version   string                 `json:"version"`
+	ModelName *string                `json:"model_name,omitempty"`
+	Extra     map[string]interface{} `json:"extra,omitempty"`
+}
+
+// AtifToolCall describes one tool invocation (ATIF-v1.6 intentionally omits extra).
+type AtifToolCall struct {
+	ToolCallID   string                 `json:"tool_call_id"`
+	FunctionName string                 `json:"function_name"`
+	Arguments    map[string]interface{} `json:"arguments"`
+}
+
+// AtifObservationResult captures one tool result (ATIF-v1.6 intentionally omits extra).
+type AtifObservationResult struct {
+	SourceCallID *string `json:"source_call_id,omitempty"`
+	Content      *string `json:"content,omitempty"`
+}
+
+// AtifObservation groups observation results returned for a step's tool calls.
+type AtifObservation struct {
+	Results []AtifObservationResult `json:"results"`
+}
+
+// AtifStepMetrics holds optional token/cost metrics for a step.
+type AtifStepMetrics struct {
+	PromptTokens     *uint64                `json:"prompt_tokens,omitempty"`
+	CompletionTokens *uint64                `json:"completion_tokens,omitempty"`
+	CachedTokens     *uint64                `json:"cached_tokens,omitempty"`
+	CostUSD          *float64               `json:"cost_usd,omitempty"`
+	Extra            map[string]interface{} `json:"extra,omitempty"`
+}
+
+// AtifStep represents one step in an ATIF-v1.6 trajectory.
+type AtifStep struct {
+	StepID           uint64                 `json:"step_id"`
+	Timestamp        *string                `json:"timestamp,omitempty"`
+	Source           string                 `json:"source"`
+	ModelName        *string                `json:"model_name,omitempty"`
+	ReasoningContent *string                `json:"reasoning_content,omitempty"`
+	Message          string                 `json:"message"`
+	ToolCalls        []AtifToolCall         `json:"tool_calls,omitempty"`
+	Observation      *AtifObservation       `json:"observation,omitempty"`
+	Metrics          *AtifStepMetrics       `json:"metrics,omitempty"`
+	Extra            map[string]interface{} `json:"extra,omitempty"`
+}
+
+// AtifFinalMetrics summarizes episode-level metrics in an ATIF-v1.6 trajectory.
+type AtifFinalMetrics struct {
+	TotalPromptTokens     *uint64                `json:"total_prompt_tokens,omitempty"`
+	TotalCompletionTokens *uint64                `json:"total_completion_tokens,omitempty"`
+	TotalCachedTokens     *uint64                `json:"total_cached_tokens,omitempty"`
+	TotalCostUSD          *float64               `json:"total_cost_usd,omitempty"`
+	TotalSteps            *uint64                `json:"total_steps,omitempty"`
+	Extra                 map[string]interface{} `json:"extra,omitempty"`
+}
+
+// AtifTrajectory represents a Harbor ATIF-v1.6 trajectory document.
+type AtifTrajectory struct {
+	SchemaVersion string                 `json:"schema_version"`
+	SessionID     string                 `json:"session_id"`
+	Agent         AtifAgent              `json:"agent"`
+	Steps         []AtifStep             `json:"steps"`
+	Notes         *string                `json:"notes,omitempty"`
+	FinalMetrics  *AtifFinalMetrics      `json:"final_metrics,omitempty"`
+	Extra         map[string]interface{} `json:"extra,omitempty"`
+}
+
 // TelemetrySnapshot mirrors the runtime atomic telemetry counters.
 type TelemetrySnapshot struct {
 	TotalSteps              uint64 `json:"total_steps"`
@@ -631,6 +713,76 @@ func (p *Pool) ExportTrajectoriesJSONL(path string) (int64, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	n := int64(C.songbox_export_trajectories_jsonl(p.ptr, cPath))
+	if n < 0 {
+		return 0, lastError()
+	}
+	return n, nil
+}
+
+// ExportATIFJSON exports one environment's full episode history as Harbor ATIF-v1.6 JSON.
+func (p *Pool) ExportATIFJSON(envID uint64, opts *AtifExportOptions) (string, error) {
+	if err := p.checkOpen(); err != nil {
+		return "", err
+	}
+	var cOpts *C.char
+	if opts != nil {
+		b, err := json.Marshal(opts)
+		if err != nil {
+			return "", err
+		}
+		cOpts = C.CString(string(b))
+		defer C.free(unsafe.Pointer(cOpts))
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_export_atif_json(p.ptr, C.uint64_t(envID), cOpts)
+	if raw == nil {
+		return "", lastError()
+	}
+	return takeCString(raw), nil
+}
+
+// ExportATIF exports one environment's full episode history as a typed AtifTrajectory.
+func (p *Pool) ExportATIF(envID uint64, opts *AtifExportOptions) (AtifTrajectory, error) {
+	raw, err := p.ExportATIFJSON(envID, opts)
+	if err != nil {
+		return AtifTrajectory{}, err
+	}
+	var out AtifTrajectory
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return AtifTrajectory{}, err
+	}
+	return out, nil
+}
+
+// ExportATIFJSONL writes multiple environments' Harbor ATIF-v1.6 trajectories as JSONL.
+func (p *Pool) ExportATIFJSONL(envIDs []uint64, path string, opts *AtifExportOptions) (int64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
+	if envIDs == nil {
+		envIDs = []uint64{}
+	}
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return 0, err
+	}
+	cIDs := C.CString(string(idsB))
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cIDs))
+	defer C.free(unsafe.Pointer(cPath))
+	var cOpts *C.char
+	if opts != nil {
+		b, err := json.Marshal(opts)
+		if err != nil {
+			return 0, err
+		}
+		cOpts = C.CString(string(b))
+		defer C.free(unsafe.Pointer(cOpts))
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	n := int64(C.songbox_export_atif_jsonl(p.ptr, cIDs, cPath, cOpts))
 	if n < 0 {
 		return 0, lastError()
 	}

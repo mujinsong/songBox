@@ -1,5 +1,9 @@
 use crate::abi::AbiCodec;
 use crate::aot_cache::{AotArtifactInfo, AotCacheManager};
+use crate::atif::{
+    build_atif_trajectory, AtifEvalSummary, AtifExportOptions, AtifInitRecord, AtifTrajectory,
+    AtifTurnRecord,
+};
 use crate::error::{Result, SongBoxError};
 use crate::host_bus::{CapabilityPolicy, HostCtx, OutboxEvent, SemanticStubRegistry};
 use crate::snapshot::{GlobalValue, TripletSnapshot, WASM_PAGE_SIZE};
@@ -9,7 +13,8 @@ use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -162,6 +167,18 @@ struct EnvRecord {
     state: Arc<TripletSnapshot>,
     generation: u64,
     step_idx: u64,
+    atif_init: Option<Arc<AtifInitRecord>>,
+    atif_turns: Arc<Vec<Arc<AtifTurnRecord>>>,
+    last_eval: Option<AtifEvalSummary>,
+    parent_snapshot_id: Option<u64>,
+}
+
+#[derive(Clone)]
+struct SnapshotRecord {
+    state: Arc<TripletSnapshot>,
+    step_idx: u64,
+    atif_init: Option<Arc<AtifInitRecord>>,
+    atif_turns: Arc<Vec<Arc<AtifTurnRecord>>>,
 }
 
 #[repr(align(64))]
@@ -339,7 +356,8 @@ pub struct SandboxPool {
     workers: WorkerPoolQueue,
     rayon_pool: rayon::ThreadPool,
     envs: Box<[RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>; ENV_SHARDS]>,
-    snapshots: Box<[RwLock<HashMap<u64, (Arc<TripletSnapshot>, u64)>>; SNAP_SHARDS]>,
+    snapshots: Box<[RwLock<HashMap<u64, SnapshotRecord>>; SNAP_SHARDS]>,
+    empty_atif_turns: Arc<Vec<Arc<AtifTurnRecord>>>,
     skill_cache: RwLock<HashMap<PathBuf, Arc<crate::mcp_bridge::SkillPackage>>>,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
     stubs_version: AtomicU64,
@@ -444,6 +462,7 @@ impl SandboxPool {
             rayon_pool,
             envs: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
             snapshots: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
+            empty_atif_turns: Arc::new(Vec::new()),
             skill_cache: RwLock::new(HashMap::new()),
             http_stubs: RwLock::new(http_stubs),
             stubs_version: AtomicU64::new(1),
@@ -548,7 +567,8 @@ impl SandboxPool {
             Arc::clone(&self.policy),
         );
         base_ctx.http_stubs_version = stubs_ver;
-        let template = {
+        let record_traj = self.telemetry.record_trajectories_enabled();
+        let (template, template_init_resp) = {
             let lease = self.workers.acquire(0);
             let mut w = lease.worker();
             let res = w.init_fresh(
@@ -570,6 +590,11 @@ impl SandboxPool {
                     res.status, res.response_json
                 )));
             }
+            let init_resp = if record_traj {
+                res.response_json
+            } else {
+                String::new()
+            };
             let snap = w.capture_clean_triplet_from_last(
                 self.pristine_triplet.as_deref(),
                 None,
@@ -589,7 +614,7 @@ impl SandboxPool {
                 }
             }
             w.invalidate_pin();
-            Arc::new(snap)
+            (Arc::new(snap), init_resp)
         };
 
         let init_rng_word_pos = template.host_ctx.rng.get_word_pos();
@@ -599,11 +624,12 @@ impl SandboxPool {
         let base_id = self.next_env_id.fetch_add(count as u64, Ordering::Relaxed);
         for i in 0..count {
             let id = base_id.wrapping_add(i as u64);
+            let seed = base_seed.wrapping_add(i as u64);
             let state = if i == 0 {
                 Arc::clone(&template)
             } else {
                 let mut host_ctx = template.host_ctx.clone();
-                host_ctx.rng_seed = base_seed.wrapping_add(i as u64);
+                host_ctx.rng_seed = seed;
                 host_ctx.rng = rand::SeedableRng::seed_from_u64(host_ctx.rng_seed);
                 host_ctx.rng.set_word_pos(init_rng_word_pos);
                 let next = template.clone_with_host_ctx(host_ctx);
@@ -619,6 +645,16 @@ impl SandboxPool {
                 }
                 Arc::new(next)
             };
+            let atif_init = if record_traj {
+                Some(Arc::new(AtifInitRecord {
+                    timestamp_ms: state.host_ctx.logical_clock_ms,
+                    seed,
+                    init_config_json: init_config_json.to_string(),
+                    init_response_json: template_init_resp.clone(),
+                }))
+            } else {
+                None
+            };
             let shard_idx = (id as usize) & (ENV_SHARDS - 1);
             buckets[shard_idx].push((
                 id,
@@ -626,6 +662,10 @@ impl SandboxPool {
                     state,
                     generation: 1,
                     step_idx: 0,
+                    atif_init,
+                    atif_turns: Arc::clone(&self.empty_atif_turns),
+                    last_eval: None,
+                    parent_snapshot_id: None,
                 })),
             ));
             env_ids.push(id);
@@ -829,6 +869,17 @@ impl SandboxPool {
         env.state = Arc::clone(&next_snap);
         env.generation = next_gen;
         env.step_idx = 0;
+        if self.telemetry.record_trajectories_enabled() {
+            env.atif_init = Some(Arc::new(AtifInitRecord {
+                timestamp_ms: next_snap.host_ctx.logical_clock_ms,
+                seed,
+                init_config_json: cfg_json.to_string(),
+                init_response_json: exec.response_json.clone(),
+            }));
+            env.atif_turns = Arc::clone(&self.empty_atif_turns);
+            env.last_eval = None;
+            env.parent_snapshot_id = None;
+        }
         Ok(StepOutcome {
             env_id,
             status: exec.status,
@@ -1139,6 +1190,11 @@ impl SandboxPool {
         let prev_gen = env.generation;
         let prev_step_idx = env.step_idx;
         let want_traj = collect_traj || (inline_telemetry && self.telemetry.record_trajectories_enabled());
+        let prev_clock_ms = if want_traj {
+            env.state.host_ctx.logical_clock_ms
+        } else {
+            0
+        };
         let mut prev_hash_hex = if want_traj {
             opt_hex_hash(env.state.canonical_state_hash.get())
         } else {
@@ -1241,9 +1297,41 @@ impl SandboxPool {
                 (false, h, mh)
             }
         };
-        drop(env);
-
+        let turn_ts_ms = if want_traj {
+            if rolled_back {
+                prev_clock_ms.saturating_add(self.config.clock_step_delta_ms)
+            } else {
+                env.state.host_ctx.logical_clock_ms
+            }
+        } else {
+            0
+        };
         let latency_us = t0.elapsed().as_micros() as u64;
+        if want_traj {
+            let max_rec = self.config.max_trajectory_records;
+            if max_rec > 0 {
+                let turns_mut = Arc::make_mut(&mut env.atif_turns);
+                if turns_mut.len() >= max_rec {
+                    turns_mut.remove(0);
+                }
+                turns_mut.push(Arc::new(AtifTurnRecord {
+                    step_idx: prev_step_idx + 1,
+                    timestamp_ms: turn_ts_ms,
+                    action_json: action_json.to_string(),
+                    response_json: exec.response_json.clone(),
+                    status: exec.status,
+                    fuel_consumed: exec.fuel_consumed,
+                    memory_bytes: exec.memory_bytes,
+                    latency_us,
+                    trap_kind: exec.trap_kind.clone(),
+                    rolled_back,
+                    prune_branch: exec.prune_branch,
+                    prev_state_hash: prev_hash_hex.clone(),
+                    next_state_hash: next_hash_hex.clone(),
+                }));
+            }
+        }
+        drop(env);
 
         let collected_rec = if collect_traj {
             Some(TrajectoryRecord {
@@ -1318,14 +1406,26 @@ impl SandboxPool {
 
     pub fn snapshot(&self, env_id: u64) -> Result<u64> {
         let env_arc = self.get_env_arc(env_id)?;
-        let (snap, step_idx) = {
+        let record_traj = self.telemetry.record_trajectories_enabled();
+        let entry = {
             let env = env_arc.lock();
-            (Arc::clone(&env.state), env.step_idx)
+            SnapshotRecord {
+                state: Arc::clone(&env.state),
+                step_idx: env.step_idx,
+                atif_init: if record_traj {
+                    env.atif_init.clone()
+                } else {
+                    None
+                },
+                atif_turns: if record_traj {
+                    Arc::clone(&env.atif_turns)
+                } else {
+                    Arc::clone(&self.empty_atif_turns)
+                },
+            }
         };
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
-        self.snap_shard(snap_id)
-            .write()
-            .insert(snap_id, (snap, step_idx));
+        self.snap_shard(snap_id).write().insert(snap_id, entry);
         self.telemetry.record_snapshot();
         Ok(snap_id)
     }
@@ -1341,7 +1441,12 @@ impl SandboxPool {
         count: usize,
         branch_seed_offset: Option<u64>,
     ) -> Result<Vec<u64>> {
-        let (base_snap, snap_step_idx) = self.get_snap_entry(snapshot_id)?;
+        let snap_rec = self.get_snap_entry(snapshot_id)?;
+        let base_snap = snap_rec.state;
+        let snap_step_idx = snap_rec.step_idx;
+        let base_atif_init = snap_rec.atif_init;
+        let base_atif_turns = snap_rec.atif_turns;
+        let record_traj = self.telemetry.record_trajectories_enabled();
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -1374,6 +1479,14 @@ impl SandboxPool {
                     state: snap,
                     generation: 1,
                     step_idx: snap_step_idx,
+                    atif_init: if record_traj { base_atif_init } else { None },
+                    atif_turns: if record_traj {
+                        base_atif_turns
+                    } else {
+                        Arc::clone(&self.empty_atif_turns)
+                    },
+                    last_eval: None,
+                    parent_snapshot_id: Some(snapshot_id),
                 })),
             );
             out.push(env_id);
@@ -1410,6 +1523,18 @@ impl SandboxPool {
                         state: snap,
                         generation: 1,
                         step_idx: snap_step_idx,
+                        atif_init: if record_traj {
+                            base_atif_init.clone()
+                        } else {
+                            None
+                        },
+                        atif_turns: if record_traj {
+                            Arc::clone(&base_atif_turns)
+                        } else {
+                            Arc::clone(&self.empty_atif_turns)
+                        },
+                        last_eval: None,
+                        parent_snapshot_id: Some(snapshot_id),
                     })),
                 ));
                 out.push(env_id);
@@ -1429,12 +1554,18 @@ impl SandboxPool {
     }
 
     pub fn rollback(&self, env_id: u64, snapshot_id: u64) -> Result<()> {
-        let (snap, snap_step_idx) = self.get_snap_entry(snapshot_id)?;
+        let snap_rec = self.get_snap_entry(snapshot_id)?;
         let env_arc = self.get_env_arc(env_id)?;
         let mut env = env_arc.lock();
-        env.state = snap;
-        env.step_idx = snap_step_idx;
+        env.state = snap_rec.state;
+        env.step_idx = snap_rec.step_idx;
         env.generation = env.generation.wrapping_add(1);
+        if self.telemetry.record_trajectories_enabled() {
+            env.atif_init = snap_rec.atif_init;
+            env.atif_turns = snap_rec.atif_turns;
+            env.last_eval = None;
+            env.parent_snapshot_id = Some(snapshot_id);
+        }
         self.telemetry.record_rollback();
         Ok(())
     }
@@ -1671,6 +1802,15 @@ impl SandboxPool {
         self.telemetry.record_verify();
         let (score, hard_gate_passed) =
             extract_eval_score_and_gate(&exec.response_json, exec.status);
+        if self.telemetry.record_trajectories_enabled() {
+            env_arc.lock().last_eval = Some(AtifEvalSummary {
+                status: exec.status,
+                score,
+                hard_gate_passed,
+                report_json: exec.response_json.clone(),
+                state_hash_hex: state_hash_hex.clone(),
+            });
+        }
         Ok(EvalOutcome {
             env_id,
             status: exec.status,
@@ -1786,6 +1926,15 @@ impl SandboxPool {
                         local_verifies += 1;
                         let (score, hard_gate_passed) =
                             extract_eval_score_and_gate(&exec.response_json, exec.status);
+                        if self.telemetry.record_trajectories_enabled() {
+                            env_arc.lock().last_eval = Some(AtifEvalSummary {
+                                status: exec.status,
+                                score,
+                                hard_gate_passed,
+                                report_json: exec.response_json.clone(),
+                                state_hash_hex: state_hash_hex.clone(),
+                            });
+                        }
                         local.push(EvalOutcome {
                             env_id,
                             status: exec.status,
@@ -1961,6 +2110,86 @@ impl SandboxPool {
         Ok(self.telemetry.export_trajectories_jsonl(path)?)
     }
 
+    /// Exports one environment's full episode history as a Harbor ATIF-v1.6 trajectory.
+    pub fn atif_trajectory(
+        &self,
+        env_id: u64,
+        opts: &AtifExportOptions,
+    ) -> Result<AtifTrajectory> {
+        let env_arc = self.get_env_arc(env_id)?;
+        let (parent_snapshot_id, init, turns, last_eval, state_hash) = {
+            let env = env_arc.lock();
+            (
+                env.parent_snapshot_id,
+                env.atif_init.clone(),
+                Arc::clone(&env.atif_turns),
+                env.last_eval.clone(),
+                env.state.canonical_state_hash.get().map(hex_hash),
+            )
+        };
+        Ok(build_atif_trajectory(
+            env_id,
+            parent_snapshot_id,
+            init.as_deref(),
+            &turns,
+            last_eval.as_ref(),
+            state_hash.as_deref(),
+            opts,
+        ))
+    }
+
+    pub fn export_atif_json(&self, env_id: u64, opts: &AtifExportOptions) -> Result<String> {
+        let traj = self.atif_trajectory(env_id, opts)?;
+        serde_json::to_string(&traj).map_err(|e| SongBoxError::ProtocolError(e.to_string()))
+    }
+
+    pub fn export_atif_batch(
+        &self,
+        env_ids: &[u64],
+        opts: &AtifExportOptions,
+    ) -> Result<Vec<AtifTrajectory>> {
+        let mut out = Vec::with_capacity(env_ids.len());
+        for &env_id in env_ids {
+            out.push(self.atif_trajectory(env_id, opts)?);
+        }
+        Ok(out)
+    }
+
+    pub fn write_atif_file(
+        &self,
+        env_id: u64,
+        path: impl AsRef<Path>,
+        opts: &AtifExportOptions,
+    ) -> Result<usize> {
+        let traj = self.atif_trajectory(env_id, opts)?;
+        let step_count = traj.steps.len();
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, &traj)
+            .map_err(|e| SongBoxError::ProtocolError(e.to_string()))?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        Ok(step_count)
+    }
+
+    pub fn export_atif_jsonl(
+        &self,
+        env_ids: &[u64],
+        path: impl AsRef<Path>,
+        opts: &AtifExportOptions,
+    ) -> Result<usize> {
+        let trajs = self.export_atif_batch(env_ids, opts)?;
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        for traj in &trajs {
+            let line = serde_json::to_string(traj)
+                .map_err(|e| SongBoxError::ProtocolError(e.to_string()))?;
+            writeln!(writer, "{line}")?;
+        }
+        writer.flush()?;
+        Ok(trajs.len())
+    }
+
     pub fn pool_metrics(&self) -> PoolMetrics {
         let mut live_envs = 0usize;
         for shard in self.envs.iter() {
@@ -1972,9 +2201,9 @@ impl SandboxPool {
         for shard in self.snapshots.iter() {
             let snaps = shard.read();
             stored_snapshots += snaps.len();
-            for (s, _) in snaps.values() {
-                stored_bytes += s.memory.stored_bytes();
-                if s.memory.is_cow_tier() {
+            for s in snaps.values() {
+                stored_bytes += s.state.memory.stored_bytes();
+                if s.state.memory.is_cow_tier() {
                     cow_count += 1;
                 }
             }
@@ -2148,9 +2377,15 @@ impl SandboxPool {
             }
         }
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
-        self.snap_shard(snap_id)
-            .write()
-            .insert(snap_id, (Arc::new(snap), 0));
+        self.snap_shard(snap_id).write().insert(
+            snap_id,
+            SnapshotRecord {
+                state: Arc::new(snap),
+                step_idx: 0,
+                atif_init: None,
+                atif_turns: Arc::clone(&self.empty_atif_turns),
+            },
+        );
         self.telemetry.record_snapshot();
         Ok(snap_id)
     }
@@ -2173,7 +2408,7 @@ impl SandboxPool {
     }
 
     #[inline]
-    fn snap_shard(&self, snap_id: u64) -> &RwLock<HashMap<u64, (Arc<TripletSnapshot>, u64)>> {
+    fn snap_shard(&self, snap_id: u64) -> &RwLock<HashMap<u64, SnapshotRecord>> {
         &self.snapshots[(snap_id as usize) & (SNAP_SHARDS - 1)]
     }
 
@@ -2185,7 +2420,7 @@ impl SandboxPool {
             .ok_or(SongBoxError::EnvNotFound(env_id))
     }
 
-    fn get_snap_entry(&self, snap_id: u64) -> Result<(Arc<TripletSnapshot>, u64)> {
+    fn get_snap_entry(&self, snap_id: u64) -> Result<SnapshotRecord> {
         self.snap_shard(snap_id)
             .read()
             .get(&snap_id)
@@ -2194,7 +2429,7 @@ impl SandboxPool {
     }
 
     fn get_snap_arc(&self, snap_id: u64) -> Result<Arc<TripletSnapshot>> {
-        self.get_snap_entry(snap_id).map(|(snap, _)| snap)
+        self.get_snap_entry(snap_id).map(|rec| rec.state)
     }
 }
 

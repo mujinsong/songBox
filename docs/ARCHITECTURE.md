@@ -80,7 +80,7 @@
   1. `consume_fuel(true)`：每步精确指令步数计费，死循环在 `OutOfFuel` 时安全 Trap。
   2. `epoch_interruption(true)`：后台 1 ms 定时器线程驱动墙钟超时 `EpochTimeout`。
   3. `StoreLimitsBuilder::new().memory_size(...)`：线性内存页硬上限拦截内存炸弹。
-- **OpenTelemetry、确定性轨迹环与 RL 训练适配器**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（缓存 `Tracer` + Metrics），使用 `VecDeque` 环形 `TrajectoryRecord` 缓冲区通过 `record_batch_trajectories` 按 `[0..n]` 确定性批次顺序刷入（配合零 AST `extract_action_name`）并导出 JSONL；Python SDK 在 `sdk/python/songbox/rl.py` 提供 `GRPOGroupRunner`（`rollout_batch_groups` 即时回收暂存 `root_ids`、异常必清理、仅重置差异配置槽位）及支持 `autoreset=True` 与 Unicode 转义终止动作检测的 `VectorSandboxEnv`，并提供完整示例 `examples/verl_grpo_pipeline.py`；C-ABI 与 Go SDK 全量对齐 `Step`、`Telemetry`、`Metrics`、`ExportTrajectoriesJSONL`、`PoolConfig.SkillDir`、`ExportOpenAITools`、`ExportSkillMBTI`、`SchemaToMBTI`、`CodeModeEngine`、`ForkN`、`EvaluateBatch`、`RegisterHTTPStub`、`MemoryHash`、`ReadMemFS`、`WriteMemFS`、`DrainOutbox`、`DrainTrajectories`、`SnapshotStats`、`RemoveEnv(s)`、`RemoveSnapshot`、`ExportSnapshot` 与 `ImportSnapshot`。
+- **OpenTelemetry、确定性轨迹环、Harbor `ATIF-v1.6` CoW 轨迹追踪与 RL 训练适配器**：`crates/songbox-core/src/telemetry.rs` 集成 `opentelemetry_sdk 0.27`（缓存 `Tracer` + Metrics），使用 `VecDeque` 环形 `TrajectoryRecord` 缓冲区通过 `record_batch_trajectories` 按 `[0..n]` 确定性批次顺序刷入（配合零 AST `extract_action_name`）并导出 JSONL；`crates/songbox-core/src/atif.rs` 与 `SandboxPool` 实现零开销开关（仅当 `max_trajectory_records > 0` 时分配，默认关闭时共享空 `empty_atif_turns`）、分叉写时复制感知（`Arc<Vec<Arc<AtifTurnRecord>>>` + `Arc::make_mut` 在分支发散时仅克隆指针数组，回滚同步截断并清除 `last_eval`）的 **Harbor `ATIF-v1.6`** 标准轨迹导出，严格满足 Pydantic `ConfigDict(extra="forbid")` 约束（`ToolCall` 与 `ObservationResult` 不输出 `extra`，非 `agent` 步不包含 `tool_calls`/`observation`，ISO-8601 UTC 时间戳取自确定性逻辑时钟，非对象/畸形动作安全包装为 `{"_raw": ...}`，执行遥测与 `guest_verify` 得分写入 `Step.extra` 与 `FinalMetrics.extra`）。Python SDK 在 `sdk/python/songbox/rl.py` 提供 `GRPOGroupRunner`（支持 `record_atif=True`，在 `cleanup_branches` 回收前完成导出并将 `grpo_reward`/`grpo_advantage`/`pruned` 写入 `final_metrics.extra`；`rollout_batch_groups` 即时回收暂存 `root_ids`、异常必清理、仅重置差异配置槽位）及支持 `autoreset=True` 与 `record_atif=True`（在重置前写入 `info["final_atif"]`，并暴露 `export_atif`）的 `VectorSandboxEnv`，并提供完整示例 `examples/verl_grpo_pipeline.py`；C-ABI 与 Go SDK 全量对齐 `Step`、`Telemetry`、`Metrics`、`ExportTrajectoriesJSONL`、`ExportATIF`、`ExportATIFJSON`、`ExportATIFJSONL`、`PoolConfig.SkillDir`、`ExportOpenAITools`、`ExportSkillMBTI`、`SchemaToMBTI`、`CodeModeEngine`、`ForkN`、`EvaluateBatch`、`RegisterHTTPStub`、`MemoryHash`、`ReadMemFS`、`WriteMemFS`、`DrainOutbox`、`DrainTrajectories`、`SnapshotStats`、`RemoveEnv(s)`、`RemoveSnapshot`、`ExportSnapshot` 与 `ImportSnapshot`。
 
 ---
 
@@ -121,7 +121,7 @@
 
 - **Phase 1（已完成）**：宿主池化内核、可变 Globals 插桩、分层 CoW 三元组快照、`state_hash`、Fuel/Epoch/内存熔断、Python PyO3 与 Go C-ABI 绑定、MoonBit Guest SDK 与同内存双层 Verifier。
 - **Phase 2（已完成）**：对标 `tau-bench` 的 `finrisk_env` 金融风控环境、10,000 并发环境实测脚本、干净 `spawn` Python 多进程基线对比、SVG 图表与 Markdown 基准报告。
-- **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server 以及 OpenTelemetry SDK + JSONL 轨迹导出。
+- **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server、OpenTelemetry SDK + JSONL 轨迹导出，以及零开销 CoW 分叉感知 Harbor `ATIF-v1.6` 标准轨迹导出（Python / RL Adapters / C-ABI / Go 全栈对齐）。
 - **后续性能优化方向**：
   - 按需扩展标准 Wasm Component Model / WIT 适配器以对接更多生态组件。
   - 探索将 `VectorSandboxEnv` / `GRPOGroupRunner` 直接对接 veRL / OpenRLHF 分布式训练脚本的端到端示例。

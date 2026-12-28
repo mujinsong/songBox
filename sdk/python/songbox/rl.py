@@ -43,6 +43,22 @@ class GRPOGroupResult:
     unique_terminal_states: int
     steps_executed: int
     steps_saved_by_pruning: int
+    atif_trajectories: Optional[List[Dict[str, Any]]] = None
+
+
+def _attach_grpo_atif_extras(
+    trajs: List[Dict[str, Any]],
+    rewards: Sequence[float],
+    advantages: Sequence[float],
+    pruned_mask: Sequence[bool],
+) -> List[Dict[str, Any]]:
+    for traj, reward, adv, pruned in zip(trajs, rewards, advantages, pruned_mask):
+        fm = traj.setdefault("final_metrics", {})
+        extra = fm.setdefault("extra", {})
+        extra["grpo_reward"] = float(reward)
+        extra["grpo_advantage"] = float(adv)
+        extra["pruned"] = bool(pruned)
+    return trajs
 
 
 class GRPOGroupRunner:
@@ -92,6 +108,9 @@ class GRPOGroupRunner:
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
         cleanup_branches: bool = False,
+        record_atif: bool = False,
+        agent_name: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> GRPOGroupResult:
         """Fork `group_size` branches from `env_id`, step active survivors in parallel,
         prune compliance-violating/trapped branches immediately, score survivors in-memory,
@@ -164,6 +183,17 @@ class GRPOGroupRunner:
             terminal_hashes = self.pool.state_hash_batch(branch_ids)
             unique_terminal_states = len(set(terminal_hashes))
 
+            atif_trajectories: Optional[List[Dict[str, Any]]] = None
+            if record_atif:
+                raw_trajs = self.pool.export_atif_batch(
+                    branch_ids,
+                    agent_name=agent_name,
+                    model_name=model_name,
+                )
+                atif_trajectories = _attach_grpo_atif_extras(
+                    raw_trajs, rewards, advantages, pruned_mask
+                )
+
             completed = True
             return GRPOGroupResult(
                 parent_snapshot_id=parent_snap,
@@ -177,6 +207,7 @@ class GRPOGroupRunner:
                 unique_terminal_states=unique_terminal_states,
                 steps_executed=steps_executed,
                 steps_saved_by_pruning=steps_saved_by_pruning,
+                atif_trajectories=atif_trajectories,
             )
         finally:
             if cleanup_branches or not completed:
@@ -196,6 +227,9 @@ class GRPOGroupRunner:
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
         cleanup_branches: bool = True,
+        record_atif: bool = False,
+        agent_name: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> List[GRPOGroupResult]:
         """Step B prompts x G branches in one mega-batch `step_batch` per turn and evaluate
         all surviving branches in one `evaluate_batch` call."""
@@ -330,6 +364,13 @@ class GRPOGroupRunner:
                     rewards[flat] = float(self.reward_fn(ev))
 
             all_hashes = self.pool.state_hash_batch(all_branch_ids)
+            all_atif: Optional[List[Dict[str, Any]]] = None
+            if record_atif:
+                all_atif = self.pool.export_atif_batch(
+                    all_branch_ids,
+                    agent_name=agent_name,
+                    model_name=model_name,
+                )
 
             results: List[GRPOGroupResult] = []
             for p_idx in range(num_prompts):
@@ -338,19 +379,26 @@ class GRPOGroupRunner:
                 g_rewards = rewards[lo:hi]
                 g_adv = _compute_grpo_advantages(g_rewards)
                 g_hashes = all_hashes[lo:hi]
+                g_pruned = pruned_mask[lo:hi]
+                g_atif = (
+                    _attach_grpo_atif_extras(all_atif[lo:hi], g_rewards, g_adv, g_pruned)
+                    if all_atif is not None
+                    else None
+                )
                 results.append(
                     GRPOGroupResult(
                         parent_snapshot_id=parent_snaps[p_idx],
                         branch_ids=branch_matrix[p_idx],
                         rewards=g_rewards,
                         advantages=g_adv,
-                        pruned_mask=pruned_mask[lo:hi],
+                        pruned_mask=g_pruned,
                         trap_kinds=trap_kinds[lo:hi],
                         eval_outcomes=eval_outcomes[lo:hi],
                         terminal_hashes=g_hashes,
                         unique_terminal_states=len(set(g_hashes)),
                         steps_executed=steps_executed_per_group[p_idx],
                         steps_saved_by_pruning=steps_saved_per_group[p_idx],
+                        atif_trajectories=g_atif,
                     )
                 )
 
@@ -401,6 +449,9 @@ class VectorSandboxEnv:
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
         autoreset: bool = False,
+        record_atif: bool = False,
+        agent_name: Optional[str] = None,
+        model_name: Optional[str] = None,
     ) -> None:
         if num_envs <= 0:
             raise ValueError("num_envs must be positive")
@@ -419,6 +470,9 @@ class VectorSandboxEnv:
         self.transactional = transactional
         self.fuel_budget = fuel_budget
         self.autoreset = bool(autoreset)
+        self.record_atif = bool(record_atif)
+        self.agent_name = agent_name
+        self.model_name = model_name
         self._next_seed = self.base_seed + self.num_envs
         self._closed: bool = False
         self.env_ids: List[int] = self.pool.create_envs(
@@ -562,6 +616,13 @@ class VectorSandboxEnv:
             if done_indices:
                 info["final_observation"] = {i: obs[i] for i in done_indices}
                 info["final_eval"] = {i: eval_map[i] for i in done_indices if i in eval_map}
+                if self.record_atif:
+                    done_trajs = self.pool.export_atif_batch(
+                        [self.env_ids[i] for i in done_indices],
+                        agent_name=self.agent_name,
+                        model_name=self.model_name,
+                    )
+                    info["final_atif"] = {i: t for i, t in zip(done_indices, done_trajs)}
                 reset_seeds = [self._next_seed + k for k in range(len(done_indices))]
                 self._next_seed += len(done_indices)
                 reset_outs = self.pool.reset_batch(
@@ -585,6 +646,33 @@ class VectorSandboxEnv:
                 info["turns"] = list(self._turns)
 
         return obs, rewards, terminated, truncated, info
+
+    def export_atif(
+        self,
+        indices: Optional[Sequence[int]] = None,
+        *,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Exports Harbor ATIF-v1.6 trajectories for the selected vector environment slots."""
+        if self._closed:
+            raise RuntimeError("VectorSandboxEnv is closed")
+        if indices is None:
+            ids = self.env_ids
+        else:
+            _ensure_seq(indices, "indices")
+            ids = [self.env_ids[int(i)] for i in indices]
+        return self.pool.export_atif_batch(
+            ids,
+            agent_name=self.agent_name if agent_name is None else agent_name,
+            agent_version=agent_version,
+            model_name=self.model_name if model_name is None else model_name,
+            session_id_prefix=session_id_prefix,
+            notes=notes,
+        )
 
     def __enter__(self) -> "VectorSandboxEnv":
         return self

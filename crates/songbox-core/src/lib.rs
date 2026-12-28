@@ -1,5 +1,6 @@
 pub mod abi;
 pub mod aot_cache;
+pub mod atif;
 pub mod codemode;
 pub mod error;
 pub mod host_bus;
@@ -11,6 +12,11 @@ pub mod worker;
 
 pub use abi::AbiCodec;
 pub use aot_cache::{instrument_mutable_globals, AotArtifactInfo, AotCacheManager};
+pub use atif::{
+    format_unix_ms_iso8601, parse_tool_call_name_and_args, AtifAgent, AtifExportOptions,
+    AtifFinalMetrics, AtifObservation, AtifObservationResult, AtifStep, AtifStepMetrics,
+    AtifToolCall, AtifTrajectory, ATIF_SCHEMA_VERSION,
+};
 pub use codemode::{
     distill_moon_json_output, schema_to_mbti, CodeModeEngine, CodeModeExecResult,
     DistilledDiagnostics, GeneratedContract, ToolContract,

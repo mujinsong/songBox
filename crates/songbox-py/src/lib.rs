@@ -2,8 +2,8 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use songbox_core::{
-    schema_to_mbti, AbiCodec, CapabilityPolicy, CodeModeEngine, EvalOutcome, PoolConfig,
-    SandboxPool, SkillPackage, StepOutcome, ToolContract,
+    schema_to_mbti, AbiCodec, AtifExportOptions, CapabilityPolicy, CodeModeEngine, EvalOutcome,
+    PoolConfig, SandboxPool, SkillPackage, StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -588,6 +588,106 @@ impl PySandboxPool {
 
     fn export_trajectories_jsonl(&self, path: &str) -> PyResult<usize> {
         self.inner.export_trajectories_jsonl(path).map_err(py_err)
+    }
+
+    #[pyo3(signature = (env_id, agent_name = None, agent_version = None, model_name = None, session_id_prefix = None, notes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn export_atif_json(
+        &self,
+        py: Python<'_>,
+        env_id: u64,
+        agent_name: Option<String>,
+        agent_version: Option<String>,
+        model_name: Option<String>,
+        session_id_prefix: Option<String>,
+        notes: Option<String>,
+    ) -> PyResult<String> {
+        let opts = AtifExportOptions {
+            agent_name,
+            agent_version,
+            model_name,
+            session_id_prefix,
+            notes,
+        };
+        py.allow_threads(|| self.inner.export_atif_json(env_id, &opts))
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (env_ids, agent_name = None, agent_version = None, model_name = None, session_id_prefix = None, notes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn export_atif_batch_json(
+        &self,
+        py: Python<'_>,
+        env_ids: Vec<u64>,
+        agent_name: Option<String>,
+        agent_version: Option<String>,
+        model_name: Option<String>,
+        session_id_prefix: Option<String>,
+        notes: Option<String>,
+    ) -> PyResult<String> {
+        let opts = AtifExportOptions {
+            agent_name,
+            agent_version,
+            model_name,
+            session_id_prefix,
+            notes,
+        };
+        py.allow_threads(|| {
+            let trajs = self.inner.export_atif_batch(&env_ids, &opts)?;
+            serde_json::to_string(&trajs)
+                .map_err(|e| songbox_core::SongBoxError::ProtocolError(e.to_string()))
+        })
+        .map_err(py_err)
+    }
+
+    #[pyo3(signature = (env_id, path, agent_name = None, agent_version = None, model_name = None, session_id_prefix = None, notes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn write_atif_file(
+        &self,
+        py: Python<'_>,
+        env_id: u64,
+        path: &str,
+        agent_name: Option<String>,
+        agent_version: Option<String>,
+        model_name: Option<String>,
+        session_id_prefix: Option<String>,
+        notes: Option<String>,
+    ) -> PyResult<usize> {
+        let p = path.to_string();
+        let opts = AtifExportOptions {
+            agent_name,
+            agent_version,
+            model_name,
+            session_id_prefix,
+            notes,
+        };
+        py.allow_threads(|| self.inner.write_atif_file(env_id, &p, &opts))
+            .map_err(py_err)
+    }
+
+    #[pyo3(signature = (env_ids, path, agent_name = None, agent_version = None, model_name = None, session_id_prefix = None, notes = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn export_atif_jsonl(
+        &self,
+        py: Python<'_>,
+        env_ids: Vec<u64>,
+        path: &str,
+        agent_name: Option<String>,
+        agent_version: Option<String>,
+        model_name: Option<String>,
+        session_id_prefix: Option<String>,
+        notes: Option<String>,
+    ) -> PyResult<usize> {
+        let p = path.to_string();
+        let opts = AtifExportOptions {
+            agent_name,
+            agent_version,
+            model_name,
+            session_id_prefix,
+            notes,
+        };
+        py.allow_threads(|| self.inner.export_atif_jsonl(&env_ids, &p, &opts))
+            .map_err(py_err)
     }
 
     fn remove_env(&self, env_id: u64) -> bool {

@@ -596,5 +596,31 @@ def test_round10_anyof_mbti_and_mut_field_discovery(tmp_path):
     assert d4.ok is False and "inline_balance" in d4.compact_prompt
 
 
+def test_round13_mcp_tool_call_recorded_in_atif(tmp_path):
+    from songbox import SandboxPool
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r13_mcp_atif", num_workers=1)
+    env_id = pool.create_envs(1, base_seed=55, init_config={"scenario": "high_risk_aml"})[0]
+    resp = pool.handle_mcp_rpc(
+        SKILL_DIR,
+        env_id,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "lookup_customer", "arguments": {"user_id": "USR-1001"}},
+        },
+    )
+    assert "result" in resp
+    traj = pool.export_atif(env_id, agent_name="mcp-client")
+    assert traj["schema_version"] == "ATIF-v1.6"
+    assert len(traj["steps"]) == 2
+    step = traj["steps"][1]
+    assert step["source"] == "agent"
+    assert step["tool_calls"][0]["function_name"] == "lookup_customer"
+    assert step["observation"]["results"][0]["source_call_id"] == step["tool_calls"][0]["tool_call_id"]
+
+
+
 
 

@@ -837,6 +837,54 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || overRes.OK || overRes.TrapKind == nil || *overRes.TrapKind != "ScriptTooLarge" {
 		t.Fatalf("expected ScriptTooLarge rejection, got %+v err=%v", overRes, err)
 	}
+
+	// Round 13: Harbor ATIF-v1.6 trajectory export (single + forked + JSONL).
+	atifEnvIDs, err := bigPool.CreateEnvs(1, 130, `{"scenario":"high_risk_aml"}`)
+	if err != nil || len(atifEnvIDs) != 1 {
+		t.Fatalf("CreateEnvs for ATIF failed: %v", err)
+	}
+	if _, err := bigPool.StepTransactional(atifEnvIDs[0], `{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`, 0); err != nil {
+		t.Fatalf("ATIF step failed: %v", err)
+	}
+	atifSnap, err := bigPool.Snapshot(atifEnvIDs[0])
+	if err != nil {
+		t.Fatalf("ATIF snapshot failed: %v", err)
+	}
+	atifFork, err := bigPool.Fork(atifSnap, nil)
+	if err != nil {
+		t.Fatalf("ATIF fork failed: %v", err)
+	}
+	if _, err := bigPool.StepTransactional(atifFork, `{"action":"verify_kyc","args":{"user_id":"USR-1001"}}`, 0); err != nil {
+		t.Fatalf("ATIF fork step failed: %v", err)
+	}
+	if _, err := bigPool.Evaluate(atifFork); err != nil {
+		t.Fatalf("ATIF evaluate failed: %v", err)
+	}
+	atifDoc, err := bigPool.ExportATIF(atifFork, &AtifExportOptions{
+		AgentName: "go-agent",
+		ModelName: "go-model",
+	})
+	if err != nil {
+		t.Fatalf("ExportATIF failed: %v", err)
+	}
+	if atifDoc.SchemaVersion != AtifSchemaVersion || len(atifDoc.Steps) != 3 {
+		t.Fatalf("unexpected ATIF doc: version=%q steps=%d", atifDoc.SchemaVersion, len(atifDoc.Steps))
+	}
+	if atifDoc.Steps[2].ToolCalls[0].FunctionName != "verify_kyc" {
+		t.Fatalf("unexpected ATIF step 3 tool call: %+v", atifDoc.Steps[2].ToolCalls)
+	}
+	if atifDoc.FinalMetrics == nil || atifDoc.FinalMetrics.Extra == nil || atifDoc.FinalMetrics.Extra["eval_score"] == nil {
+		t.Fatalf("expected eval_score in ATIF final_metrics.extra, got %+v", atifDoc.FinalMetrics)
+	}
+	atifJSONL := filepath.Join(t.TempDir(), "go.atif.jsonl")
+	writtenATIF, err := bigPool.ExportATIFJSONL([]uint64{atifEnvIDs[0], atifFork}, atifJSONL, &AtifExportOptions{AgentName: "go-agent"})
+	if err != nil || writtenATIF != 2 {
+		t.Fatalf("ExportATIFJSONL failed: written=%d err=%v", writtenATIF, err)
+	}
+	atifBytes, err := os.ReadFile(atifJSONL)
+	if err != nil || len(strings.Split(strings.TrimSpace(string(atifBytes)), "\n")) != 2 {
+		t.Fatalf("unexpected ATIF JSONL output: err=%v content=%q", err, string(atifBytes))
+	}
 }
 
 func fmtString(v any) string {

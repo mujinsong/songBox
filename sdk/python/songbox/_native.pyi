@@ -123,6 +123,44 @@ class NativeSandboxPool:
     def telemetry_snapshot(self) -> str: ...
     def drain_trajectories(self) -> str: ...
     def export_trajectories_jsonl(self, path: str) -> int: ...
+    def export_atif_json(
+        self,
+        env_id: int,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> str: ...
+    def export_atif_batch_json(
+        self,
+        env_ids: List[int],
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> str: ...
+    def write_atif_file(
+        self,
+        env_id: int,
+        path: str,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> int: ...
+    def export_atif_jsonl(
+        self,
+        env_ids: List[int],
+        path: str,
+        agent_name: Optional[str] = None,
+        agent_version: Optional[str] = None,
+        model_name: Optional[str] = None,
+        session_id_prefix: Optional[str] = None,
+        notes: Optional[str] = None,
+    ) -> int: ...
     def remove_env(self, env_id: int) -> bool: ...
     def remove_envs(self, env_ids: List[int]) -> int: ...
     def remove_snapshot(self, snapshot_id: int) -> bool: ...

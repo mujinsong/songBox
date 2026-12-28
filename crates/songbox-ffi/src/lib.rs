@@ -1,5 +1,6 @@
 use songbox_core::{
-    schema_to_mbti, AbiCodec, CodeModeEngine, PoolConfig, SandboxPool, SkillPackage, ToolContract,
+    schema_to_mbti, AbiCodec, AtifExportOptions, CodeModeEngine, PoolConfig, SandboxPool,
+    SkillPackage, ToolContract,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -814,6 +815,82 @@ pub unsafe extern "C" fn songbox_export_trajectories_jsonl(
         }
         Err(_) => {
             set_last_error("panic in songbox_export_trajectories_jsonl");
+            -1
+        }
+    }
+}
+
+unsafe fn parse_atif_opts(opts_json: *const c_char) -> Result<AtifExportOptions, String> {
+    if opts_json.is_null() {
+        return Ok(AtifExportOptions::default());
+    }
+    let s = read_c_str(opts_json, "opts_json")?;
+    if s.trim().is_empty() {
+        return Ok(AtifExportOptions::default());
+    }
+    serde_json::from_str(s).map_err(|e| format!("invalid atif opts json: {e}"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_export_atif_json(
+    pool: *mut SongBoxPool,
+    env_id: u64,
+    opts_json: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let opts = parse_atif_opts(opts_json)?;
+        (*pool)
+            .0
+            .export_atif_json(env_id, &opts)
+            .map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_export_atif_json");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_export_atif_jsonl(
+    pool: *mut SongBoxPool,
+    env_ids_json: *const c_char,
+    path: *const c_char,
+    opts_json: *const c_char,
+) -> i64 {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let ids: Vec<u64> = serde_json::from_str(read_c_str(env_ids_json, "env_ids_json")?)
+            .map_err(|e| e.to_string())?;
+        let p = read_c_str(path, "path")?;
+        let opts = parse_atif_opts(opts_json)?;
+        (*pool)
+            .0
+            .export_atif_jsonl(&ids, p, &opts)
+            .map(|n| n as i64)
+            .map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            set_last_error(e);
+            -1
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_export_atif_jsonl");
             -1
         }
     }
