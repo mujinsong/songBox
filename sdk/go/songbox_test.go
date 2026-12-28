@@ -892,6 +892,15 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read example yaml failed: %v", err)
 	}
+	// Round 15: ParseYAMLToJSON and RenderEnvSources Go parity.
+	parsedJSON, err := ParseYAMLToJSON(string(yamlBytes))
+	if err != nil || !strings.Contains(parsedJSON, `"ecommerce-refund-env"`) {
+		t.Fatalf("ParseYAMLToJSON failed: json=%q err=%v", parsedJSON, err)
+	}
+	renderedSrc, err := RenderEnvSources(string(yamlBytes))
+	if err != nil || !strings.Contains(renderedSrc.EnvCoreMBT, "write_canonical_to_mem") || !strings.Contains(renderedSrc.SkillMD, "ecommerce-refund-env") {
+		t.Fatalf("RenderEnvSources failed: err=%v skillLen=%d", err, len(renderedSrc.SkillMD))
+	}
 	builtDir := t.TempDir()
 	builtWasm := filepath.Join(builtDir, "ecom.wasm")
 	builtSkill := filepath.Join(builtDir, "skill")

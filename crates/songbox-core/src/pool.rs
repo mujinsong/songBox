@@ -12,7 +12,7 @@ use crate::worker::{build_engine, build_songbox_linker, EpochTicker, HotWorker};
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -168,7 +168,7 @@ struct EnvRecord {
     generation: u64,
     step_idx: u64,
     atif_init: Option<Arc<AtifInitRecord>>,
-    atif_turns: Arc<Vec<Arc<AtifTurnRecord>>>,
+    atif_turns: Arc<VecDeque<Arc<AtifTurnRecord>>>,
     last_eval: Option<AtifEvalSummary>,
     parent_snapshot_id: Option<u64>,
 }
@@ -178,7 +178,7 @@ struct SnapshotRecord {
     state: Arc<TripletSnapshot>,
     step_idx: u64,
     atif_init: Option<Arc<AtifInitRecord>>,
-    atif_turns: Arc<Vec<Arc<AtifTurnRecord>>>,
+    atif_turns: Arc<VecDeque<Arc<AtifTurnRecord>>>,
 }
 
 #[repr(align(64))]
@@ -357,7 +357,7 @@ pub struct SandboxPool {
     rayon_pool: rayon::ThreadPool,
     envs: Box<[RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>; ENV_SHARDS]>,
     snapshots: Box<[RwLock<HashMap<u64, SnapshotRecord>>; SNAP_SHARDS]>,
-    empty_atif_turns: Arc<Vec<Arc<AtifTurnRecord>>>,
+    empty_atif_turns: Arc<VecDeque<Arc<AtifTurnRecord>>>,
     skill_cache: RwLock<HashMap<PathBuf, Arc<crate::mcp_bridge::SkillPackage>>>,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
     stubs_version: AtomicU64,
@@ -462,7 +462,7 @@ impl SandboxPool {
             rayon_pool,
             envs: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
             snapshots: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
-            empty_atif_turns: Arc::new(Vec::new()),
+            empty_atif_turns: Arc::new(VecDeque::new()),
             skill_cache: RwLock::new(HashMap::new()),
             http_stubs: RwLock::new(http_stubs),
             stubs_version: AtomicU64::new(1),
@@ -618,6 +618,16 @@ impl SandboxPool {
         };
 
         let init_rng_word_pos = template.host_ctx.rng.get_word_pos();
+        let init_cfg_shared: Option<Arc<str>> = if record_traj {
+            Some(Arc::from(init_config_json))
+        } else {
+            None
+        };
+        let init_resp_shared: Option<Arc<str>> = if record_traj {
+            Some(Arc::from(template_init_resp.as_str()))
+        } else {
+            None
+        };
         let mut env_ids = Vec::with_capacity(count);
         let mut buckets: [Vec<(u64, Arc<Mutex<EnvRecord>>)>; ENV_SHARDS] =
             std::array::from_fn(|_| Vec::new());
@@ -649,8 +659,8 @@ impl SandboxPool {
                 Some(Arc::new(AtifInitRecord {
                     timestamp_ms: state.host_ctx.logical_clock_ms,
                     seed,
-                    init_config_json: init_config_json.to_string(),
-                    init_response_json: template_init_resp.clone(),
+                    init_config_json: Arc::clone(init_cfg_shared.as_ref().unwrap()),
+                    init_response_json: Arc::clone(init_resp_shared.as_ref().unwrap()),
                 }))
             } else {
                 None
@@ -873,8 +883,8 @@ impl SandboxPool {
             env.atif_init = Some(Arc::new(AtifInitRecord {
                 timestamp_ms: next_snap.host_ctx.logical_clock_ms,
                 seed,
-                init_config_json: cfg_json.to_string(),
-                init_response_json: exec.response_json.clone(),
+                init_config_json: Arc::from(cfg_json),
+                init_response_json: Arc::from(exec.response_json.as_str()),
             }));
             env.atif_turns = Arc::clone(&self.empty_atif_turns);
             env.last_eval = None;
@@ -1307,14 +1317,17 @@ impl SandboxPool {
             0
         };
         let latency_us = t0.elapsed().as_micros() as u64;
+        if !rolled_back {
+            env.last_eval = None;
+        }
         if want_traj {
             let max_rec = self.config.max_trajectory_records;
             if max_rec > 0 {
                 let turns_mut = Arc::make_mut(&mut env.atif_turns);
                 if turns_mut.len() >= max_rec {
-                    turns_mut.remove(0);
+                    turns_mut.pop_front();
                 }
-                turns_mut.push(Arc::new(AtifTurnRecord {
+                turns_mut.push_back(Arc::new(AtifTurnRecord {
                     step_idx: prev_step_idx + 1,
                     timestamp_ms: turn_ts_ms,
                     action_json: action_json.to_string(),
@@ -2002,6 +2015,7 @@ impl SandboxPool {
             };
             if ok {
                 env.generation = prev_gen.wrapping_add(1);
+                env.last_eval = None;
                 if was_pinned {
                     w.sync_pinned_host_ctx(env.generation, &env.state.host_ctx);
                 }
@@ -2027,6 +2041,7 @@ impl SandboxPool {
         };
         if ok {
             env.generation = env.generation.wrapping_add(1);
+            env.last_eval = None;
         }
         Ok(ok)
     }
@@ -2058,6 +2073,7 @@ impl SandboxPool {
                 ev
             };
             env.generation = prev_gen.wrapping_add(1);
+            env.last_eval = None;
             if was_pinned {
                 w.sync_pinned_host_ctx(env.generation, &env.state.host_ctx);
             }
@@ -2080,6 +2096,7 @@ impl SandboxPool {
             ev
         };
         env.generation = env.generation.wrapping_add(1);
+        env.last_eval = None;
         Ok(events)
     }
 
@@ -2148,6 +2165,15 @@ impl SandboxPool {
         env_ids: &[u64],
         opts: &AtifExportOptions,
     ) -> Result<Vec<AtifTrajectory>> {
+        let threads = self.rayon_pool.current_num_threads();
+        if threads > 1 && env_ids.len() >= par_step_threshold(threads) {
+            return self.rayon_pool.install(|| {
+                env_ids
+                    .par_iter()
+                    .map(|&env_id| self.atif_trajectory(env_id, opts))
+                    .collect::<Result<Vec<_>>>()
+            });
+        }
         let mut out = Vec::with_capacity(env_ids.len());
         for &env_id in env_ids {
             out.push(self.atif_trajectory(env_id, opts)?);
@@ -2178,16 +2204,16 @@ impl SandboxPool {
         path: impl AsRef<Path>,
         opts: &AtifExportOptions,
     ) -> Result<usize> {
-        let trajs = self.export_atif_batch(env_ids, opts)?;
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
-        for traj in &trajs {
-            let line = serde_json::to_string(traj)
+        for &env_id in env_ids {
+            let traj = self.atif_trajectory(env_id, opts)?;
+            serde_json::to_writer(&mut writer, &traj)
                 .map_err(|e| SongBoxError::ProtocolError(e.to_string()))?;
-            writeln!(writer, "{line}")?;
+            writer.write_all(b"\n")?;
         }
         writer.flush()?;
-        Ok(trajs.len())
+        Ok(env_ids.len())
     }
 
     pub fn pool_metrics(&self) -> PoolMetrics {

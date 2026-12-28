@@ -266,6 +266,14 @@ type BuildEnvOptions struct {
 	CompileTimeoutMs    uint64 `json:"compile_timeout_ms,omitempty"`
 }
 
+// GeneratedEnvSources contains the rendered MoonBit source files and SKILL.md for an EnvSpec.
+type GeneratedEnvSources struct {
+	EnvCoreMBT       string `json:"env_core_mbt"`
+	CustomEnvMBT     string `json:"custom_env_mbt"`
+	CustomEnvMoonPkg string `json:"custom_env_moon_pkg"`
+	SkillMD          string `json:"skill_md"`
+}
+
 // BuiltEnvArtifact reports the output paths, cache hit flag, and size of a compiled env.
 type BuiltEnvArtifact struct {
 	WasmPath     string  `json:"wasm_path"`
@@ -1263,6 +1271,36 @@ func BuildEnvWasm(specYAMLOrJSON string, opts BuildEnvOptions) (BuiltEnvArtifact
 	var out BuiltEnvArtifact
 	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
 		return BuiltEnvArtifact{}, err
+	}
+	return out, nil
+}
+
+// ParseYAMLToJSON parses a YAML 1.2 core subset or JSON EnvSpec string into canonical JSON.
+func ParseYAMLToJSON(specYAMLOrJSON string) (string, error) {
+	cSpec := C.CString(specYAMLOrJSON)
+	defer C.free(unsafe.Pointer(cSpec))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_parse_yaml_to_json(cSpec)
+	if raw == nil {
+		return "", lastError()
+	}
+	return takeCString(raw), nil
+}
+
+// RenderEnvSources validates a YAML/JSON EnvSpec and returns generated MoonBit sources and SKILL.md.
+func RenderEnvSources(specYAMLOrJSON string) (GeneratedEnvSources, error) {
+	cSpec := C.CString(specYAMLOrJSON)
+	defer C.free(unsafe.Pointer(cSpec))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_render_env_sources(cSpec)
+	if raw == nil {
+		return GeneratedEnvSources{}, lastError()
+	}
+	var out GeneratedEnvSources
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return GeneratedEnvSources{}, err
 	}
 	return out, nil
 }

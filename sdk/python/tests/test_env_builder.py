@@ -184,3 +184,57 @@ def test_round14_builder_static_validation_errors(tmp_path):
     )
     with pytest.raises(RuntimeError, match="type mismatch"):
         bad_type.build_wasm(tmp_path / "bad2.wasm", cache_dir=tmp_path / "c2")
+
+
+def test_round15_from_yaml_chaining_and_non_autoreset_final_atif(tmp_path):
+    from songbox import EnvBuilder, VectorSandboxEnv
+
+    builder = EnvBuilder.from_yaml(EXAMPLE_YAML)
+    spec = builder.to_dict()
+    assert spec["name"] == "ecommerce-refund-env"
+    assert len(spec["tools"]) == 5
+
+    # Chaining .add_tool on top of from_yaml MUST preserve the loaded YAML and append the new tool.
+    builder.add_tool(
+        "ping_status",
+        description="Return current ticket submission status.",
+        response={"ticket_submitted": "$state.ticket_submitted"},
+    )
+    assert len(builder.to_dict()["tools"]) == 6
+
+    out_wasm = tmp_path / "chained.wasm"
+    skill_dir = tmp_path / "chained_skill"
+    pool = builder.build_pool(
+        out_wasm,
+        skill_dir=skill_dir,
+        cache_dir=tmp_path / "r15_cache",
+        num_workers=2,
+    )
+    [eid] = pool.create_envs(1, base_seed=1, init_config={"scenario": "standard_refund"})
+    ping = pool.step_transactional(eid, {"action": "ping_status", "args": {}})
+    assert ping.status == 0 and ping.response["ticket_submitted"] is False
+
+    # VectorSandboxEnv(autoreset=False, record_atif=True) must also populate info["final_atif"].
+    with VectorSandboxEnv(
+        pool,
+        num_envs=2,
+        base_seed=15,
+        init_config={"scenario": "standard_refund"},
+        terminal_actions=("submit_ticket",),
+        max_turns=4,
+        autoreset=False,
+        record_atif=True,
+        agent_name="r15-vec",
+    ) as vec:
+        vec.reset()
+        _obs, _rew, term, _trunc, info = vec.step(
+            [
+                {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 100}},
+                {"action": "lookup_order", "args": {"order_id": "ORD-100"}},
+            ]
+        )
+        assert term == [True, False]
+        assert "final_atif" in info and 0 in info["final_atif"] and 1 not in info["final_atif"]
+        assert info["final_atif"][0]["schema_version"] == "ATIF-v1.6"
+        assert info["final_atif"][0]["agent"]["name"] == "r15-vec"
+

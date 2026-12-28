@@ -155,6 +155,12 @@ char* songbox_pool_metrics(SongBoxPool* pool);
 /* Compiles a declarative YAML or JSON EnvSpec string into a native MoonBit .wasm artifact. */
 char* songbox_build_env_wasm(const char* spec_str, const char* opts_json);
 
+/* Parses a YAML 1.2 core subset or JSON EnvSpec string into canonical JSON. */
+char* songbox_parse_yaml_to_json(const char* spec_str);
+
+/* Validates a YAML/JSON EnvSpec and renders MoonBit sources plus SKILL.md as JSON. */
+char* songbox_render_env_sources(const char* spec_str);
+
 #ifdef __cplusplus
 }
 #endif

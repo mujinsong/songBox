@@ -2,9 +2,9 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use songbox_core::{
-    build_env_wasm_from_str, schema_to_mbti, AbiCodec, AtifExportOptions, BuildEnvOptions,
-    CapabilityPolicy, CodeModeEngine, EnvSpec, EvalOutcome, PoolConfig, SandboxPool, SkillPackage,
-    StepOutcome, ToolContract,
+    build_env_wasm_from_str, parse_yaml_or_json, schema_to_mbti, AbiCodec, AtifExportOptions,
+    BuildEnvOptions, CapabilityPolicy, CodeModeEngine, EnvSpec, EvalOutcome, PoolConfig,
+    SandboxPool, SkillPackage, StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -888,6 +888,12 @@ fn build_env_wasm(
 }
 
 #[pyfunction]
+fn parse_yaml_to_json(spec_str: &str) -> PyResult<String> {
+    let val = parse_yaml_or_json(spec_str).map_err(py_err)?;
+    serde_json::to_string(&val).map_err(py_err)
+}
+
+#[pyfunction]
 fn render_env_sources(spec_str: &str) -> PyResult<String> {
     let spec = EnvSpec::from_yaml_or_json(spec_str).map_err(py_err)?;
     let sources = spec.render_sources().map_err(py_err)?;
@@ -902,6 +908,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCodeModeEngine>()?;
     m.add_class::<PySkillPackage>()?;
     m.add_function(wrap_pyfunction!(build_env_wasm, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_yaml_to_json, m)?)?;
     m.add_function(wrap_pyfunction!(render_env_sources, m)?)?;
     Ok(())
 }

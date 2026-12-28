@@ -2873,3 +2873,252 @@ tools:
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round15_skill_md_frontmatter_stale_eval_yaml_comments_postbind_gates_and_warm_ws() {
+    use songbox_core::{
+        build_env_wasm_from_str, parse_yaml_or_json, AtifExportOptions, BuildEnvOptions, EnvSpec,
+        SkillPackage,
+    };
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+
+    // 1. SkillPackage::parse_skill_md must not let nested rule descriptions overwrite top-level description.
+    let finrisk_pkg =
+        SkillPackage::load_from_dir(root.join("moonbit/guest-sdk/src/finrisk_env"))
+            .expect("load finrisk SKILL.md");
+    assert!(
+        finrisk_pkg
+            .description
+            .starts_with("Multi-turn financial customer support"),
+        "top-level description was overwritten: {:?}",
+        finrisk_pkg.description
+    );
+    // Double-quoted unescaping, single-quoted '' unescaping, and backticks inside JSON Schema strings.
+    let tricky_md = "---\nname: \"quoted\\\"name\"\ndescription: 'it''s fine'\ncapabilities:\n  - clock\ncompliance_rules:\n  - id: R1\n    description: \"should not overwrite\"\n---\n## Tools\n- `echo`: `{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"string\",\"enum\":[\"a`b\"]}},\"required\":[\"tag\"]}` — Echo tag\n";
+    let tricky_pkg = SkillPackage::parse_skill_md(tricky_md).expect("parse tricky SKILL.md");
+    assert_eq!(tricky_pkg.name, "quoted\"name");
+    assert_eq!(tricky_pkg.description, "it's fine");
+    assert_eq!(
+        tricky_pkg.tools[0].input_schema["properties"]["tag"]["enum"][0],
+        "a`b"
+    );
+
+    // 2. YAML parser preserves `#` lines inside block scalars while ignoring regular comments.
+    let yaml_with_hash = "# top comment\nname: hash-test\ndescription: |-\n  # Heading inside block\n  body line\n  # second hash line\n# outside comment\n";
+    let yv = parse_yaml_or_json(yaml_with_hash).expect("yaml hash parse");
+    assert_eq!(yv["name"], "hash-test");
+    assert_eq!(
+        yv["description"],
+        "# Heading inside block\nbody line\n# second hash line"
+    );
+
+    // 3. Static enum_values checks on ColumnSpec, ParamSpec, and MutationSpec literals.
+    let bad_col_enum = r#"
+name: bad-col
+tables:
+  - name: items
+    key_field: id
+    columns:
+      - { name: id, type: str, default: "" }
+      - { name: status, type: str, default: "bogus", enum_values: ["open", "closed"] }
+scenarios:
+  - name: s1
+tools:
+  - name: noop
+"#;
+    assert!(EnvSpec::from_yaml_or_json(bad_col_enum)
+        .err()
+        .expect("bad col enum must fail")
+        .to_string()
+        .contains("enum_values"));
+
+    let bad_param_enum = r#"
+name: bad-param
+scenarios:
+  - name: s1
+tools:
+  - name: act
+    params:
+      - { name: mode, type: str, required: false, default: "nope", enum_values: ["a", "b"] }
+"#;
+    assert!(EnvSpec::from_yaml_or_json(bad_param_enum)
+        .err()
+        .expect("bad param enum must fail")
+        .to_string()
+        .contains("enum_values"));
+
+    let bad_mut_enum = r#"
+name: bad-mut
+state:
+  - { name: status, type: str, default: "open", enum_values: ["open", "closed"] }
+scenarios:
+  - name: s1
+tools:
+  - name: act
+    mutations:
+      - { target: $state.status, op: set, value: "invalid" }
+"#;
+    assert!(EnvSpec::from_yaml_or_json(bad_mut_enum)
+        .err()
+        .expect("bad mut enum must fail")
+        .to_string()
+        .contains("enum_values"));
+
+    // 4. Warm workspace incremental build reuse, post-bind compliance_gates, dynamic enum check,
+    //    and zero-heap write_canonical_to_mem hashing.
+    let cache_dir = temp_cache_dir("round15");
+    let shared_bcache = cache_dir.join("shared_bcache");
+    let postbind_spec = r#"
+name: postbind-env
+capabilities: [clock, outbox]
+state:
+  - { name: status, type: str, default: "open", enum_values: ["open", "closed"] }
+  - { name: notes, type: str, default: "" }
+tables:
+  - name: accounts
+    key_field: account_id
+    columns:
+      - { name: account_id, type: str, default: "" }
+      - { name: risk_score, type: int, default: 0 }
+      - { name: active, type: bool, default: false }
+    rows:
+      - { account_id: "LOW", risk_score: 10, active: false }
+      - { account_id: "HIGH", risk_score: 85, active: false }
+scenarios:
+  - name: default
+    goals:
+      - { left: $table.accounts.LOW.active, op: eq, right: true }
+tools:
+  - name: set_status
+    params:
+      - { name: next, type: str, required: true }
+    mutations:
+      - { target: $state.status, op: set, value: $arg.next }
+  - name: activate
+    params:
+      - { name: account_id, type: str, required: true }
+    bind_rows:
+      - { binding: acc, table: accounts, key_arg: account_id }
+    compliance_gates:
+      - rule_id: R_RISK
+        reason: "high risk account cannot be activated"
+        require: { left: $acc.risk_score, op: lt, right: 60 }
+    mutations:
+      - { target: $acc.active, op: set, value: true }
+    response:
+      active: $acc.active
+"#;
+    let out1 = cache_dir.join("postbind.wasm");
+    let mut opts1 = BuildEnvOptions::new(&out1);
+    opts1.cache_dir = Some(shared_bcache.clone());
+    opts1.skill_dir = Some(cache_dir.join("skill1"));
+    let art1 = build_env_wasm_from_str(postbind_spec, &opts1).expect("build postbind spec");
+    assert!(!art1.cache_hit);
+    assert!(shared_bcache.join("warm_ws").exists());
+    assert!(!shared_bcache.join("warm_ws/.building.lock").exists());
+
+    // Build a second distinct spec sharing the SAME warm_ws.
+    let spec2 = postbind_spec.replace("default: \"open\"", "default: \"closed\"");
+    let out2 = cache_dir.join("postbind2.wasm");
+    let mut opts2 = BuildEnvOptions::new(&out2);
+    opts2.cache_dir = Some(shared_bcache.clone());
+    let art2 = build_env_wasm_from_str(&spec2, &opts2).expect("warm incremental build");
+    assert!(!art2.cache_hit);
+    assert_ne!(art1.spec_hash, art2.spec_hash);
+
+    // Run post-bind compliance gate + dynamic enum runtime check + stale ATIF last_eval clearing.
+    let mut cfg = PoolConfig::new(&out1)
+        .with_skill_dir(cache_dir.join("skill1"))
+        .expect("skill_dir");
+    cfg.cache_dir = cache_dir.join("pool_cache");
+    cfg.num_workers = 2;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    assert!(pool.artifact_info().can_fast_reset);
+
+    let eid = pool.create_envs(1, 7, "{}").unwrap()[0];
+    // Dynamic mutation enum validation rejects "bogus".
+    let bad_enum_step = pool
+        .step_transactional(eid, r#"{"action":"set_status","args":{"next":"bogus"}}"#, None, None)
+        .unwrap();
+    assert_eq!(bad_enum_step.status, 1);
+    assert!(bad_enum_step.response_json.contains("INVALID_ENUM"));
+
+    // Post-bind gate blocks HIGH (risk_score=85) with COMPLIANCE_VIOLATION + prune_branch.
+    let high_step = pool
+        .step_transactional(eid, r#"{"action":"activate","args":{"account_id":"HIGH"}}"#, None, None)
+        .unwrap();
+    assert_eq!(high_step.status, 2);
+    assert!(high_step.prune_branch);
+
+    // Valid LOW succeeds and passes evaluator.
+    let eid2 = pool.create_envs(1, 8, "{}").unwrap()[0];
+    let ok_step = pool
+        .step_transactional(eid2, r#"{"action":"activate","args":{"account_id":"LOW"}}"#, None, None)
+        .unwrap();
+    assert_eq!(ok_step.status, 0);
+    let ev = pool.evaluate(eid2).unwrap();
+    assert!(ev.hard_gate_passed);
+    let atif_opts = AtifExportOptions::default();
+    let t_eval: serde_json::Value =
+        serde_json::from_str(&pool.export_atif_json(eid2, &atif_opts).unwrap()).unwrap();
+    assert_eq!(t_eval["final_metrics"]["extra"]["eval_score"], 1.0);
+
+    // Rolled-back transactional step must preserve last_eval!
+    let trap_step = pool
+        .step_transactional(eid2, "not-json", Some(50_000), None)
+        .unwrap();
+    assert_eq!(trap_step.status, 3);
+    // Protocol error without trap returns status=3 which triggers transactional rollback -> last_eval preserved.
+    let t_after_rb: serde_json::Value =
+        serde_json::from_str(&pool.export_atif_json(eid2, &atif_opts).unwrap()).unwrap();
+    assert_eq!(t_after_rb["final_metrics"]["extra"]["eval_score"], 1.0);
+
+    // Subsequent committed step clears stale last_eval.
+    let ok2 = pool
+        .step_transactional(eid2, r#"{"action":"set_status","args":{"next":"closed"}}"#, None, None)
+        .unwrap();
+    assert_eq!(ok2.status, 0);
+    let t_after_mut: serde_json::Value =
+        serde_json::from_str(&pool.export_atif_json(eid2, &atif_opts).unwrap()).unwrap();
+    assert!(t_after_mut["final_metrics"]["extra"].get("eval_score").is_none());
+
+    // Zero-heap write_canonical_to_mem produces stable SBFK hashes.
+    let h1 = pool.state_hash_hex(eid2).unwrap();
+    assert_eq!(h1.len(), 64);
+    assert_eq!(h1, pool.state_hash_hex(eid2).unwrap());
+
+    // Check write_memfs invalidates last_eval too (use finrisk pool with memfs enabled).
+    let mut fcfg = PoolConfig::new(finrisk_wasm_path());
+    fcfg.cache_dir = cache_dir.join("finrisk_cache");
+    fcfg.num_workers = 1;
+    let fpool = SandboxPool::new(fcfg).expect("finrisk pool");
+    let fid = fpool.create_envs(1, 9, "{}").unwrap()[0];
+    let _ = fpool.evaluate(fid).unwrap();
+    let ft1: serde_json::Value =
+        serde_json::from_str(&fpool.export_atif_json(fid, &atif_opts).unwrap()).unwrap();
+    assert!(ft1["final_metrics"]["extra"].get("eval_score").is_some());
+    assert!(fpool.write_memfs(fid, "/note.txt", b"hello").unwrap());
+    let ft2: serde_json::Value =
+        serde_json::from_str(&fpool.export_atif_json(fid, &atif_opts).unwrap()).unwrap();
+    assert!(ft2["final_metrics"]["extra"].get("eval_score").is_none());
+
+    // Parallel export_atif_batch + streaming export_atif_jsonl.
+    let many_ids = fpool.create_envs(20, 100, "{}").unwrap();
+    let batch = fpool.export_atif_batch(&many_ids, &atif_opts).unwrap();
+    assert_eq!(batch.len(), 20);
+    let jsonl_path = cache_dir.join("streamed.atif.jsonl");
+    assert_eq!(
+        fpool.export_atif_jsonl(&many_ids, &jsonl_path, &atif_opts).unwrap(),
+        20
+    );
+    assert_eq!(
+        std::fs::read_to_string(&jsonl_path).unwrap().lines().count(),
+        20
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

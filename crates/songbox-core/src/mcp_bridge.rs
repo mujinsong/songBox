@@ -54,39 +54,49 @@ impl SkillPackage {
                 let fm = &rest[..end_idx];
                 let mut in_caps = false;
                 for line in fm.lines() {
+                    let is_indented = line.starts_with(' ') || line.starts_with('\t');
                     let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    if is_indented {
+                        if in_caps {
+                            if let Some(cap) = t.strip_prefix("- ") {
+                                let c = unquote_yaml_scalar(cap);
+                                if !c.is_empty() {
+                                    capabilities.push(c);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if in_caps && t.starts_with("- ") {
+                        let c = unquote_yaml_scalar(&t[2..]);
+                        if !c.is_empty() {
+                            capabilities.push(c);
+                        }
+                        continue;
+                    }
+                    in_caps = false;
                     if let Some(v) = t.strip_prefix("name:") {
                         name = unquote_yaml_scalar(v);
-                        in_caps = false;
                     } else if let Some(v) = t.strip_prefix("version:") {
                         version = unquote_yaml_scalar(v);
-                        in_caps = false;
                     } else if let Some(v) = t.strip_prefix("description:") {
                         description = unquote_yaml_scalar(v);
-                        in_caps = false;
                     } else if let Some(v) = t.strip_prefix("capabilities:") {
                         let vt = v.trim();
                         if vt.is_empty() {
                             in_caps = true;
-                        } else if let Some(inner) = vt.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                        } else if let Some(inner) =
+                            vt.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                        {
                             for item in split_top_level_commas(inner) {
                                 let cap = unquote_yaml_scalar(item);
                                 if !cap.is_empty() {
                                     capabilities.push(cap);
                                 }
                             }
-                            in_caps = false;
-                        } else {
-                            in_caps = false;
-                        }
-                    } else if in_caps {
-                        if let Some(cap) = t.strip_prefix("- ") {
-                            let c = unquote_yaml_scalar(cap);
-                            if !c.is_empty() {
-                                capabilities.push(c);
-                            }
-                        } else if !t.is_empty() && !line.starts_with(' ') {
-                            in_caps = false;
                         }
                     }
                 }
@@ -464,7 +474,7 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
     let after_name = rest[name_end + 1..].trim_start_matches(':').trim();
 
     let (schema_str, desc) = if let Some(s_rest) = after_name.strip_prefix('`') {
-        let s_end = s_rest.find('`')?;
+        let s_end = find_closing_backtick(s_rest)?;
         let s = &s_rest[..s_end];
         let d = s_rest[s_end + 1..]
             .trim()
@@ -565,14 +575,43 @@ fn parse_tool_line(line: &str) -> Option<SkillToolSpec> {
     })
 }
 
+fn find_closing_backtick(s: &str) -> Option<usize> {
+    if !s.trim_start().starts_with('{') {
+        return s.find('`');
+    }
+    let mut in_double_quote = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_double_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double_quote = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double_quote = true,
+            '`' => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn unquote_yaml_scalar(s: &str) -> String {
     let t = s.trim();
     if t.len() >= 2 {
         if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
+            if let Ok(unescaped) = serde_json::from_str::<String>(t) {
+                return unescaped;
+            }
             return inner.to_string();
         }
         if let Some(inner) = t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')) {
-            return inner.to_string();
+            return inner.replace("''", "'");
         }
     }
     t.to_string()

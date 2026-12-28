@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const ATIF_SCHEMA_VERSION: &str = "ATIF-v1.6";
@@ -131,8 +132,8 @@ impl Default for AtifExportOptions {
 pub(crate) struct AtifInitRecord {
     pub timestamp_ms: u64,
     pub seed: u64,
-    pub init_config_json: String,
-    pub init_response_json: String,
+    pub init_config_json: Arc<str>,
+    pub init_response_json: Arc<str>,
 }
 
 /// Internal CoW-shared per-turn record appended inside `Arc<Vec<Arc<AtifTurnRecord>>>`.
@@ -221,7 +222,7 @@ pub(crate) fn build_atif_trajectory(
     env_id: u64,
     parent_snapshot_id: Option<u64>,
     init: Option<&AtifInitRecord>,
-    turns: &[Arc<AtifTurnRecord>],
+    turns: &VecDeque<Arc<AtifTurnRecord>>,
     last_eval: Option<&AtifEvalSummary>,
     current_state_hash: Option<&str>,
     opts: &AtifExportOptions,
@@ -258,7 +259,7 @@ pub(crate) fn build_atif_trajectory(
         init_extra.insert("seed".to_string(), Value::from(init_rec.seed));
         init_extra.insert(
             "init_config_json".to_string(),
-            Value::String(init_rec.init_config_json.clone()),
+            Value::String(init_rec.init_config_json.to_string()),
         );
         if let Some(snap_id) = parent_snapshot_id {
             init_extra.insert("parent_snapshot_id".to_string(), Value::from(snap_id));
@@ -269,7 +270,7 @@ pub(crate) fn build_atif_trajectory(
             source: "system".to_string(),
             model_name: None,
             reasoning_content: None,
-            message: init_rec.init_response_json.clone(),
+            message: init_rec.init_response_json.to_string(),
             tool_calls: None,
             observation: None,
             metrics: None,

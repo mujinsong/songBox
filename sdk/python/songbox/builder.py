@@ -127,12 +127,29 @@ class EnvBuilder:
             raw = yaml_text_or_path.read_text(encoding="utf-8")
         else:
             p = Path(yaml_text_or_path)
-            if "\n" not in yaml_text_or_path and not yaml_text_or_path.lstrip().startswith("{") and p.exists():
+            if (
+                "\n" not in yaml_text_or_path
+                and not yaml_text_or_path.lstrip().startswith("{")
+                and p.exists()
+            ):
                 raw = p.read_text(encoding="utf-8")
             else:
                 raw = yaml_text_or_path
-        inst = cls(name="_from_yaml_")
-        inst._raw_yaml = raw
+        parsed = json.loads(_native.parse_yaml_to_json(raw))
+        if not isinstance(parsed, dict):
+            raise ValueError("YAML/JSON EnvSpec root must be a mapping")
+        inst = cls(
+            name=str(parsed.get("name", "")),
+            version=str(parsed.get("version", "0.1.0")),
+            description=str(parsed.get("description", "")),
+            capabilities=parsed.get("capabilities"),
+            memory_max_pages=int(parsed.get("memory_max_pages", 16)),
+        )
+        inst._spec["compliance_rules"] = list(parsed.get("compliance_rules") or [])
+        inst._spec["state"] = list(parsed.get("state") or [])
+        inst._spec["tables"] = list(parsed.get("tables") or [])
+        inst._spec["scenarios"] = list(parsed.get("scenarios") or [])
+        inst._spec["tools"] = list(parsed.get("tools") or [])
         return inst
 
     def add_state(
@@ -240,9 +257,6 @@ class EnvBuilder:
         return json.loads(json.dumps(self._spec))
 
     def to_json(self) -> str:
-        raw = getattr(self, "_raw_yaml", None)
-        if raw is not None:
-            return raw
         return json.dumps(self._spec, indent=2)
 
     def render_sources(self) -> Dict[str, str]:

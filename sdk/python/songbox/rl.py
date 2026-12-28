@@ -609,6 +609,15 @@ class VectorSandboxEnv:
             "eval_outcomes": eval_map,
             "turns": list(self._turns),
         }
+        if self.record_atif:
+            newly_done = [i for i in active_idx if terminated[i] or truncated[i]]
+            if newly_done:
+                done_trajs = self.pool.export_atif_batch(
+                    [self.env_ids[i] for i in newly_done],
+                    agent_name=self.agent_name,
+                    model_name=self.model_name,
+                )
+                info["final_atif"] = {i: t for i, t in zip(newly_done, done_trajs)}
         if self.autoreset:
             done_indices = [
                 i for i in range(self.num_envs) if terminated[i] or truncated[i]
@@ -616,13 +625,6 @@ class VectorSandboxEnv:
             if done_indices:
                 info["final_observation"] = {i: obs[i] for i in done_indices}
                 info["final_eval"] = {i: eval_map[i] for i in done_indices if i in eval_map}
-                if self.record_atif:
-                    done_trajs = self.pool.export_atif_batch(
-                        [self.env_ids[i] for i in done_indices],
-                        agent_name=self.agent_name,
-                        model_name=self.model_name,
-                    )
-                    info["final_atif"] = {i: t for i, t in zip(done_indices, done_trajs)}
                 reset_seeds = [self._next_seed + k for k in range(len(done_indices))]
                 self._next_seed += len(done_indices)
                 reset_outs = self.pool.reset_batch(

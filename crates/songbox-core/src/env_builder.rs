@@ -440,6 +440,7 @@ struct YamlLine {
     line_no: usize,
     indent: usize,
     content: String,
+    is_comment: bool,
 }
 
 /// Parses either JSON (when starting with `{`) or a clean YAML 1.2 core subset
@@ -468,19 +469,18 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
                 line_no,
                 indent,
                 content: String::new(),
+                is_comment: false,
             });
             continue;
         }
         if indent == 0 && (trimmed_rest == "---" || trimmed_rest == "...") {
             continue;
         }
-        if trimmed_rest.starts_with('#') {
-            continue;
-        }
         lines.push(YamlLine {
             line_no,
             indent,
             content: rest.to_string(),
+            is_comment: trimmed_rest.starts_with('#'),
         });
     }
 
@@ -521,7 +521,7 @@ fn count_indent(line: &str, line_no: usize) -> Result<usize> {
 }
 
 fn skip_blank_lines(lines: &[YamlLine], pos: &mut usize) {
-    while *pos < lines.len() && lines[*pos].content.trim().is_empty() {
+    while *pos < lines.len() && (lines[*pos].content.trim().is_empty() || lines[*pos].is_comment) {
         *pos += 1;
     }
 }
@@ -1556,6 +1556,22 @@ impl EnvSpec {
                         t.name, c.name, c.default, c.field_type
                     )));
                 }
+                if !c.enum_values.is_empty() {
+                    if c.field_type != FieldType::Str {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "column `{}.{}` enum_values require type `str`",
+                            t.name, c.name
+                        )));
+                    }
+                    if let Some(ds) = c.default.as_str() {
+                        if !c.enum_values.iter().any(|e| e == ds) {
+                            return Err(SongBoxError::InvalidArgument(format!(
+                                "column `{}.{}` default `{ds}` not in enum_values",
+                                t.name, c.name
+                            )));
+                        }
+                    }
+                }
                 if c.name == t.key_field {
                     key_col_ty = Some(c.field_type);
                 }
@@ -1683,6 +1699,22 @@ impl EnvSpec {
                         )));
                     }
                 }
+                if !p.enum_values.is_empty() {
+                    if p.param_type != FieldType::Str {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "tool `{}` param `{}` enum_values require type `str`",
+                            tool.name, p.name
+                        )));
+                    }
+                    if let Some(ds) = p.default.as_ref().and_then(Value::as_str) {
+                        if !p.enum_values.iter().any(|e| e == ds) {
+                            return Err(SongBoxError::InvalidArgument(format!(
+                                "tool `{}` param `{}` default `{ds}` not in enum_values",
+                                tool.name, p.name
+                            )));
+                        }
+                    }
+                }
             }
             let mut binding_map: HashMap<&str, &RowBindingSpec> = HashMap::new();
             for b in &tool.bind_rows {
@@ -1718,9 +1750,8 @@ impl EnvSpec {
                 }
             }
 
-            // Compliance gates may inspect state/args/milestones/clock (not bound rows unless safe?
-            // Allow bound rows too — Wait: checking compliance before row lookup is better for R1;
-            // we pass binding_map if no row refs are used, and resolve conditionally at codegen time).
+            // Compliance gates without bound-row refs run BEFORE bind_rows (preserving zero-leak R1).
+            // Gates referencing `$<binding>.<col>` / `$row.<col>` run right after bind_rows.
             for (i, gate) in tool.compliance_gates.iter().enumerate() {
                 let ctx = format!("tool `{}` compliance_gates[{i}]", tool.name);
                 if gate.require.is_none() && gate.require_any.is_empty() {
@@ -1728,12 +1759,7 @@ impl EnvSpec {
                         "{ctx}: must specify `require` or `require_any`"
                     )));
                 }
-                if let Some(ref c) = gate.require {
-                    idx.resolve_condition(c, Some(&param_map), None, &ctx)?;
-                }
-                for c in &gate.require_any {
-                    idx.resolve_condition(c, Some(&param_map), None, &ctx)?;
-                }
+                let _ = gate_uses_row_binding(gate, &idx, &param_map, &binding_map, &ctx)?;
             }
             for (i, pre) in tool.preconditions.iter().enumerate() {
                 let ctx = format!("tool `{}` preconditions[{i}]", tool.name);
@@ -1782,6 +1808,15 @@ impl EnvSpec {
                             mut_spec.target,
                             target_op.field_type()
                         )));
+                    }
+                    if let ResolvedOperand::LitStr(ref s) = val_op {
+                        let enums = target_enum_values(&idx, &target_op);
+                        if !enums.is_empty() && !enums.iter().any(|e| e == s) {
+                            return Err(SongBoxError::InvalidArgument(format!(
+                                "{ctx}: literal `{s}` not in enum_values for `{}`",
+                                mut_spec.target
+                            )));
+                        }
                     }
                 } else if target_op.field_type() != FieldType::Int
                     || val_op.field_type() != FieldType::Int
@@ -2158,7 +2193,19 @@ pub fn guest_verify(_ptr : Int32, _len : Int32) -> Int32 {
 #export_name("guest_canonical_state")
 pub fn guest_canonical_state() -> Int32 {
   match env_ref.val {
-    Some(s) => write_out_or_overflow(@sdk.STATUS_OK, s.encode_canonical_bytes())
+    Some(s) => {
+      let out_len = s.write_canonical_to_mem(
+        @sdk.OUT_BUF_BASE,
+        @sdk.OUT_BUF_CAP,
+      )
+      if out_len >= @sdk.OUT_BUF_CAP {
+        return @sdk.commit_overflow_bytes(
+          @sdk.STATUS_OK,
+          s.encode_canonical_bytes(),
+        )
+      }
+      @sdk.commit_mmio_output(@sdk.STATUS_OK, out_len)
+    }
     None => @sdk.commit_mmio_output(@sdk.STATUS_OK, 0)
   }
 }
@@ -2173,183 +2220,43 @@ pub fn guest_canonical_state() -> Int32 {
             has_clock: self.capabilities.iter().any(|c| c == "clock"),
         };
         let mut out = String::new();
-        out.push_str(
-            r#"///|
-/// Generated pure MoonBit state machine, ComplianceDFA, and co-located verifier.
-
-///|
-pub(all) struct HostEffects {
-  now_ms : () -> Int64
-  random_u64 : () -> UInt64
-  http_call : (String, String) -> Result[String, String]
-  fs_write : (String, String) -> Bool
-  emit_outbox : (String, String) -> Bool
-}
-
-///|
-fn parse_exact_i64_repr(s : String) -> Int64? {
-  let bytes = @utf8.encode(s)
-  let n = bytes.length()
-  if n == 0 {
-    return None
-  }
-  let mut i = 0
-  let mut neg = false
-  if bytes[i] == b'-' {
-    neg = true
-    i = i + 1
-  }
-  let dstart = i
-  let max_mag : UInt64 = if neg {
-    9223372036854775808UL
-  } else {
-    9223372036854775807UL
-  }
-  let max_div = max_mag / 10UL
-  let max_rem = max_mag % 10UL
-  let mut acc : UInt64 = 0UL
-  while i < n {
-    let c = bytes[i].to_int()
-    if c >= 48 && c <= 57 {
-      let d = (c - 48).to_uint64()
-      if acc > max_div || (acc == max_div && d > max_rem) {
-        return None
-      }
-      acc = acc * 10UL + d
-      i = i + 1
-    } else {
-      return None
-    }
-  }
-  if i == dstart || (i - dstart > 1 && bytes[dstart] == b'0') {
-    return None
-  }
-  if neg {
-    if acc == 9223372036854775808UL {
-      Some(-9223372036854775808L)
-    } else {
-      Some(-acc.reinterpret_as_int64())
-    }
-  } else {
-    Some(acc.reinterpret_as_int64())
-  }
-}
-
-///|
-fn get_str(obj : Map[String, Json], key : String) -> String? {
-  match obj.get(key) {
-    Some(Json::String(s)) => Some(s)
-    _ => None
-  }
-}
-
-///|
-fn get_i64(obj : Map[String, Json], key : String) -> Int64? {
-  match obj.get(key) {
-    Some(Json::Number(_, repr=Some(s))) => parse_exact_i64_repr(s)
-    Some(Json::Number(n, repr=None)) => {
-      if n.is_nan() || n.is_inf() || n < -9007199254740991.0 || n > 9007199254740991.0 {
-        None
-      } else {
-        let v = n.to_int64()
-        if v.to_double() == n {
-          Some(v)
-        } else {
-          None
-        }
-      }
-    }
-    _ => None
-  }
-}
-
-///|
-fn get_bool(obj : Map[String, Json], key : String) -> Bool? {
-  match obj.get(key) {
-    Some(Json::True) => Some(true)
-    Some(Json::False) => Some(false)
-    _ => None
-  }
-}
-
-///|
-fn compliance_err_bytes(
-  rule_id : String,
-  action : String,
-  reason : String,
-  prune : Bool,
-) -> Bytes {
-  let buf = Buffer(capacity=160)
-  @sdk.write_raw_ascii(buf, b"{\"ok\":false,\"err\":\"COMPLIANCE_VIOLATION\",\"rule_id\":")
-  @sdk.write_json_str_utf8(buf, rule_id)
-  @sdk.write_raw_ascii(buf, b",\"action\":")
-  @sdk.write_json_str_utf8(buf, action)
-  @sdk.write_raw_ascii(buf, b",\"hint\":")
-  @sdk.write_json_str_utf8(buf, reason)
-  @sdk.write_raw_ascii(buf, b",\"prune_branch\":")
-  @sdk.write_json_bool_utf8(buf, prune)
-  buf.write_byte(b'}')
-  buf.to_bytes()
-}
-
-///|
-fn str_contains(items : Array[String], needle : String) -> Bool {
-  for s in items {
-    if s == needle {
-      return true
-    }
-  }
-  false
-}
-
-///|
-fn val_to_display_str(v : String) -> String { v }
-fn i64_to_display_str(v : Int64) -> String { @sdk.i64_to_decimal_string(v) }
-fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
-"#,
-        );
-
-        let mut body = String::new();
         // Emit table row structs and lookup helpers.
         for t in &self.tables {
-            writeln!(body, "\n///|").unwrap();
-            writeln!(body, "pub(all) struct Row_{} {{", t.name).unwrap();
+            writeln!(out, "\n///|").unwrap();
+            writeln!(out, "pub(all) struct Row_{} {{", t.name).unwrap();
             for c in &t.columns {
-                writeln!(body, "  mut col_{} : {}", c.name, c.field_type.mbt_type()).unwrap();
+                writeln!(out, "  mut col_{} : {}", c.name, c.field_type.mbt_type()).unwrap();
             }
-            writeln!(body, "}}").unwrap();
+            writeln!(out, "}}").unwrap();
 
-            writeln!(body, "\n///|").unwrap();
+            writeln!(out, "\n///|").unwrap();
             writeln!(
-                body,
+                out,
                 "fn clone_row_{}(r : Row_{}) -> Row_{} {{",
                 t.name, t.name, t.name
             )
             .unwrap();
-            writeln!(body, "  {{").unwrap();
+            writeln!(out, "  {{").unwrap();
             for c in &t.columns {
-                writeln!(body, "    col_{}: r.col_{},", c.name, c.name).unwrap();
+                writeln!(out, "    col_{}: r.col_{},", c.name, c.name).unwrap();
             }
-            writeln!(body, "  }}").unwrap();
-            writeln!(body, "}}").unwrap();
+            writeln!(out, "  }}").unwrap();
+            writeln!(out, "}}").unwrap();
 
-            writeln!(body, "\n///|").unwrap();
+            writeln!(out, "\n///|").unwrap();
             writeln!(
-                body,
+                out,
                 "fn find_row_{}(rows : Array[Row_{}], key : String) -> Int32 {{",
                 t.name, t.name
             )
             .unwrap();
-            writeln!(body, "  for i = 0; i < rows.length(); i = i + 1 {{").unwrap();
-            writeln!(body, "    if rows[i].col_{} == key {{ return i }}", t.key_field).unwrap();
-            writeln!(body, "  }}").unwrap();
-            writeln!(body, "  -1").unwrap();
-            writeln!(body, "}}").unwrap();
+            writeln!(out, "  for i = 0; i < rows.length(); i = i + 1 {{").unwrap();
+            writeln!(out, "    if rows[i].col_{} == key {{ return i }}", t.key_field).unwrap();
+            writeln!(out, "  }}").unwrap();
+            writeln!(out, "  -1").unwrap();
+            writeln!(out, "}}").unwrap();
         }
         let mut cell_helpers = String::new();
-        let mut out_saved = String::new();
-        std::mem::swap(&mut out, &mut out_saved);
-        std::mem::swap(&mut out, &mut body);
 
         // Emit EnvState struct.
         writeln!(out, "\n///|").unwrap();
@@ -2565,7 +2472,7 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
                 writeln!(out, "      ignore(arg_{})", p.name).unwrap();
             }
 
-            // 2. Evaluate ComplianceDFA milestones and gates BEFORE preconditions/mutations.
+            // 2. Evaluate ComplianceDFA milestones and non-row-binding gates BEFORE bind_rows.
             for rm in &tool.require_milestones {
                 let (milestone, rule_id, reason) = rm.parts();
                 writeln!(
@@ -2579,26 +2486,34 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
                 )
                 .unwrap();
             }
-            for gate in &tool.compliance_gates {
-                let expr = emit_gate_expr(
-                    &idx,
-                    gate.require.as_ref(),
-                    &gate.require_any,
-                    Some(&param_map),
-                    None,
-                    &ctx,
-                )?;
-                let sev = gate.severity.as_deref().unwrap_or("critical");
-                writeln!(
-                    out,
-                    "      if !({expr}) {{ let _v = self.dfa.record_violation({}, action_name, {}, severity={}); let prune = self.dfa.should_prune(); return (@sdk.STATUS_COMPLIANCE_VIOLATION, compliance_err_bytes({}, action_name, {}, prune), prune) }}",
-                    mbt_str_lit(&gate.rule_id),
-                    mbt_str_lit(&gate.reason),
-                    mbt_str_lit(sev),
-                    mbt_str_lit(&gate.rule_id),
-                    mbt_str_lit(&gate.reason)
-                )
-                .unwrap();
+            let mut post_bind_gates = Vec::new();
+            for (gi, gate) in tool.compliance_gates.iter().enumerate() {
+                let gctx = format!("tool `{}` compliance_gates[{gi}]", tool.name);
+                let uses_row =
+                    gate_uses_row_binding(gate, &idx, &param_map, &binding_map, &gctx)?;
+                if uses_row {
+                    post_bind_gates.push(gate);
+                } else {
+                    let expr = emit_gate_expr(
+                        &idx,
+                        gate.require.as_ref(),
+                        &gate.require_any,
+                        Some(&param_map),
+                        None,
+                        &ctx,
+                    )?;
+                    let sev = gate.severity.as_deref().unwrap_or("critical");
+                    writeln!(
+                        out,
+                        "      if !({expr}) {{ let _v = self.dfa.record_violation({}, action_name, {}, severity={}); let prune = self.dfa.should_prune(); return (@sdk.STATUS_COMPLIANCE_VIOLATION, compliance_err_bytes({}, action_name, {}, prune), prune) }}",
+                        mbt_str_lit(&gate.rule_id),
+                        mbt_str_lit(&gate.reason),
+                        mbt_str_lit(sev),
+                        mbt_str_lit(&gate.rule_id),
+                        mbt_str_lit(&gate.reason)
+                    )
+                    .unwrap();
+                }
             }
 
             // 3. Bind table rows.
@@ -2617,6 +2532,29 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
                 )
                 .unwrap();
                 writeln!(out, "      ignore(idx_{})", b.binding).unwrap();
+            }
+
+            // 3b. Evaluate ComplianceDFA gates that reference bound table rows.
+            for gate in post_bind_gates {
+                let expr = emit_gate_expr(
+                    &idx,
+                    gate.require.as_ref(),
+                    &gate.require_any,
+                    Some(&param_map),
+                    Some(&binding_map),
+                    &ctx,
+                )?;
+                let sev = gate.severity.as_deref().unwrap_or("critical");
+                writeln!(
+                    out,
+                    "      if !({expr}) {{ let _v = self.dfa.record_violation({}, action_name, {}, severity={}); let prune = self.dfa.should_prune(); return (@sdk.STATUS_COMPLIANCE_VIOLATION, compliance_err_bytes({}, action_name, {}, prune), prune) }}",
+                    mbt_str_lit(&gate.rule_id),
+                    mbt_str_lit(&gate.reason),
+                    mbt_str_lit(sev),
+                    mbt_str_lit(&gate.rule_id),
+                    mbt_str_lit(&gate.reason)
+                )
+                .unwrap();
             }
 
             // 4. Preconditions.
@@ -2708,17 +2646,39 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
                     "mutation.value",
                 )?;
                 let v_expr = val_op.emit_mbt(&ctx);
+                let val_var = if mut_spec.op == MutationOp::Set
+                    && !matches!(val_op, ResolvedOperand::LitStr(_))
+                {
+                    let enums = target_enum_values(&idx, &target_op);
+                    if !enums.is_empty() {
+                        let allowed_list: Vec<String> =
+                            enums.iter().map(|s| mbt_str_lit(s)).collect();
+                        writeln!(out, "      let mval_{mi} = {v_expr}").unwrap();
+                        writeln!(
+                            out,
+                            "      if !str_contains([{}], mval_{mi}) {{ return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"INVALID_ENUM\", action_name, {}), false) }}",
+                            allowed_list.join(", "),
+                            mbt_str_lit(&format!("invalid enum value for {}", mut_spec.target))
+                        )
+                        .unwrap();
+                        format!("mval_{mi}")
+                    } else {
+                        v_expr
+                    }
+                } else {
+                    v_expr
+                };
                 match target_op {
                     ResolvedOperand::StateField { field, .. } => match mut_spec.op {
                         MutationOp::Set => {
-                            writeln!(out, "      self.st_{field} = {v_expr}").unwrap();
+                            writeln!(out, "      self.st_{field} = {val_var}").unwrap();
                         }
                         MutationOp::Add => {
-                            writeln!(out, "      self.st_{field} = self.st_{field} + ({v_expr})")
+                            writeln!(out, "      self.st_{field} = self.st_{field} + ({val_var})")
                                 .unwrap();
                         }
                         MutationOp::Sub => {
-                            writeln!(out, "      self.st_{field} = self.st_{field} - ({v_expr})")
+                            writeln!(out, "      self.st_{field} = self.st_{field} - ({val_var})")
                                 .unwrap();
                         }
                     },
@@ -2731,21 +2691,21 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
                         MutationOp::Set => {
                             writeln!(
                                 out,
-                                "      self.tbl_{table}[idx_{binding}].col_{col} = {v_expr}"
+                                "      self.tbl_{table}[idx_{binding}].col_{col} = {val_var}"
                             )
                             .unwrap();
                         }
                         MutationOp::Add => {
                             writeln!(
                                 out,
-                                "      self.tbl_{table}[idx_{binding}].col_{col} = self.tbl_{table}[idx_{binding}].col_{col} + ({v_expr})"
+                                "      self.tbl_{table}[idx_{binding}].col_{col} = self.tbl_{table}[idx_{binding}].col_{col} + ({val_var})"
                             )
                             .unwrap();
                         }
                         MutationOp::Sub => {
                             writeln!(
                                 out,
-                                "      self.tbl_{table}[idx_{binding}].col_{col} = self.tbl_{table}[idx_{binding}].col_{col} - ({v_expr})"
+                                "      self.tbl_{table}[idx_{binding}].col_{col} = self.tbl_{table}[idx_{binding}].col_{col} - ({val_var})"
                             )
                             .unwrap();
                         }
@@ -2769,21 +2729,21 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
                             MutationOp::Set => {
                                 writeln!(
                                     out,
-                                    "      self.tbl_{table}[midx_{mi}].col_{col} = {v_expr}"
+                                    "      self.tbl_{table}[midx_{mi}].col_{col} = {val_var}"
                                 )
                                 .unwrap();
                             }
                             MutationOp::Add => {
                                 writeln!(
                                     out,
-                                    "      self.tbl_{table}[midx_{mi}].col_{col} = self.tbl_{table}[midx_{mi}].col_{col} + ({v_expr})"
+                                    "      self.tbl_{table}[midx_{mi}].col_{col} = self.tbl_{table}[midx_{mi}].col_{col} + ({val_var})"
                                 )
                                 .unwrap();
                             }
                             MutationOp::Sub => {
                                 writeln!(
                                     out,
-                                    "      self.tbl_{table}[midx_{mi}].col_{col} = self.tbl_{table}[midx_{mi}].col_{col} - ({v_expr})"
+                                    "      self.tbl_{table}[midx_{mi}].col_{col} = self.tbl_{table}[midx_{mi}].col_{col} - ({val_var})"
                                 )
                                 .unwrap();
                             }
@@ -3160,8 +3120,87 @@ fn bool_to_display_str(v : Bool) -> String { if v { "true" } else { "false" } }
         writeln!(out, "  buf.to_bytes()").unwrap();
         writeln!(out, "}}").unwrap();
 
-        std::mem::swap(&mut out, &mut body);
-        std::mem::swap(&mut out, &mut out_saved);
+        // Emit zero-heap direct-MMIO SBFK v1 canonical state encoder.
+        writeln!(out, "\n///|").unwrap();
+        writeln!(
+            out,
+            "pub fn EnvState::write_canonical_to_mem(\n  self : EnvState,\n  out_base : Int32,\n  out_cap : Int32,\n) -> Int32 {{"
+        )
+        .unwrap();
+        writeln!(out, "  let limit = out_base + out_cap").unwrap();
+        writeln!(
+            out,
+            "  let mut p = @sdk.mem_write_raw(out_base, limit, b\"SBFK\\x01\")"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "  p = @sdk.mem_write_str_framed(p, limit, self.scenario)"
+        )
+        .unwrap();
+        for f in &self.state {
+            match f.field_type {
+                FieldType::Int => {
+                    writeln!(out, "  p = @sdk.mem_write_i64_le(p, limit, self.st_{})", f.name)
+                        .unwrap();
+                }
+                FieldType::Bool => {
+                    writeln!(
+                        out,
+                        "  p = @sdk.mem_write_byte(p, limit, if self.st_{} {{ 1 }} else {{ 0 }})",
+                        f.name
+                    )
+                    .unwrap();
+                }
+                FieldType::Str => {
+                    writeln!(
+                        out,
+                        "  p = @sdk.mem_write_str_framed(p, limit, self.st_{})",
+                        f.name
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for t in &self.tables {
+            writeln!(
+                out,
+                "  p = @sdk.mem_write_i32_le(p, limit, self.tbl_{}.length())",
+                t.name
+            )
+            .unwrap();
+            writeln!(out, "  for r in self.tbl_{} {{", t.name).unwrap();
+            for c in &t.columns {
+                match c.field_type {
+                    FieldType::Int => {
+                        writeln!(out, "    p = @sdk.mem_write_i64_le(p, limit, r.col_{})", c.name)
+                            .unwrap();
+                    }
+                    FieldType::Bool => {
+                        writeln!(
+                            out,
+                            "    p = @sdk.mem_write_byte(p, limit, if r.col_{} {{ 1 }} else {{ 0 }})",
+                            c.name
+                        )
+                        .unwrap();
+                    }
+                    FieldType::Str => {
+                        writeln!(
+                            out,
+                            "    p = @sdk.mem_write_str_framed(p, limit, r.col_{})",
+                            c.name
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            writeln!(out, "  }}").unwrap();
+        }
+        writeln!(out, "  p = self.dfa.write_canonical_to_mem(p, limit)").unwrap();
+        writeln!(out, "  p - out_base").unwrap();
+        writeln!(out, "}}").unwrap();
+
+        let body = out;
 
         // Emit only helpers that are actually referenced to guarantee 0 MoonBit warnings.
         let mut final_out = String::with_capacity(body.len() + 2048);
@@ -3356,9 +3395,53 @@ fn str_contains(items : Array[String], needle : String) -> Bool {
         }
         final_out.push_str(&body);
         final_out.push_str(&cell_helpers);
-        let _ = out;
         Ok(final_out)
     }
+}
+
+fn target_enum_values<'a>(idx: &'a SchemaIndex<'a>, target_op: &ResolvedOperand) -> &'a [String] {
+    match target_op {
+        ResolvedOperand::StateField { field, .. } => idx
+            .state_map
+            .get(field.as_str())
+            .map(|f| f.enum_values.as_slice())
+            .unwrap_or(&[]),
+        ResolvedOperand::RowCol { table, col, .. }
+        | ResolvedOperand::TableCell { table, col, .. } => idx
+            .col_maps
+            .get(table.as_str())
+            .and_then(|cm| cm.get(col.as_str()))
+            .map(|c| c.enum_values.as_slice())
+            .unwrap_or(&[]),
+        _ => &[],
+    }
+}
+
+fn gate_uses_row_binding(
+    gate: &ComplianceGateSpec,
+    idx: &SchemaIndex<'_>,
+    param_map: &HashMap<&str, &ParamSpec>,
+    binding_map: &HashMap<&str, &RowBindingSpec>,
+    ctx: &str,
+) -> Result<bool> {
+    let mut uses_row = false;
+    if let Some(ref c) = gate.require {
+        let (l, _, r) = idx.resolve_condition(c, Some(param_map), Some(binding_map), ctx)?;
+        if matches!(l, ResolvedOperand::RowCol { .. })
+            || matches!(r, ResolvedOperand::RowCol { .. })
+        {
+            uses_row = true;
+        }
+    }
+    for c in &gate.require_any {
+        let (l, _, r) = idx.resolve_condition(c, Some(param_map), Some(binding_map), ctx)?;
+        if matches!(l, ResolvedOperand::RowCol { .. })
+            || matches!(r, ResolvedOperand::RowCol { .. })
+        {
+            uses_row = true;
+        }
+    }
+    Ok(uses_row)
 }
 
 fn validate_rows(t: &TableSpec, rows: &[Map<String, Value>], ctx: &str) -> Result<()> {
@@ -3623,39 +3706,122 @@ fn infer_moon_home_from_bin(bin: &Path) -> Option<PathBuf> {
     None
 }
 
+fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == content.as_bytes() {
+            return Ok(());
+        }
+    }
+    fs::write(path, content)?;
+    Ok(())
+}
+
+fn warm_ws_flag(path: &Path) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    static LOCKS: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    > = std::sync::OnceLock::new();
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let map = LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let mut guard = map.lock();
+    std::sync::Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
+    )
+}
+
+struct WarmDirLock {
+    lock_dir: PathBuf,
+    inproc: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dir_created: bool,
+}
+
+impl WarmDirLock {
+    fn try_acquire(ws_dir: &Path) -> Option<Self> {
+        let inproc = warm_ws_flag(ws_dir);
+        if inproc
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        let mut guard = Self {
+            lock_dir: ws_dir.join(".building.lock"),
+            inproc,
+            dir_created: false,
+        };
+        if fs::create_dir_all(ws_dir).is_err() {
+            return None;
+        }
+        if let Ok(meta) = fs::metadata(&guard.lock_dir) {
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(120));
+            if stale {
+                let _ = fs::remove_dir(&guard.lock_dir);
+            }
+        }
+        if fs::create_dir(&guard.lock_dir).is_err() {
+            return None;
+        }
+        guard.dir_created = true;
+        Some(guard)
+    }
+}
+
+impl Drop for WarmDirLock {
+    fn drop(&mut self) {
+        if self.dir_created {
+            let _ = fs::remove_dir(&self.lock_dir);
+        }
+        self.inproc.store(false, Ordering::Release);
+    }
+}
+
 fn write_workspace_files(ws_dir: &Path, sources: &GeneratedEnvSources) -> Result<()> {
     fs::create_dir_all(ws_dir.join("src/sdk"))?;
     fs::create_dir_all(ws_dir.join("src/host_bus"))?;
     fs::create_dir_all(ws_dir.join("src/env_core"))?;
     fs::create_dir_all(ws_dir.join("src/custom_env"))?;
 
-    fs::write(
-        ws_dir.join("moon.mod"),
+    write_if_changed(
+        &ws_dir.join("moon.mod"),
         "name = \"songbox/sdk\"\n\nversion = \"0.1.0\"\n\nlicense = \"MIT\"\n\npreferred_target = \"wasm\"\n\nsource = \"src\"\n",
     )?;
-    fs::write(ws_dir.join("src/sdk/moon.pkg"), SDK_MOON_PKG)?;
-    fs::write(ws_dir.join("src/sdk/ffi.mbt"), SDK_FFI_MBT)?;
-    fs::write(ws_dir.join("src/sdk/abi_runtime.mbt"), SDK_ABI_RUNTIME_MBT)?;
-    fs::write(
-        ws_dir.join("src/sdk/compliance_dfa.mbt"),
+    write_if_changed(&ws_dir.join("src/sdk/moon.pkg"), SDK_MOON_PKG)?;
+    write_if_changed(&ws_dir.join("src/sdk/ffi.mbt"), SDK_FFI_MBT)?;
+    write_if_changed(
+        &ws_dir.join("src/sdk/abi_runtime.mbt"),
+        SDK_ABI_RUNTIME_MBT,
+    )?;
+    write_if_changed(
+        &ws_dir.join("src/sdk/compliance_dfa.mbt"),
         SDK_COMPLIANCE_DFA_MBT,
     )?;
-    fs::write(ws_dir.join("src/sdk/verifier.mbt"), SDK_VERIFIER_MBT)?;
-    fs::write(ws_dir.join("src/sdk/diagnostics.mbt"), SDK_DIAGNOSTICS_MBT)?;
-    fs::write(ws_dir.join("src/host_bus/moon.pkg"), HOST_BUS_MOON_PKG)?;
-    fs::write(ws_dir.join("src/host_bus/host_bus.mbt"), HOST_BUS_MBT)?;
+    write_if_changed(&ws_dir.join("src/sdk/verifier.mbt"), SDK_VERIFIER_MBT)?;
+    write_if_changed(
+        &ws_dir.join("src/sdk/diagnostics.mbt"),
+        SDK_DIAGNOSTICS_MBT,
+    )?;
+    write_if_changed(&ws_dir.join("src/host_bus/moon.pkg"), HOST_BUS_MOON_PKG)?;
+    write_if_changed(&ws_dir.join("src/host_bus/host_bus.mbt"), HOST_BUS_MBT)?;
 
-    fs::write(
-        ws_dir.join("src/env_core/moon.pkg"),
+    write_if_changed(
+        &ws_dir.join("src/env_core/moon.pkg"),
         "import {\n  \"moonbitlang/core/encoding/utf8\",\n  \"moonbitlang/core/json\",\n  \"songbox/sdk/sdk\",\n}\n",
     )?;
-    fs::write(ws_dir.join("src/env_core/env.mbt"), &sources.env_core_mbt)?;
-    fs::write(
-        ws_dir.join("src/custom_env/moon.pkg"),
+    write_if_changed(&ws_dir.join("src/env_core/env.mbt"), &sources.env_core_mbt)?;
+    write_if_changed(
+        &ws_dir.join("src/custom_env/moon.pkg"),
         &sources.custom_env_moon_pkg,
     )?;
-    fs::write(ws_dir.join("src/custom_env/env.mbt"), &sources.custom_env_mbt)?;
-    fs::write(ws_dir.join("src/custom_env/SKILL.md"), &sources.skill_md)?;
+    write_if_changed(
+        &ws_dir.join("src/custom_env/env.mbt"),
+        &sources.custom_env_mbt,
+    )?;
+    write_if_changed(&ws_dir.join("src/custom_env/SKILL.md"), &sources.skill_md)?;
     Ok(())
 }
 
@@ -3702,12 +3868,16 @@ pub fn build_env_wasm(spec: &EnvSpec, opts: &BuildEnvOptions) -> Result<BuiltEnv
     } else {
         let seq = NEXT_BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let (ws_dir, cleanup_ws) = match opts.keep_build_dir {
-            Some(ref d) => (d.clone(), false),
-            None => (
-                cache_root.join(format!("build_{pid}_{seq}")),
-                true,
-            ),
+        let (ws_dir, cleanup_ws, _warm_guard) = match opts.keep_build_dir {
+            Some(ref d) => (d.clone(), false, None),
+            None => {
+                let warm_dir = cache_root.join("warm_ws");
+                if let Some(guard) = WarmDirLock::try_acquire(&warm_dir) {
+                    (warm_dir, false, Some(guard))
+                } else {
+                    (cache_root.join(format!("build_{pid}_{seq}")), true, None)
+                }
+            }
         };
         write_workspace_files(&ws_dir, &sources)?;
 
@@ -3817,7 +3987,3 @@ pub fn build_env_wasm(spec: &EnvSpec, opts: &BuildEnvOptions) -> Result<BuiltEnv
         compile_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
-
-/// Helper used by `BTreeMap` deterministic ordering check if needed by callers.
-#[allow(dead_code)]
-fn _sorted_map_marker(_: BTreeMap<String, Value>) {}
