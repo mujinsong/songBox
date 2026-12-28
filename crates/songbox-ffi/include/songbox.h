@@ -152,6 +152,9 @@ char* songbox_handle_mcp_rpc(SongBoxPool* pool, const char* skill_dir, uint64_t 
 /* Returns pool and OpenTelemetry metrics JSON snapshot. */
 char* songbox_pool_metrics(SongBoxPool* pool);
 
+/* Compiles a declarative YAML or JSON EnvSpec string into a native MoonBit .wasm artifact. */
+char* songbox_build_env_wasm(const char* spec_str, const char* opts_json);
+
 #ifdef __cplusplus
 }
 #endif

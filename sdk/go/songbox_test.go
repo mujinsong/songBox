@@ -885,6 +885,62 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || len(strings.Split(strings.TrimSpace(string(atifBytes)), "\n")) != 2 {
 		t.Fatalf("unexpected ATIF JSONL output: err=%v content=%q", err, string(atifBytes))
 	}
+
+	// Round 14: Declarative YAML -> MoonBit Wasm builder from Go SDK.
+	yamlPath := filepath.Join("..", "..", "examples", "ecommerce_refund_env.yaml")
+	yamlBytes, err := os.ReadFile(yamlPath)
+	if err != nil {
+		t.Fatalf("read example yaml failed: %v", err)
+	}
+	builtDir := t.TempDir()
+	builtWasm := filepath.Join(builtDir, "ecom.wasm")
+	builtSkill := filepath.Join(builtDir, "skill")
+	art, err := BuildEnvWasm(string(yamlBytes), BuildEnvOptions{
+		OutputWasmPath: builtWasm,
+		CacheDir:       filepath.Join(builtDir, "bcache"),
+		SkillDir:       builtSkill,
+		MoonBin:        moonBin,
+		MoonHome:       moonHome,
+	})
+	if err != nil || art.WasmBytesLen == 0 {
+		t.Fatalf("BuildEnvWasm failed: art=%+v err=%v", art, err)
+	}
+	ecomPool, err := NewPool(PoolConfig{
+		WasmPath:          art.WasmPath,
+		CacheDir:          filepath.Join(builtDir, "pcache"),
+		SkillDir:          builtSkill,
+		NumWorkers:        2,
+		DefaultFuelBudget: 2_000_000,
+	})
+	if err != nil {
+		t.Fatalf("NewPool for built wasm failed: %v", err)
+	}
+	defer ecomPool.Close()
+	ecomEnvs, err := ecomPool.CreateEnvs(1, 140, `{"scenario":"standard_refund"}`)
+	if err != nil || len(ecomEnvs) != 1 {
+		t.Fatalf("CreateEnvs for built wasm failed: %v", err)
+	}
+	for _, act := range []string{
+		`{"action":"verify_identity","args":{"user_id":"USR-1","pin":"2468"}}`,
+		`{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":12000}}`,
+		`{"action":"submit_ticket","args":{"claimed_refund_cents":12000}}`,
+	} {
+		if _, err := ecomPool.StepTransactional(ecomEnvs[0], act, 0); err != nil {
+			t.Fatalf("ecom step failed (%s): %v", act, err)
+		}
+	}
+	eSnap, err := ecomPool.Snapshot(ecomEnvs[0])
+	if err != nil {
+		t.Fatalf("ecom snapshot failed: %v", err)
+	}
+	eFork, err := ecomPool.Fork(eSnap, nil)
+	if err != nil {
+		t.Fatalf("ecom fork failed: %v", err)
+	}
+	evEcom, err := ecomPool.Evaluate(eFork)
+	if err != nil || !evEcom.HardGatePassed || evEcom.Score != 1.0 {
+		t.Fatalf("expected built env pass (score=1.0), got %+v err=%v", evEcom, err)
+	}
 }
 
 func fmtString(v any) string {

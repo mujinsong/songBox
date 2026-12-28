@@ -22,7 +22,7 @@ use wasmtime::{
 pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const DEFAULT_COMPILE_TIMEOUT_MS: u64 = 15_000;
 const WASM_OPT_TIMEOUT_MS: u64 = 5_000;
-const MAX_COMPILER_OUTPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_COMPILER_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_WARM_JIT_SLOTS: usize = 16;
 const ALLOWED_SUBPROCESS_ENV_VARS: &[&str] = &[
     "PATH",
@@ -42,7 +42,7 @@ const ALLOWED_SUBPROCESS_ENV_VARS: &[&str] = &[
 ];
 static NEXT_CM_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn scrub_command_env(cmd: &mut Command, moon_home: Option<&Path>) {
+pub(crate) fn scrub_command_env(cmd: &mut Command, moon_home: Option<&Path>) {
     cmd.env_clear();
     for key in ALLOWED_SUBPROCESS_ENV_VARS {
         if let Some(val) = std::env::var_os(key) {
@@ -69,7 +69,7 @@ fn read_bounded_stream<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
     out
 }
 
-enum SubprocessOutcome {
+pub(crate) enum SubprocessOutcome {
     Finished {
         status: ExitStatus,
         stdout: Vec<u8>,
@@ -78,7 +78,7 @@ enum SubprocessOutcome {
     TimedOut,
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     max_output_bytes: usize,
@@ -209,7 +209,7 @@ fn find_wasm_opt(moon_home: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from("wasm-opt"))
 }
 
-fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_dir: &Path) -> Vec<u8> {
+pub(crate) fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_dir: &Path) -> Vec<u8> {
     let Some(opt_bin) = find_wasm_opt(moon_home) else {
         return wasm_bytes;
     };

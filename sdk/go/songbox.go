@@ -253,6 +253,29 @@ type TelemetrySnapshot struct {
 	RecordedTrajectories    int    `json:"recorded_trajectories"`
 }
 
+// BuildEnvOptions configures compiling a declarative YAML/JSON EnvSpec to MoonBit .wasm.
+type BuildEnvOptions struct {
+	OutputWasmPath      string `json:"output_wasm_path"`
+	CacheDir            string `json:"cache_dir,omitempty"`
+	SkillDir            string `json:"skill_dir,omitempty"`
+	EmitAdjacentSkillMD bool   `json:"emit_adjacent_skill_md,omitempty"`
+	KeepBuildDir        string `json:"keep_build_dir,omitempty"`
+	MoonBin             string `json:"moon_bin,omitempty"`
+	MoonHome            string `json:"moon_home,omitempty"`
+	Optimize            *bool  `json:"optimize,omitempty"`
+	CompileTimeoutMs    uint64 `json:"compile_timeout_ms,omitempty"`
+}
+
+// BuiltEnvArtifact reports the output paths, cache hit flag, and size of a compiled env.
+type BuiltEnvArtifact struct {
+	WasmPath     string  `json:"wasm_path"`
+	SkillMDPath  *string `json:"skill_md_path"`
+	WasmBytesLen int     `json:"wasm_bytes_len"`
+	SpecHash     string  `json:"spec_hash"`
+	CacheHit     bool    `json:"cache_hit"`
+	CompileMs    float64 `json:"compile_ms"`
+}
+
 // PoolMetrics reports live environment/snapshot counts, artifact metadata, and telemetry.
 type PoolMetrics struct {
 	LiveEnvs                 int               `json:"live_envs"`
@@ -1219,4 +1242,27 @@ func (p *Pool) MetricsJSON() (string, error) {
 func (o StepOutcome) FormatSummary() string {
 	return fmt.Sprintf("env=%d status=%d fuel=%d mem=%dB latency=%dus rolledBack=%v",
 		o.EnvID, o.Status, o.FuelConsumed, o.MemoryBytes, o.LatencyUs, o.RolledBack)
+}
+
+// BuildEnvWasm compiles a declarative YAML or JSON EnvSpec into a native MoonBit .wasm artifact.
+func BuildEnvWasm(specYAMLOrJSON string, opts BuildEnvOptions) (BuiltEnvArtifact, error) {
+	b, err := json.Marshal(opts)
+	if err != nil {
+		return BuiltEnvArtifact{}, err
+	}
+	cSpec := C.CString(specYAMLOrJSON)
+	cOpts := C.CString(string(b))
+	defer C.free(unsafe.Pointer(cSpec))
+	defer C.free(unsafe.Pointer(cOpts))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_build_env_wasm(cSpec, cOpts)
+	if raw == nil {
+		return BuiltEnvArtifact{}, lastError()
+	}
+	var out BuiltEnvArtifact
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return BuiltEnvArtifact{}, err
+	}
+	return out, nil
 }

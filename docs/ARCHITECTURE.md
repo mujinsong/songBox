@@ -121,7 +121,7 @@
 
 - **Phase 1（已完成）**：宿主池化内核、可变 Globals 插桩、分层 CoW 三元组快照、`state_hash`、Fuel/Epoch/内存熔断、Python PyO3 与 Go C-ABI 绑定、MoonBit Guest SDK 与同内存双层 Verifier。
 - **Phase 2（已完成）**：对标 `tau-bench` 的 `finrisk_env` 金融风控环境、10,000 并发环境实测脚本、干净 `spawn` Python 多进程基线对比、SVG 图表与 Markdown 基准报告。
-- **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server、OpenTelemetry SDK + JSONL 轨迹导出，以及零开销 CoW 分叉感知 Harbor `ATIF-v1.6` 标准轨迹导出（Python / RL Adapters / C-ABI / Go 全栈对齐）。
+- **Phase 3（已完成）**：`Schema → .mbti` 桥接、常驻 `moon check --output-json` 诊断蒸馏、原子快照执行、`.cwasm` JIT 晋升缓存、MCP JSON-RPC 2.0 Server、OpenTelemetry SDK + JSONL 轨迹导出、零开销 CoW 分叉感知 Harbor `ATIF-v1.6` 标准轨迹导出，以及零外部依赖的声明式 YAML/JSON 与流式 Python `EnvBuilder` → 原生 MoonBit `.wasm` + `SKILL.md` 构建器（`crates/songbox-core/src/env_builder.rs`、`sdk/python/songbox/builder.py`、CLI `python -m songbox.builder`、C-ABI `songbox_build_env_wasm` 与 Go `BuildEnvWasm` 全栈对齐）。
 - **后续性能优化方向**：
   - 按需扩展标准 Wasm Component Model / WIT 适配器以对接更多生态组件。
   - 探索将 `VectorSandboxEnv` / `GRPOGroupRunner` 直接对接 veRL / OpenRLHF 分布式训练脚本的端到端示例。

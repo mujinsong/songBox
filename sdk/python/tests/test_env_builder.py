@@ -1,0 +1,186 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from songbox import (
+    EnvBuilder,
+    GRPOGroupRunner,
+    McpSandboxServer,
+    SandboxPool,
+    build_wasm_from_file,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+EXAMPLE_YAML = ROOT / "examples" / "ecommerce_refund_env.yaml"
+
+
+def test_round14_python_env_builder_grpo_and_mcp(tmp_path):
+    builder = (
+        EnvBuilder(
+            "counter-env",
+            description="Fluent Python counter environment",
+            capabilities=["clock", "outbox"],
+        )
+        .add_state("count", "int", 0)
+        .add_state("unlocked", "bool", False)
+        .add_state("protected_tag", "str", "keep", protected=True)
+        .add_compliance_rule("R1", "Must unlock before incrementing.")
+        .add_tool(
+            "unlock",
+            description="Unlock the counter.",
+            set_milestones=["unlocked"],
+            mutations=[{"target": "$state.unlocked", "op": "set", "value": True}],
+            response={"unlocked": "$state.unlocked"},
+        )
+        .add_tool(
+            "increment",
+            description="Increment counter by delta.",
+            params=[{"name": "delta", "type": "int", "required": True}],
+            require_milestones=[{"milestone": "unlocked", "rule_id": "R1"}],
+            preconditions=[
+                {
+                    "error": "delta_positive",
+                    "require": {"left": "$arg.delta", "op": ">", "right": 0},
+                }
+            ],
+            mutations=[{"target": "$state.count", "op": "+=", "value": "$arg.delta"}],
+            host_effects=[
+                {
+                    "kind": "emit_outbox",
+                    "topic": "counter.inc",
+                    "fields": {"count": "$state.count"},
+                }
+            ],
+            response={"count": "$state.count"},
+        )
+        .add_scenario(
+            "reach_five",
+            goals=[{"name": "count_eq_5", "left": "$state.count", "op": "==", "right": 5}],
+        )
+    )
+
+    out_wasm = tmp_path / "counter.wasm"
+    skill_dir = tmp_path / "counter_skill"
+    pool = builder.build_pool(
+        out_wasm,
+        skill_dir=skill_dir,
+        cache_dir=tmp_path / "cache",
+        num_workers=2,
+    )
+    assert out_wasm.exists()
+    assert (skill_dir / "SKILL.md").exists()
+
+    # GRPO rollout with R1 early pruning + ATIF-v1.6 export.
+    [root_env] = pool.create_envs(1, base_seed=7, init_config={"scenario": "reach_five"})
+    runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+
+    def policy(branch_idx, turn, _last):
+        if branch_idx == 0 and turn == 0:
+            return {"action": "increment", "args": {"delta": 5}}  # R1 violation
+        if turn == 0:
+            return {"action": "unlock", "args": {}}
+        if turn == 1:
+            return {"action": "increment", "args": {"delta": 5}}
+        return None
+
+    res = runner.rollout_group(
+        root_env,
+        2,
+        policy,
+        max_turns=3,
+        cleanup_branches=True,
+        record_atif=True,
+        agent_name="builder-grpo",
+    )
+    assert res.pruned_mask == [True, False]
+    assert res.rewards == [-1.0, 1.0]
+    assert res.atif_trajectories is not None and len(res.atif_trajectories) == 2
+    assert res.atif_trajectories[1]["schema_version"] == "ATIF-v1.6"
+
+    # MCP server integration over generated SKILL.md.
+    mcp = McpSandboxServer(pool, skill_dir, root_env)
+    tools_resp = mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    names = {t["name"] for t in tools_resp["result"]["tools"]}
+    assert names == {"unlock", "increment"}
+    call_resp = mcp.handle_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "unlock", "arguments": {}},
+        }
+    )
+    assert call_resp["result"]["isError"] is False
+
+
+def test_round14_yaml_file_and_cli_build(tmp_path):
+    out_wasm = tmp_path / "ecom.wasm"
+    skill_dir = tmp_path / "ecom_skill"
+    art = build_wasm_from_file(
+        EXAMPLE_YAML,
+        out_wasm,
+        cache_dir=tmp_path / "bc",
+        skill_dir=skill_dir,
+    )
+    assert art.wasm_path.exists()
+    assert art.skill_md_path == skill_dir / "SKILL.md"
+    assert not art.cache_hit
+
+    # CLI builds from cache on second invocation.
+    cli_out = tmp_path / "ecom_cli.wasm"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "songbox.builder",
+            "build",
+            str(EXAMPLE_YAML),
+            "-o",
+            str(cli_out),
+            "--cache-dir",
+            str(tmp_path / "bc"),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    meta = json.loads(proc.stdout)
+    assert meta["cache_hit"] is True
+    assert cli_out.exists()
+    assert (tmp_path / "SKILL.md").exists()
+
+    pool = SandboxPool(cli_out, skill_dir=skill_dir, cache_dir=tmp_path / "pc", num_workers=1)
+    [env_id] = pool.create_envs(1, base_seed=1, init_config={"scenario": "standard_refund"})
+    pool.step_transactional(env_id, {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}})
+    pool.step_transactional(env_id, {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 12000}})
+    pool.step_transactional(env_id, {"action": "submit_ticket", "args": {"claimed_refund_cents": 12000}})
+    ev = pool.evaluate(env_id)
+    assert ev.hard_gate_passed and ev.score == 1.0
+
+
+def test_round14_builder_static_validation_errors(tmp_path):
+    bad_state = (
+        EnvBuilder("bad-state")
+        .add_tool("noop")
+        .add_scenario(
+            "s1",
+            goals=[{"left": "$state.does_not_exist", "op": "==", "right": 1}],
+        )
+    )
+    with pytest.raises(RuntimeError, match="does_not_exist"):
+        bad_state.build_wasm(tmp_path / "bad1.wasm", cache_dir=tmp_path / "c1")
+
+    bad_type = (
+        EnvBuilder("bad-type")
+        .add_state("flag", "bool", False)
+        .add_tool("noop")
+        .add_scenario(
+            "s1",
+            goals=[{"left": "$state.flag", "op": "==", "right": 42}],
+        )
+    )
+    with pytest.raises(RuntimeError, match="type mismatch"):
+        bad_type.build_wasm(tmp_path / "bad2.wasm", cache_dir=tmp_path / "c2")

@@ -1,6 +1,6 @@
 use songbox_core::{
-    schema_to_mbti, AbiCodec, AtifExportOptions, CodeModeEngine, PoolConfig, SandboxPool,
-    SkillPackage, ToolContract,
+    build_env_wasm_from_str, schema_to_mbti, AbiCodec, AtifExportOptions, BuildEnvOptions,
+    CodeModeEngine, PoolConfig, SandboxPool, SkillPackage, ToolContract,
 };
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -1582,6 +1582,33 @@ pub unsafe extern "C" fn songbox_pool_metrics(pool: *mut SongBoxPool) -> *mut c_
         }
         Err(_) => {
             set_last_error("panic in songbox_pool_metrics");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_build_env_wasm(
+    spec_str: *const c_char,
+    opts_json: *const c_char,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let spec = read_c_str(spec_str, "spec_str")?;
+        let opts_str = read_c_str(opts_json, "opts_json")?;
+        let opts: BuildEnvOptions =
+            serde_json::from_str(opts_str).map_err(|e| format!("invalid build opts json: {e}"))?;
+        let art = build_env_wasm_from_str(spec, &opts).map_err(|e| e.to_string())?;
+        serde_json::to_string(&art).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_build_env_wasm");
             std::ptr::null_mut()
         }
     }

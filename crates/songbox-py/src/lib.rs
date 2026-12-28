@@ -2,8 +2,9 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
 use songbox_core::{
-    schema_to_mbti, AbiCodec, AtifExportOptions, CapabilityPolicy, CodeModeEngine, EvalOutcome,
-    PoolConfig, SandboxPool, SkillPackage, StepOutcome, ToolContract,
+    build_env_wasm_from_str, schema_to_mbti, AbiCodec, AtifExportOptions, BuildEnvOptions,
+    CapabilityPolicy, CodeModeEngine, EnvSpec, EvalOutcome, PoolConfig, SandboxPool, SkillPackage,
+    StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -841,6 +842,58 @@ impl PySkillPackage {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (
+    spec_str,
+    output_wasm_path,
+    cache_dir = None,
+    skill_dir = None,
+    emit_adjacent_skill_md = false,
+    keep_build_dir = None,
+    moon_bin = None,
+    moon_home = None,
+    optimize = true,
+    compile_timeout_ms = None,
+))]
+#[allow(clippy::too_many_arguments)]
+fn build_env_wasm(
+    py: Python<'_>,
+    spec_str: &str,
+    output_wasm_path: &str,
+    cache_dir: Option<&str>,
+    skill_dir: Option<&str>,
+    emit_adjacent_skill_md: bool,
+    keep_build_dir: Option<&str>,
+    moon_bin: Option<&str>,
+    moon_home: Option<&str>,
+    optimize: bool,
+    compile_timeout_ms: Option<u64>,
+) -> PyResult<String> {
+    let spec = spec_str.to_string();
+    let opts = BuildEnvOptions {
+        output_wasm_path: PathBuf::from(output_wasm_path),
+        cache_dir: cache_dir.map(PathBuf::from),
+        skill_dir: skill_dir.map(PathBuf::from),
+        emit_adjacent_skill_md,
+        keep_build_dir: keep_build_dir.map(PathBuf::from),
+        moon_bin: moon_bin.map(ToOwned::to_owned),
+        moon_home: moon_home.map(PathBuf::from),
+        optimize,
+        compile_timeout_ms,
+    };
+    let artifact = py
+        .allow_threads(|| build_env_wasm_from_str(&spec, &opts))
+        .map_err(py_err)?;
+    serde_json::to_string(&artifact).map_err(py_err)
+}
+
+#[pyfunction]
+fn render_env_sources(spec_str: &str) -> PyResult<String> {
+    let spec = EnvSpec::from_yaml_or_json(spec_str).map_err(py_err)?;
+    let sources = spec.render_sources().map_err(py_err)?;
+    serde_json::to_string(&sources).map_err(py_err)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyStepOutcome>()?;
@@ -848,5 +901,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySandboxPool>()?;
     m.add_class::<PyCodeModeEngine>()?;
     m.add_class::<PySkillPackage>()?;
+    m.add_function(wrap_pyfunction!(build_env_wasm, m)?)?;
+    m.add_function(wrap_pyfunction!(render_env_sources, m)?)?;
     Ok(())
 }

@@ -2603,3 +2603,273 @@ fn test_round13_atif_v1_6_fork_rollback_schema_strictness_and_jsonl() {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round14_yaml_env_builder_codegen_compile_compliance_verifier_and_cache() {
+    use songbox_core::{
+        build_env_wasm_from_str, parse_yaml_or_json, AtifExportOptions, BuildEnvOptions, EnvSpec,
+    };
+
+    // 1. YAML subset parser checks (flow, multiline |-, comments, quotes).
+    let parsed = parse_yaml_or_json(
+        "name: test-env # inline comment\ndescription: |-\n  line1\n  line2\ntags: [a, 'b''c', \"d:e\"]\nmeta: {k: 42, flag: true, empty: null}\n",
+    )
+    .expect("yaml parse");
+    assert_eq!(parsed["name"], "test-env");
+    assert_eq!(parsed["description"], "line1\nline2");
+    assert_eq!(parsed["tags"][1], "b'c");
+    assert_eq!(parsed["tags"][2], "d:e");
+    assert_eq!(parsed["meta"]["k"], 42);
+    assert_eq!(parsed["meta"]["flag"], true);
+    assert!(parsed["meta"]["empty"].is_null());
+
+    // 2. Static validation catches unknown state refs and type mismatches before invoking moon.
+    let bad_yaml = r#"
+name: bad-env
+scenarios:
+  - name: s1
+    goals:
+      - left: $state.missing_field
+        op: eq
+        right: 1
+tools:
+  - name: noop
+"#;
+    let err = EnvSpec::from_yaml_or_json(bad_yaml)
+        .err()
+        .expect("must reject unknown state field");
+    assert!(err.to_string().contains("missing_field"), "unexpected: {err}");
+
+    let bad_type_yaml = r#"
+name: bad-type
+state:
+  - { name: flag, type: bool, default: false }
+scenarios:
+  - name: s1
+    goals:
+      - { left: $state.flag, op: eq, right: 123 }
+tools:
+  - name: noop
+"#;
+    let err2 = EnvSpec::from_yaml_or_json(bad_type_yaml)
+        .err()
+        .expect("must reject type mismatch");
+    assert!(err2.to_string().contains("type mismatch"), "unexpected: {err2}");
+
+    // 3. Compile examples/ecommerce_refund_env.yaml -> .wasm + SKILL.md (cold then cache hit).
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let yaml_path = root.join("examples/ecommerce_refund_env.yaml");
+    let yaml_src = std::fs::read_to_string(&yaml_path).expect("read example yaml");
+    let cache_dir = temp_cache_dir("round14_builder");
+    let out_wasm = cache_dir.join("ecommerce_refund.wasm");
+    let skill_dir = cache_dir.join("skill");
+    let mut opts = BuildEnvOptions::new(&out_wasm);
+    opts.cache_dir = Some(cache_dir.join("builder_cache"));
+    opts.skill_dir = Some(skill_dir.clone());
+    opts.optimize = true;
+
+    let art1 = build_env_wasm_from_str(&yaml_src, &opts).expect("cold compile");
+    assert!(!art1.cache_hit);
+    assert!(art1.wasm_path.exists());
+    assert!(skill_dir.join("SKILL.md").exists());
+    let art2 = build_env_wasm_from_str(&yaml_src, &opts).expect("cached compile");
+    assert!(art2.cache_hit);
+    assert_eq!(art1.spec_hash, art2.spec_hash);
+
+    // 4. Load compiled .wasm with auto-generated SKILL.md and verify all 4 pillars.
+    let mut cfg = PoolConfig::new(&out_wasm)
+        .with_skill_dir(&skill_dir)
+        .expect("with_skill_dir");
+    cfg.cache_dir = cache_dir.join("pool_cache");
+    cfg.num_workers = 2;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    assert!(
+        pool.artifact_info().can_fast_reset,
+        "generated wasm must support fast reset"
+    );
+
+    // 4a. Happy path (standard_refund)
+    let env_ok = pool
+        .create_envs(1, 10, r#"{"scenario":"standard_refund"}"#)
+        .unwrap()[0];
+    let s1 = pool
+        .step_transactional(
+            env_ok,
+            r#"{"action":"verify_identity","args":{"user_id":"USR-1","pin":"2468"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s1.status, 0);
+    let s2 = pool
+        .step_transactional(
+            env_ok,
+            r#"{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":12000}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s2.status, 0);
+    let s3 = pool
+        .step_transactional(
+            env_ok,
+            r#"{"action":"submit_ticket","args":{"claimed_refund_cents":12000}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s3.status, 0);
+    let ev_ok = pool.evaluate(env_ok).unwrap();
+    assert!(ev_ok.hard_gate_passed, "report: {}", ev_ok.report_json);
+    assert_eq!(ev_ok.score, 1.0);
+    let outbox = pool.drain_outbox(env_ok).unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].topic, "ledger.refund");
+
+    // 4b. Compliance violation (R1) triggers early prune_branch = true.
+    let env_r1 = pool
+        .create_envs(1, 11, r#"{"scenario":"standard_refund"}"#)
+        .unwrap()[0];
+    let r1 = pool
+        .step_transactional(
+            env_r1,
+            r#"{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":12000}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(r1.status, 2);
+    assert!(r1.prune_branch);
+
+    // 4c. Collateral damage (touching protected bystander ORD-200) fails verifier.
+    let env_cd = pool
+        .create_envs(1, 12, r#"{"scenario":"standard_refund"}"#)
+        .unwrap()[0];
+    pool.step_transactional(
+        env_cd,
+        r#"{"action":"verify_identity","args":{"user_id":"USR-1","pin":"2468"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        env_cd,
+        r#"{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":12000}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        env_cd,
+        r#"{"action":"issue_refund","args":{"order_id":"ORD-200","amount_cents":100}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        env_cd,
+        r#"{"action":"submit_ticket","args":{"claimed_refund_cents":12000}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let ev_cd = pool.evaluate(env_cd).unwrap();
+    assert!(!ev_cd.hard_gate_passed);
+    let rep_cd: serde_json::Value = serde_json::from_str(&ev_cd.report_json).unwrap();
+    assert_eq!(rep_cd["no_collateral_damage"], false);
+
+    // 4d. Anti-hallucination gate catches mismatch between claim and actual ledger.
+    let env_hal = pool
+        .create_envs(1, 13, r#"{"scenario":"standard_refund"}"#)
+        .unwrap()[0];
+    pool.step_transactional(
+        env_hal,
+        r#"{"action":"verify_identity","args":{"user_id":"USR-1","pin":"2468"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        env_hal,
+        r#"{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":12000}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        env_hal,
+        r#"{"action":"submit_ticket","args":{"claimed_refund_cents":99999}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let ev_hal = pool.evaluate(env_hal).unwrap();
+    assert!(!ev_hal.hard_gate_passed);
+    let rep_hal: serde_json::Value = serde_json::from_str(&ev_hal.report_json).unwrap();
+    assert_eq!(rep_hal["anti_hallucination_passed"], false);
+
+    // 4e. VIP scenario requires R2 supervisor approval and integrates with ATIF-v1.6.
+    let env_vip = pool
+        .create_envs(1, 14, r#"{"scenario":"vip_large_refund"}"#)
+        .unwrap()[0];
+    pool.step_transactional(
+        env_vip,
+        r#"{"action":"verify_identity","args":{"user_id":"USR-1","pin":"9999"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let snap_vip = pool.snapshot(env_vip).unwrap();
+    let bad_vip = pool
+        .step_transactional(
+            env_vip,
+            r#"{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":75000}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(bad_vip.status, 2);
+    assert!(bad_vip.prune_branch);
+    let good_vip = pool.fork(snap_vip, Some(1)).unwrap();
+    pool.step_transactional(
+        good_vip,
+        r#"{"action":"approve_high_value_refund","args":{"order_id":"ORD-100","note":"ok"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        good_vip,
+        r#"{"action":"issue_refund","args":{"order_id":"ORD-100","amount_cents":75000}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        good_vip,
+        r#"{"action":"submit_ticket","args":{"claimed_refund_cents":75000}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let ev_vip = pool.evaluate(good_vip).unwrap();
+    assert!(ev_vip.hard_gate_passed, "vip report: {}", ev_vip.report_json);
+    let atif_val: serde_json::Value =
+        serde_json::from_str(&pool.export_atif_json(good_vip, &AtifExportOptions::default()).unwrap())
+            .unwrap();
+    assert_strict_atif_v1_6(&atif_val);
+
+    // 4f. SBFK state_hash() dedup matches identical paths.
+    let h_dup = pool
+        .create_envs(2, 50, r#"{"scenario":"standard_refund"}"#)
+        .unwrap();
+    assert_eq!(
+        pool.state_hash_hex(h_dup[0]).unwrap(),
+        pool.state_hash_hex(h_dup[1]).unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

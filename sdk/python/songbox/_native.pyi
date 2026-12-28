@@ -201,3 +201,18 @@ class NativeSkillPackage:
     def to_mbti_json(self, pkg_name: str) -> str: ...
     def capability_policy_json(self) -> str: ...
     def metadata_json(self) -> str: ...
+
+def build_env_wasm(
+    spec_str: str,
+    output_wasm_path: str,
+    cache_dir: Optional[str] = None,
+    skill_dir: Optional[str] = None,
+    emit_adjacent_skill_md: bool = False,
+    keep_build_dir: Optional[str] = None,
+    moon_bin: Optional[str] = None,
+    moon_home: Optional[str] = None,
+    optimize: bool = True,
+    compile_timeout_ms: Optional[int] = None,
+) -> str: ...
+
+def render_env_sources(spec_str: str) -> str: ...
