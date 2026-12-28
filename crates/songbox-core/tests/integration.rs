@@ -1856,3 +1856,229 @@ pub fn Foo::custom_method(_self : Foo) -> Int32 {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round11_msgpack_123_whitespace_trim_large_cow_inplace_and_enum_symbols() {
+    use songbox_core::AbiCodec;
+
+    let cache_dir = temp_cache_dir("round11");
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.clone();
+    cfg.num_workers = 2;
+    cfg.default_fuel_budget = 10_000_000;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+
+    // 1. AbiCodec::Msgpack uint8 promotion eliminates positive fixint collisions with ASCII.
+    let enc_123 = AbiCodec::Msgpack.encode_json_str("123");
+    assert_eq!(enc_123.as_ref(), &[0xcc, 123]);
+    assert_eq!(AbiCodec::Msgpack.decode_to_json_str(b"5"), "5");
+    assert_eq!(AbiCodec::Msgpack.decode_to_json_str(&[0x05]), "5");
+
+    let mut mp_cfg = PoolConfig::new(finrisk_wasm_path());
+    mp_cfg.cache_dir = cache_dir.clone();
+    mp_cfg.num_workers = 2;
+    mp_cfg.codec = AbiCodec::Msgpack;
+    let mp_pool = SandboxPool::new(mp_cfg).expect("mp pool init");
+    let [e_mp] = mp_pool.create_envs(1, 111, "{}").unwrap().try_into().unwrap();
+    for scalar in ["123", "32", "48"] {
+        let r = mp_pool.step_transactional(e_mp, scalar, None, None).unwrap();
+        assert_eq!(r.status, 3);
+        assert!(
+            r.response_json.contains("action_must_be_object"),
+            "scalar={scalar} got: {}",
+            r.response_json
+        );
+    }
+    for bad in ["{", " "] {
+        let r = mp_pool.step_transactional(e_mp, bad, None, None).unwrap();
+        assert_eq!(r.status, 3);
+        assert!(
+            r.response_json.contains("invalid_json"),
+            "bad={bad:?} got: {}",
+            r.response_json
+        );
+    }
+    // Pre-encoded StepBatchSameAction on Msgpack pool works cleanly across multiple envs.
+    let mp_envs = mp_pool.create_envs(4, 120, "{}").unwrap();
+    let bc = mp_pool
+        .step_batch_same_action(
+            &mp_envs,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(bc.len(), 4);
+    assert!(bc.iter().all(|o| o.status == 0));
+
+    // 2. 30 KiB whitespace-padded JSON init + step keeps linear memory at 128 KiB (2 pages).
+    let padded_init = format!("{}{{\"scenario\":\"high_risk_aml\"}}{}", " ".repeat(15_000), " ".repeat(15_000));
+    let [e_ws] = pool.create_envs(1, 112, &padded_init).unwrap().try_into().unwrap();
+    let padded_step = format!(
+        "{}{{\"action\":\"issue_refund\",\"args\":{{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":68000.0}}}}{}",
+        " ".repeat(15_000),
+        " ".repeat(15_000)
+    );
+    let ws_res = pool.step_transactional(e_ws, &padded_step, None, None).unwrap();
+    assert_eq!(ws_res.status, 3);
+    assert!(
+        ws_res
+            .response_json
+            .contains("missing account_id, order_id, or amount_cents"),
+        "got: {}",
+        ws_res.response_json
+    );
+    let ws_snap = pool.snapshot(e_ws).unwrap();
+    let (ws_logical, ws_stored, _ws_reused, ws_is_cow) = pool.snapshot_stats(ws_snap).unwrap();
+    assert_eq!(ws_logical, 128 * 1024, "expected 2 Wasm pages without bloat");
+    assert!(!ws_is_cow && ws_stored < 56 * 1024, "stored={ws_stored}");
+
+    // 3. LargeCowPages in-place Arc::get_mut reuse avoids 64 KiB reallocs while preserving CoW snapshots.
+    let mut mem = vec![0u8; 5 * 65_536];
+    mem[65_536] = 0x11;
+    mem[2 * 65_536] = 0x22;
+    let mut live_snap = MemorySnapshot::capture_with_zero_prefix(&mem, None, 65_536);
+    assert!(live_snap.is_cow_tier());
+    let shared_snap = live_snap.clone();
+    // Shared outer Arc -> forces CoW copy without mutating shared_snap.
+    mem[65_536] = 0x33;
+    live_snap.update_in_place_with_zero_prefix(&mem, 65_536);
+    assert_eq!(live_snap.reused_pages(), 4); // pages 0,2,3,4 unchanged/zero
+    assert_eq!(live_snap.stored_bytes(), 65_536);
+    let (live_pages_ptr, live_p1_ptr, live_p1_stamp) = match &live_snap {
+        MemorySnapshot::LargeCowPages { pages, .. } => {
+            let p1 = pages[1].as_ref().unwrap();
+            (Arc::as_ptr(pages), Arc::as_ptr(p1), p1.stamp)
+        }
+        _ => panic!("expected LargeCowPages"),
+    };
+    let shared_p1_val = match &shared_snap {
+        MemorySnapshot::LargeCowPages { pages, .. } => pages[1].as_ref().unwrap().data[0],
+        _ => panic!("expected LargeCowPages"),
+    };
+    assert_eq!(shared_p1_val, 0x11);
+
+    // Unshared outer Arc & page 1 -> mutates in place with zero 64 KiB alloc and bumps stamp!
+    mem[65_536] = 0x44;
+    live_snap.update_in_place_with_zero_prefix(&mem, 65_536);
+    match &live_snap {
+        MemorySnapshot::LargeCowPages { pages, .. } => {
+            let p1 = pages[1].as_ref().unwrap();
+            assert_eq!(Arc::as_ptr(pages), live_pages_ptr);
+            assert_eq!(Arc::as_ptr(p1), live_p1_ptr);
+            assert!(p1.stamp > live_p1_stamp);
+            assert_eq!(p1.data[0], 0x44);
+        }
+        _ => panic!("expected LargeCowPages"),
+    }
+    assert_eq!(live_snap.reused_pages(), 4);
+    assert_eq!(live_snap.stored_bytes(), 65_536);
+
+    // End-to-end inflated env multi-step isolation check.
+    let [e_big] = pool.create_envs(1, 113, "{}").unwrap().try_into().unwrap();
+    assert_eq!(
+        pool.step_transactional(
+            e_big,
+            r#"{"action":"__test_inflate_state","args":{"kilobytes":320}}"#,
+            None,
+            None,
+        )
+        .unwrap()
+        .status,
+        0
+    );
+    let big_snap = pool.snapshot(e_big).unwrap();
+    let big_hash_before = pool.state_hash_hex(e_big).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            pool.step_transactional(
+                e_big,
+                r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+                None,
+                None,
+            )
+            .unwrap()
+            .status,
+            0
+        );
+    }
+    let big_child = pool.fork(big_snap, None).unwrap();
+    assert_eq!(pool.state_hash_hex(big_child).unwrap(), big_hash_before);
+
+    // 4. CodeModeEngine discovers pub enum variant constructors (inline & multi-line) and pub const.
+    let ws = cache_dir.join("ws11");
+    std::fs::create_dir_all(ws.join("src/tools")).unwrap();
+    std::fs::create_dir_all(ws.join("src/runner")).unwrap();
+    std::fs::write(
+        ws.join("src/tools/enums.mbt"),
+        r#"
+pub const MAX_RETRY_LIMIT : Int32 = 5
+
+pub(all) enum RiskTier {
+  LowTier
+  HighRiskTier(Int32, String)
+}
+
+pub(all) enum InlineMode { FastMode; SafeMode }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("moon.mod"),
+        "name = \"songbox/r11\"\nversion = \"0.1.0\"\npreferred_target = \"wasm\"\nsource = \"src\"\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/tools/moon.pkg"), "").unwrap();
+    std::fs::write(
+        ws.join("src/runner/moon.pkg"),
+        "import {\n  \"songbox/r11/tools\",\n}\n",
+    )
+    .unwrap();
+    let local_moon = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.toolchains/moon/bin/moon");
+    let moon_bin = if local_moon.exists() {
+        local_moon
+    } else {
+        std::env::var("MOON_HOME")
+            .map(|h| PathBuf::from(h).join("bin/moon"))
+            .unwrap_or_else(|_| PathBuf::from("moon"))
+    };
+    let cm = CodeModeEngine::new(
+        &ws,
+        cache_dir.join("cm11"),
+        moon_bin,
+        std::env::var_os("MOON_HOME").map(PathBuf::from),
+    )
+    .expect("codemode init");
+    let d_const = cm
+        .check_and_distill("pub fn skill_run() -> Int32 { @tools.MAX_RETRY_LIMT }\n")
+        .unwrap();
+    assert!(
+        !d_const.ok && d_const.compact_prompt.contains("MAX_RETRY_LIMIT"),
+        "got: {}",
+        d_const.compact_prompt
+    );
+    let d_enum = cm
+        .check_and_distill(
+            "pub fn skill_run() -> @tools.RiskTier { @tools.RiskTier::LowTer }\n",
+        )
+        .unwrap();
+    assert!(
+        !d_enum.ok && d_enum.compact_prompt.contains("LowTier"),
+        "got: {}",
+        d_enum.compact_prompt
+    );
+    let d_inline = cm
+        .check_and_distill(
+            "pub fn skill_run() -> @tools.InlineMode { @tools.InlineMode::FastMod }\n",
+        )
+        .unwrap();
+    assert!(
+        !d_inline.ok && d_inline.compact_prompt.contains("FastMode"),
+        "got: {}",
+        d_inline.compact_prompt
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

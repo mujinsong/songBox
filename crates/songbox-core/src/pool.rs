@@ -29,6 +29,10 @@ fn par_step_threshold(threads: usize) -> usize {
 trait BatchActions: Sync {
     fn len(&self) -> usize;
     fn get(&self, idx: usize) -> &str;
+    #[inline]
+    fn pre_encoded(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 impl<S: AsRef<str> + Sync> BatchActions for &[S] {
@@ -45,6 +49,7 @@ impl<S: AsRef<str> + Sync> BatchActions for &[S] {
 
 struct SameAction<'a> {
     action: &'a str,
+    encoded: std::borrow::Cow<'a, [u8]>,
     count: usize,
 }
 
@@ -57,6 +62,11 @@ impl BatchActions for SameAction<'_> {
     #[inline]
     fn get(&self, _idx: usize) -> &str {
         self.action
+    }
+
+    #[inline]
+    fn pre_encoded(&self) -> Option<&[u8]> {
+        Some(self.encoded.as_ref())
     }
 }
 
@@ -881,6 +891,7 @@ impl SandboxPool {
     ) -> Result<Vec<StepOutcome>> {
         let same = SameAction {
             action: action_json,
+            encoded: self.config.codec.encode_json_str(action_json),
             count: env_ids.len(),
         };
         self.step_batch_impl(
@@ -922,6 +933,7 @@ impl SandboxPool {
                     out.push(self.exec_step_inner(
                         env_id,
                         actions.get(i),
+                        actions.pre_encoded(),
                         transactional,
                         fuel_budget,
                         epoch_deadline_ms,
@@ -940,6 +952,7 @@ impl SandboxPool {
                             self.exec_step_inner(
                                 env_ids[i],
                                 actions.get(i),
+                                actions.pre_encoded(),
                                 transactional,
                                 fuel_budget,
                                 epoch_deadline_ms,
@@ -972,6 +985,7 @@ impl SandboxPool {
                                         &mut w,
                                         env_id,
                                         actions.get(base + off),
+                                        actions.pre_encoded(),
                                         transactional,
                                         fuel,
                                         epoch_ms,
@@ -1061,6 +1075,7 @@ impl SandboxPool {
         let (out, _, _) = self.exec_step_inner(
             env_id,
             action_json,
+            None,
             transactional,
             fuel_budget,
             epoch_deadline_ms,
@@ -1075,6 +1090,7 @@ impl SandboxPool {
         &self,
         env_id: u64,
         action_json: &str,
+        pre_encoded: Option<&[u8]>,
         transactional: bool,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
@@ -1091,6 +1107,7 @@ impl SandboxPool {
             &mut w,
             env_id,
             action_json,
+            pre_encoded,
             transactional,
             fuel,
             epoch_ms,
@@ -1106,6 +1123,7 @@ impl SandboxPool {
         w: &mut HotWorker,
         env_id: u64,
         action_json: &str,
+        pre_encoded: Option<&[u8]>,
         transactional: bool,
         fuel: u64,
         epoch_ms: u64,
@@ -1144,7 +1162,7 @@ impl SandboxPool {
 
         self.sync_worker_stubs(w);
 
-        let mut exec = w.call_step(action_json, fuel, epoch_ms)?;
+        let mut exec = w.call_step_with_encoded(action_json, pre_encoded, fuel, epoch_ms)?;
         let should_rollback = transactional && (exec.trap_kind.is_some() || exec.status == 3);
 
         let (rolled_back, next_hash_hex, mem_hash_hex) = if should_rollback {

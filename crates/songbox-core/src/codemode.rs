@@ -171,6 +171,38 @@ fn push_struct_field_decl(decl: &str, out: &mut Vec<String>) {
     }
 }
 
+fn push_enum_variant_decl(decl: &str, out: &mut Vec<String>) {
+    let t = decl.trim().trim_start_matches('|').trim();
+    let ident: String = t
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.starts_with(|c: char| c.is_ascii_uppercase()) && !out.iter().any(|s| s == &ident) {
+        out.push(ident);
+    }
+}
+
+fn split_decl_items(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ';' | ',' if paren_depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
 fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
     let src_dir = workspace_dir.join("src");
     if !src_dir.is_dir() {
@@ -187,20 +219,31 @@ fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
             continue;
         };
         let mut in_struct = false;
+        let mut in_enum = false;
         let mut brace_depth = 0usize;
         for line in text.lines() {
             let code = line.split("//").next().unwrap_or("").trim();
             if code.is_empty() {
                 continue;
             }
-            if !in_struct {
+            if !in_struct && !in_enum {
                 for pfx in [
                     "pub fn ",
                     "pub(all) fn ",
                     "pub struct ",
                     "pub(all) struct ",
+                    "pub(readonly) struct ",
+                    "pub(open) struct ",
                     "pub enum ",
                     "pub(all) enum ",
+                    "pub(readonly) enum ",
+                    "pub(open) enum ",
+                    "pub const ",
+                    "pub(all) const ",
+                    "pub let ",
+                    "pub(all) let ",
+                    "pub typealias ",
+                    "pub(all) typealias ",
                 ] {
                     if let Some(rest) = code.strip_prefix(pfx) {
                         let ident: String = rest
@@ -227,7 +270,7 @@ fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
                             if code.contains('{') && code.contains('}') {
                                 if let Some((_, after_open)) = code.split_once('{') {
                                     if let Some((inside, _)) = after_open.split_once('}') {
-                                        for part in inside.split([',', ';']) {
+                                        for part in split_decl_items(inside) {
                                             push_struct_field_decl(part, out);
                                         }
                                     }
@@ -239,16 +282,43 @@ fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
                                     .count()
                                     .saturating_sub(code.matches('}').count());
                             }
+                        } else if pfx.contains("enum") {
+                            if code.contains('{') && code.contains('}') {
+                                if let Some((_, after_open)) = code.split_once('{') {
+                                    if let Some((inside, _)) = after_open.split_once('}') {
+                                        for part in split_decl_items(inside) {
+                                            push_enum_variant_decl(part, out);
+                                        }
+                                    }
+                                }
+                            } else if code.contains('{') && !code.contains('}') {
+                                in_enum = true;
+                                brace_depth = code
+                                    .matches('{')
+                                    .count()
+                                    .saturating_sub(code.matches('}').count());
+                            }
                         }
                         break;
                     }
                 }
-            } else {
-                push_struct_field_decl(code, out);
+            } else if in_struct {
+                for part in split_decl_items(code) {
+                    push_struct_field_decl(part, out);
+                }
                 brace_depth = brace_depth.saturating_add(code.matches('{').count());
                 brace_depth = brace_depth.saturating_sub(code.matches('}').count());
                 if brace_depth == 0 {
                     in_struct = false;
+                }
+            } else {
+                for part in split_decl_items(code) {
+                    push_enum_variant_decl(part, out);
+                }
+                brace_depth = brace_depth.saturating_add(code.matches('{').count());
+                brace_depth = brace_depth.saturating_sub(code.matches('}').count());
+                if brace_depth == 0 {
+                    in_enum = false;
                 }
             }
         }
@@ -586,6 +656,10 @@ fn nearest_symbol<'a>(needle: &str, candidates: &'a [String]) -> Option<&'a str>
 
 fn strip_pkg_and_collect_ident(raw: &str) -> Option<String> {
     let mut rest = raw.trim_start_matches('`').trim_start_matches('\'');
+    let span_end = rest
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '@' | '.' | '/' | ':')))
+        .unwrap_or(rest.len());
+    rest = &rest[..span_end];
     if let Some(after_at) = rest.strip_prefix('@') {
         if let Some(dot_pos) = after_at.find('.') {
             let pkg_part = &after_at[..dot_pos];
@@ -596,6 +670,11 @@ fn strip_pkg_and_collect_ident(raw: &str) -> Option<String> {
             {
                 rest = &after_at[dot_pos + 1..];
             }
+        }
+    }
+    if let Some((_, member)) = rest.rsplit_once("::") {
+        if !member.is_empty() {
+            rest = member;
         }
     }
     let token: String = rest
@@ -613,6 +692,7 @@ fn extract_suspect_token(msg: &str, known_symbols: &[String]) -> Option<String> 
     for fields_marker in [
         "There is no record definition with the fields: ",
         "with the fields: ",
+        "with the constructors: ",
     ] {
         if let Some(pos) = msg.find(fields_marker) {
             let rest = &msg[pos + fields_marker.len()..];
@@ -640,6 +720,10 @@ fn extract_suspect_token(msg: &str, known_symbols: &[String]) -> Option<String> 
         "Value ",
         "value ",
         "method ",
+        "has no constructor ",
+        "constructor ",
+        "Constructor ",
+        "variant ",
     ] {
         if let Some(pos) = msg.find(marker) {
             let rest = &msg[pos + marker.len()..];

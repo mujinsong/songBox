@@ -157,3 +157,33 @@ def test_anti_hallucination_and_collateral_damage(pool):
     assert ev_c.report["hard_gate_passed"] is False
     assert ev_c.report["goal_passed"] is True
     assert ev_c.report["no_collateral_damage"] is False
+
+
+def test_round11_msgpack_fixint_and_padded_json_no_bloat(tmp_path):
+    mp_pool = SandboxPool(
+        WASM_PATH,
+        cache_dir=tmp_path / "r11_mp",
+        num_workers=2,
+        codec="msgpack",
+    )
+    [e_mp] = mp_pool.create_envs(1, base_seed=111)
+    for scalar in ("123", "32", "48"):
+        res = mp_pool.step_transactional(e_mp, scalar)
+        assert res.status == 3 and "action_must_be_object" in res.response_json
+    for bad in ("{", " "):
+        res = mp_pool.step_transactional(e_mp, bad)
+        assert res.status == 3 and "invalid_json" in res.response_json
+
+    json_pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r11_json", num_workers=2)
+    padded_init = (" " * 15_000) + '{"scenario":"high_risk_aml"}' + (" " * 15_000)
+    [e_ws] = json_pool.create_envs(1, base_seed=112, init_config=padded_init)
+    padded_step = (
+        (" " * 15_000)
+        + '{"action":"issue_refund","args":{"account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000.0}}'
+        + (" " * 15_000)
+    )
+    r = json_pool.step_transactional(e_ws, padded_step)
+    assert r.status == 3 and "missing account_id, order_id, or amount_cents" in r.response_json
+    snap = json_pool.snapshot(e_ws)
+    logical, stored, _, is_cow = json_pool.snapshot_stats(snap)
+    assert logical == 128 * 1024 and is_cow is False and stored < 56 * 1024

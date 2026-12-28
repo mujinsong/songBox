@@ -637,4 +637,32 @@ def test_round10_autoreset_preserves_per_env_configs(tmp_path):
         assert info["final_observation"][0]["err"] == "COMPLIANCE_VIOLATION"
 
 
+def test_round11_rl_rejects_bare_dict_or_str_sequences(tmp_path):
+    import pytest
+
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r11_rl", num_workers=2)
+    runner = GRPOGroupRunner(pool)
+    with pytest.raises(TypeError, match="init_configs"):
+        runner.rollout_batch_groups(
+            {"scenario": "high_risk_aml"},  # type: ignore[arg-type]
+            2,
+            lambda _p, _b, _t, _o: None,
+        )
+    with pytest.raises(TypeError, match="init_configs"):
+        runner.rollout_batch_groups(
+            '{"scenario":"high_risk_aml"}',  # type: ignore[arg-type]
+            2,
+            lambda _p, _b, _t, _o: None,
+        )
+    with VectorSandboxEnv(pool, num_envs=1, base_seed=11, max_turns=4) as vec:
+        with pytest.raises(TypeError, match="configs"):
+            vec.reset(configs={"scenario": "high_risk_aml"})  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="seeds"):
+            vec.reset(seeds="123")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="actions"):
+            vec.step({"action": "lookup_customer", "args": {"user_id": "USR-1001"}})  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="actions"):
+            vec.step('{"action":"lookup_customer","args":{"user_id":"USR-1001"}}')  # type: ignore[arg-type]
+
+
 

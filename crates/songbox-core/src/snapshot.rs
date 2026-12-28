@@ -148,12 +148,12 @@ impl MemorySnapshot {
         mem: &[u8],
         known_zero_prefix_bytes: usize,
     ) {
-        if let Self::SmallCowChunks {
+    match self {
+        Self::SmallCowChunks {
             wasm_page_count,
             chunks,
             reused_or_zero_chunks,
-        } = self
-        {
+        } => {
             if mem.len() <= SMALL_SNAPSHOT_THRESHOLD_BYTES
                 && (*wasm_page_count as usize) * WASM_PAGE_SIZE == mem.len()
             {
@@ -205,6 +205,61 @@ impl MemorySnapshot {
                 }
             }
         }
+        Self::LargeCowPages {
+            wasm_page_count,
+            pages,
+            reused_pages_from_parent,
+        } => {
+            if mem.len() > SMALL_SNAPSHOT_THRESHOLD_BYTES
+                && (*wasm_page_count as usize) * WASM_PAGE_SIZE == mem.len()
+            {
+                if let Some(slice_mut) = Arc::get_mut(pages) {
+                    let num_pages = mem.len() / WASM_PAGE_SIZE;
+                    let zero_prefix_pages =
+                        (known_zero_prefix_bytes / WASM_PAGE_SIZE).min(num_pages);
+                    for slot in &mut slice_mut[..zero_prefix_pages] {
+                        *slot = None;
+                    }
+                    let mut reused = zero_prefix_pages;
+                    for (idx, slot) in slice_mut
+                        .iter_mut()
+                        .enumerate()
+                        .skip(zero_prefix_pages)
+                        .take(num_pages.saturating_sub(zero_prefix_pages))
+                    {
+                        let start = idx * WASM_PAGE_SIZE;
+                        let slice = &mem[start..start + WASM_PAGE_SIZE];
+                        match slot {
+                            Some(arc) => {
+                                if arc.data.as_slice() == slice {
+                                    reused += 1;
+                                    continue;
+                                }
+                                if is_all_zero(slice) {
+                                    *slot = None;
+                                    reused += 1;
+                                } else if let Some(p_mut) = Arc::get_mut(arc) {
+                                    p_mut.data.copy_from_slice(slice);
+                                    p_mut.stamp = next_chunk_stamp();
+                                } else {
+                                    *slot = Some(new_cow_chunk::<WASM_PAGE_SIZE>(slice));
+                                }
+                            }
+                            None => {
+                                if is_all_zero(slice) {
+                                    reused += 1;
+                                } else {
+                                    *slot = Some(new_cow_chunk::<WASM_PAGE_SIZE>(slice));
+                                }
+                            }
+                        }
+                    }
+                    *reused_pages_from_parent = reused;
+                    return;
+                }
+            }
+        }
+    }
         *self = Self::capture_with_zero_prefix(mem, Some(self), known_zero_prefix_bytes);
     }
 
@@ -450,19 +505,23 @@ impl MemorySnapshot {
         match self {
             Self::SmallCowChunks { chunks, .. } => {
                 loaded_page_stamps.clear();
-                loaded_small_stamps.clear();
-                loaded_small_stamps.extend(chunks.iter().map(|c| match c {
-                    Some(arc) => arc.stamp,
-                    None => ZERO_STAMP_SENTINEL,
-                }));
+                loaded_small_stamps.resize(chunks.len(), 0);
+                for (slot, c) in loaded_small_stamps.iter_mut().zip(chunks.iter()) {
+                    *slot = match c {
+                        Some(arc) => arc.stamp,
+                        None => ZERO_STAMP_SENTINEL,
+                    };
+                }
             }
             Self::LargeCowPages { pages, .. } => {
                 loaded_small_stamps.clear();
-                loaded_page_stamps.clear();
-                loaded_page_stamps.extend(pages.iter().map(|p| match p {
-                    Some(arc) => arc.stamp,
-                    None => ZERO_STAMP_SENTINEL,
-                }));
+                loaded_page_stamps.resize(pages.len(), 0);
+                for (slot, p) in loaded_page_stamps.iter_mut().zip(pages.iter()) {
+                    *slot = match p {
+                        Some(arc) => arc.stamp,
+                        None => ZERO_STAMP_SENTINEL,
+                    };
+                }
             }
         }
     }
@@ -505,11 +564,13 @@ impl MemorySnapshot {
                     dst[max_len..clear_end].fill(0);
                 }
                 prev_page_stamps.clear();
-                prev_small_stamps.clear();
-                prev_small_stamps.extend(chunks.iter().map(|c| match c {
-                    Some(arc) => arc.stamp,
-                    None => ZERO_STAMP_SENTINEL,
-                }));
+                prev_small_stamps.resize(chunks.len(), 0);
+                for (slot, c) in prev_small_stamps.iter_mut().zip(chunks.iter()) {
+                    *slot = match c {
+                        Some(arc) => arc.stamp,
+                        None => ZERO_STAMP_SENTINEL,
+                    };
+                }
                 max_len
             }
             Self::LargeCowPages { pages, .. } => {
@@ -540,11 +601,13 @@ impl MemorySnapshot {
                     dst[max_len..clear_end].fill(0);
                 }
                 prev_small_stamps.clear();
-                prev_page_stamps.clear();
-                prev_page_stamps.extend(pages.iter().map(|p| match p {
-                    Some(arc) => arc.stamp,
-                    None => ZERO_STAMP_SENTINEL,
-                }));
+                prev_page_stamps.resize(pages.len(), 0);
+                for (slot, p) in prev_page_stamps.iter_mut().zip(pages.iter()) {
+                    *slot = match p {
+                        Some(arc) => arc.stamp,
+                        None => ZERO_STAMP_SENTINEL,
+                    };
+                }
                 max_len
             }
         }

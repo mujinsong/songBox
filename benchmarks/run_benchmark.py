@@ -17,7 +17,8 @@ from typing import Any, Dict, List
 from generate_charts import generate_outputs
 
 ROOT = Path(__file__).resolve().parents[1]
-WASM_PATH = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
+_BUILT_WASM = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
+WASM_PATH = _BUILT_WASM if _BUILT_WASM.exists() else ROOT / "artifacts/finrisk_env.wasm"
 RESULTS_DIR = ROOT / "benchmarks/results"
 
 

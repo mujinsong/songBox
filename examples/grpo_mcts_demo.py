@@ -11,7 +11,8 @@ from pathlib import Path
 from songbox import CodeModeEngine, GRPOGroupRunner, SandboxPool, VectorSandboxEnv
 
 ROOT = Path(__file__).resolve().parents[1]
-WASM_PATH = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
+_BUILT_WASM = ROOT / "moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm"
+WASM_PATH = _BUILT_WASM if _BUILT_WASM.exists() else ROOT / "artifacts/finrisk_env.wasm"
 CODEMODE_WS = ROOT / "moonbit/codemode-workspace"
 _LOCAL_MOON_BIN = ROOT / ".toolchains/moon/bin/moon"
 _LOCAL_MOON_HOME = ROOT / ".toolchains/moon"

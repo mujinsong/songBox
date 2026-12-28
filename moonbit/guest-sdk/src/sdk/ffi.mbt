@@ -820,10 +820,39 @@ pub fn json_is_ws(c : Int32) -> Bool {
 ///|
 pub fn json_skip_ws_mem(pos : Int32, end : Int32) -> Int32 {
   let mut i = pos
+  while end - i >= 4 && mem_load32(i) == 0x20202020 {
+    i = i + 4
+  }
   while i < end && json_is_ws(mem_load8_u(i)) {
     i = i + 1
   }
   i
+}
+
+///|
+pub fn json_trim_ws_end_mem(start : Int32, end : Int32) -> Int32 {
+  let mut e = end
+  while e - start >= 4 && mem_load32(e - 4) == 0x20202020 {
+    e = e - 4
+  }
+  while e > start && json_is_ws(mem_load8_u(e - 1)) {
+    e = e - 1
+  }
+  e
+}
+
+///|
+pub fn read_utf8_json_trimmed(addr : Int32, len : Int32) -> String {
+  if len <= 0 {
+    return ""
+  }
+  let end = addr + len
+  let s = json_skip_ws_mem(addr, end)
+  let e = json_trim_ws_end_mem(s, end)
+  if e <= s {
+    return ""
+  }
+  read_utf8(s, e - s)
 }
 
 ///|
@@ -1265,8 +1294,8 @@ pub fn read_payload_utf8(addr : Int32, len : Int32) -> String {
     return ""
   }
   let b0 = mem_load8_u(addr)
-  if b0 < 0x80 && (len > 1 || (b0 >= 48 && b0 <= 57)) {
-    return read_utf8(addr, len)
+  if b0 < 0x80 && (len > 1 || b0 >= 0x20 || json_is_ws(b0)) {
+    return read_utf8_json_trimmed(addr, len)
   }
   let cur = Ref(addr)
   let end = addr + len
@@ -1275,6 +1304,6 @@ pub fn read_payload_utf8(addr : Int32, len : Int32) -> String {
   if msgpack_decode_to_buf(cur, end, buf, 0) && cur.val == end {
     @utf8.decode_lossy(buf.to_bytes()[:])
   } else {
-    read_utf8(addr, len)
+    read_utf8_json_trimmed(addr, len)
   }
 }

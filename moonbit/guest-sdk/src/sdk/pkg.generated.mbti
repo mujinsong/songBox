@@ -91,6 +91,8 @@ pub fn json_scan_quoted_end_mem(Int32, Int32) -> Int32
 
 pub fn json_skip_ws_mem(Int32, Int32) -> Int32
 
+pub fn json_trim_ws_end_mem(Int32, Int32) -> Int32
+
 pub fn mem_copy(Int32, Int32, Int32) -> Unit
 
 pub fn mem_copy_clamped(Int32, Int32, Int32, Int32) -> Int32
@@ -144,6 +146,8 @@ pub fn read_bytes_from_mem(Int32, Int32) -> Bytes
 pub fn read_payload_utf8(Int32, Int32) -> String
 
 pub fn read_utf8(Int32, Int32) -> String
+
+pub fn read_utf8_json_trimmed(Int32, Int32) -> String
 
 pub fn scan_json_utf8_escapes_mem(Int32, Int32) -> Int32
 

@@ -52,6 +52,9 @@ impl AbiCodec {
             Self::Msgpack => {
                 if let Ok(val) = serde_json::from_str::<StrictJson>(json_str) {
                     if let Ok(encoded) = rmp_serde::to_vec_named(&val) {
+                        if encoded.len() == 1 && encoded[0] < 0x80 {
+                            return std::borrow::Cow::Owned(vec![0xcc, encoded[0]]);
+                        }
                         return std::borrow::Cow::Owned(encoded);
                     }
                 }
@@ -66,7 +69,10 @@ impl AbiCodec {
             Self::Msgpack => {
                 // In MessagePack, bytes < 0x80 are strictly 1-byte positive fixints;
                 // no multi-byte MessagePack value starts with < 0x80.
-                if bytes.len() > 1 && bytes[0] < 0x80 {
+                if !bytes.is_empty()
+                    && bytes[0] < 0x80
+                    && (bytes.len() > 1 || bytes[0].is_ascii_digit())
+                {
                     if let Ok(s) = std::str::from_utf8(bytes) {
                         if serde_json::from_str::<serde_json::Value>(s).is_ok() {
                             return s.to_owned();

@@ -756,6 +756,60 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err := json.Unmarshal([]byte(unkRes.ResponseJSON), &parsedUnk); err != nil || fmtString(parsedUnk["err"]) != "PROTOCOL_ERROR" {
 		t.Fatalf("40KB unknown action error must be valid JSON PROTOCOL_ERROR: %v %s", err, unkRes.ResponseJSON[:min(len(unkRes.ResponseJSON), 200)])
 	}
+
+	// Round 11: MsgPack positive fixint collision fix ("123"/"32" vs "{"/" "), StepBatchSameAction on MsgPack, and 30KB whitespace trim.
+	mpPool11, err := NewPool(PoolConfig{
+		WasmPath:   wasmPath,
+		CacheDir:   t.TempDir(),
+		NumWorkers: 2,
+		Codec:      "msgpack",
+	})
+	if err != nil {
+		t.Fatalf("NewPool msgpack r11 failed: %v", err)
+	}
+	defer mpPool11.Close()
+	mpEnvs11, err := mpPool11.CreateEnvs(1, 111, "{}")
+	if err != nil {
+		t.Fatalf("mpPool11 CreateEnvs failed: %v", err)
+	}
+	for _, sc := range []string{"123", "32", "48"} {
+		r, err := mpPool11.StepTransactional(mpEnvs11[0], sc, 0)
+		if err != nil || r.Status != 3 || !strings.Contains(r.ResponseJSON, "action_must_be_object") {
+			t.Fatalf("expected action_must_be_object for msgpack scalar %s, got %+v err=%v", sc, r, err)
+		}
+	}
+	for _, bad := range []string{"{", " "} {
+		r, err := mpPool11.StepTransactional(mpEnvs11[0], bad, 0)
+		if err != nil || r.Status != 3 || !strings.Contains(r.ResponseJSON, "invalid_json") {
+			t.Fatalf("expected invalid_json for msgpack %q, got %+v err=%v", bad, r, err)
+		}
+	}
+	mpEnvs2, err := mpPool11.CreateEnvs(4, 120, "{}")
+	if err != nil {
+		t.Fatalf("mpPool11 CreateEnvs(4) failed: %v", err)
+	}
+	mpBC, err := mpPool11.StepBatchSameAction(mpEnvs2, `{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`, true, 0)
+	if err != nil || len(mpBC) != 4 || mpBC[0].Status != 0 || mpBC[3].Status != 0 {
+		t.Fatalf("mpPool11 StepBatchSameAction failed: %+v err=%v", mpBC, err)
+	}
+	paddedInit := strings.Repeat(" ", 15000) + `{"scenario":"high_risk_aml"}` + strings.Repeat(" ", 15000)
+	wsEnvs, err := bigPool.CreateEnvs(1, 112, paddedInit)
+	if err != nil || len(wsEnvs) != 1 {
+		t.Fatalf("CreateEnvs paddedInit failed: %v %v", wsEnvs, err)
+	}
+	paddedStep := strings.Repeat(" ", 15000) + `{"action":"issue_refund","args":{"account_id":"ACC-1001","order_id":"ORD-9001","amount_cents":68000.0}}` + strings.Repeat(" ", 15000)
+	wsRes, err := bigPool.StepTransactional(wsEnvs[0], paddedStep, 10_000_000)
+	if err != nil || wsRes.Status != 3 || !strings.Contains(wsRes.ResponseJSON, "missing account_id, order_id, or amount_cents") {
+		t.Fatalf("padded step failed: %+v err=%v", wsRes, err)
+	}
+	wsSnap, err := bigPool.Snapshot(wsEnvs[0])
+	if err != nil {
+		t.Fatalf("Snapshot wsEnvs failed: %v", err)
+	}
+	wsStats, err := bigPool.SnapshotStats(wsSnap)
+	if err != nil || wsStats.LogicalBytes != 128*1024 || wsStats.IsCowTier || wsStats.StoredBytes >= 56*1024 {
+		t.Fatalf("expected 128KB non-CoW snapshot after 30KB padded JSON, got %+v err=%v", wsStats, err)
+	}
 }
 
 func fmtString(v any) string {

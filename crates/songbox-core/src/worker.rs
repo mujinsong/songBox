@@ -1044,6 +1044,7 @@ impl HotWorker {
                     return self.exec_with_payload(
                         CallKind::Init,
                         config_json,
+                        None,
                         fuel_budget,
                         epoch_deadline_ticks,
                         true,
@@ -1056,6 +1057,7 @@ impl HotWorker {
         self.exec_with_payload(
             CallKind::Init,
             config_json,
+            None,
             fuel_budget,
             epoch_deadline_ticks,
             true,
@@ -1068,10 +1070,21 @@ impl HotWorker {
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
     ) -> Result<WorkerExecResult> {
+        self.call_step_with_encoded(action_json, None, fuel_budget, epoch_deadline_ticks)
+    }
+
+    pub fn call_step_with_encoded(
+        &mut self,
+        action_json: &str,
+        pre_encoded: Option<&[u8]>,
+        fuel_budget: u64,
+        epoch_deadline_ticks: u64,
+    ) -> Result<WorkerExecResult> {
         self.store.data_mut().host_ctx.advance_clock();
         self.exec_with_payload(
             CallKind::Step,
             action_json,
+            pre_encoded,
             fuel_budget,
             epoch_deadline_ticks,
             true,
@@ -1090,6 +1103,7 @@ impl HotWorker {
         let res = self.exec_with_payload(
             CallKind::Verify,
             "",
+            None,
             fuel_budget,
             epoch_deadline_ticks,
             false,
@@ -1127,6 +1141,7 @@ impl HotWorker {
         let res = self.exec_with_payload(
             CallKind::Verify,
             "",
+            None,
             fuel_budget,
             epoch_deadline_ticks,
             false,
@@ -1158,11 +1173,15 @@ impl HotWorker {
         &mut self,
         kind: CallKind,
         payload_json: &str,
+        pre_encoded: Option<&[u8]>,
         fuel_budget: u64,
         epoch_deadline_ticks: u64,
         commit_outbox_on_ok: bool,
     ) -> Result<WorkerExecResult> {
-        let encoded = self.codec.encode_json_str(payload_json);
+        let encoded = match pre_encoded {
+            Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+            None => self.codec.encode_json_str(payload_json),
+        };
         if encoded.len() > i32::MAX as usize || encoded.len() > self.max_memory_bytes {
             if commit_outbox_on_ok {
                 self.store.data_mut().host_ctx.rollback_uncommitted_outbox();

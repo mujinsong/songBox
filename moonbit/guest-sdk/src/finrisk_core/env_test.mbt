@@ -1456,3 +1456,65 @@ test "r10_escalate_large_reason_overflow_staging" {
   assert_eq(mp_float.length(), 81)
   assert_eq(out_buf.length(), 32768)
 }
+
+///|
+test "round11_trimmed_json_whitespace_and_msgpack_uint8_fixint" {
+  // SWAR 4-byte space trimming on linear-memory JSON helpers
+  let padded : FixedArray[Byte] = [
+    b' ', b' ', b' ', b' ', b'\t', b'5', b'\n', b' ', b' ', b' ', b' ',
+  ]
+  let p_ptr = @sdk.fixed_bytes_ptr(padded)
+  let p_end = p_ptr + padded.length()
+  let s = @sdk.json_skip_ws_mem(p_ptr, p_end)
+  let e = @sdk.json_trim_ws_end_mem(s, p_end)
+  assert_eq(e - s, 1)
+  assert_eq(@sdk.read_utf8_json_trimmed(p_ptr, padded.length()), "5")
+  assert_eq(@sdk.read_payload_utf8(p_ptr, padded.length()), "5")
+
+  // MessagePack uint8 encoding avoids fixint collisions with '{' (0x7b) and ' ' (0x20)
+  let mp_123 : FixedArray[Byte] = [b'\xcc', b'\x7b']
+  let mp_32 : FixedArray[Byte] = [b'\xcc', b'\x20']
+  let raw_brace : FixedArray[Byte] = [b'{']
+  let raw_fixint : FixedArray[Byte] = [b'\x05']
+  assert_eq(@sdk.read_payload_utf8(@sdk.fixed_bytes_ptr(mp_123), 2), "123")
+  assert_eq(@sdk.read_payload_utf8(@sdk.fixed_bytes_ptr(mp_32), 2), "32")
+  assert_eq(@sdk.read_payload_utf8(@sdk.fixed_bytes_ptr(raw_brace), 1), "{")
+  assert_eq(@sdk.read_payload_utf8(@sdk.fixed_bytes_ptr(raw_fixint), 1), "5")
+
+  // Whitespace-padded JSON actions (both fast-path and fallback float rejection)
+  let act_ok = "        {\"action\":\"lookup_customer\",\"args\":{\"user_id\":\"USR-1001\"}}        "
+  let act_ok_b = @utf8.encode(act_ok)
+  let act_ok_arr = FixedArray::make(act_ok_b.length(), b'\x00')
+  for i = 0; i < act_ok_b.length(); i = i + 1 {
+    act_ok_arr[i] = act_ok_b[i]
+  }
+  match
+    @finrisk_core.parse_action_mem(
+      @sdk.fixed_bytes_ptr(act_ok_arr),
+      act_ok_arr.length(),
+    ) {
+    Ok(LookupCustomer(user_id="USR-1001")) => ()
+    _ => fail("expected padded lookup_customer to parse")
+  }
+  let act_bad_float = "        {\"action\":\"issue_refund\",\"args\":{\"account_id\":\"ACC-1001\",\"order_id\":\"ORD-9001\",\"amount_cents\":68000.0}}        "
+  let act_bad_b = @utf8.encode(act_bad_float)
+  let act_bad_arr = FixedArray::make(act_bad_b.length(), b'\x00')
+  for i = 0; i < act_bad_b.length(); i = i + 1 {
+    act_bad_arr[i] = act_bad_b[i]
+  }
+  match
+    @finrisk_core.parse_action_mem(
+      @sdk.fixed_bytes_ptr(act_bad_arr),
+      act_bad_arr.length(),
+    ) {
+    Ok(_) => fail("expected padded float amount_cents to be rejected")
+    Err(_) => ()
+  }
+  assert_eq(padded.length(), 11)
+  assert_eq(mp_123.length(), 2)
+  assert_eq(mp_32.length(), 2)
+  assert_eq(raw_brace.length(), 1)
+  assert_eq(raw_fixint.length(), 1)
+  assert_eq(act_ok_arr.length(), act_ok_b.length())
+  assert_eq(act_bad_arr.length(), act_bad_b.length())
+}

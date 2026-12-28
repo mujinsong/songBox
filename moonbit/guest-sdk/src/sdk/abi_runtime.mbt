@@ -68,12 +68,7 @@ pub fn commit_mmio_output(
     Some((ptr, len)) => {
       staged_overflow_slice.val = None
       clear_overflow_out_pin()
-      let mut p = OUT_BUF_BASE
-      let end = OUT_BUF_BASE + OUT_BUF_CAP
-      while p < end {
-        mem_store32(p, 0)
-        p = p + 4
-      }
+      mem_fill(OUT_BUF_BASE, 0, OUT_BUF_CAP)
       mem_store32(HDR_MAGIC, MMIO_MAGIC)
       mem_store32(HDR_VERSION, MMIO_VERSION)
       mem_store32(HDR_OUT_PTR, ptr)
@@ -199,12 +194,7 @@ pub fn commit_overflow_bytes(
   bytes : Bytes,
   prune_branch? : Bool = false,
 ) -> Int32 {
-  let mut p = OUT_BUF_BASE
-  let end = OUT_BUF_BASE + OUT_BUF_CAP
-  while p < end {
-    mem_store32(p, 0)
-    p = p + 4
-  }
+  mem_fill(OUT_BUF_BASE, 0, OUT_BUF_CAP)
   let prev = overflow_out_pin.val
   if prev.length() > 0 && bytes_raw_ptr(prev) != bytes_raw_ptr(bytes) {
     clear_overflow_out_pin()

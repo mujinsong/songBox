@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .pool import EvalOutcome, SandboxPool, StepOutcome
+from .pool import EvalOutcome, SandboxPool, StepOutcome, _ensure_seq
 
 PolicyAction = Optional[str | Dict[str, Any]]
 GroupPolicyFn = Callable[[int, int, Optional[StepOutcome]], PolicyAction]
@@ -199,6 +199,7 @@ class GRPOGroupRunner:
     ) -> List[GRPOGroupResult]:
         """Step B prompts x G branches in one mega-batch `step_batch` per turn and evaluate
         all surviving branches in one `evaluate_batch` call."""
+        _ensure_seq(init_configs, "init_configs")
         num_prompts = len(init_configs)
         if num_prompts == 0 or group_size <= 0:
             raise ValueError("init_configs must be non-empty and group_size must be positive")
@@ -439,6 +440,10 @@ class VectorSandboxEnv:
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         if self._closed:
             raise RuntimeError("VectorSandboxEnv is closed")
+        if seeds is not None:
+            _ensure_seq(seeds, "seeds")
+        if configs is not None:
+            _ensure_seq(configs, "configs")
         seed_list = (
             list(seeds)
             if seeds is not None
@@ -474,6 +479,7 @@ class VectorSandboxEnv:
     ) -> Tuple[List[Dict[str, Any]], List[float], List[bool], List[bool], Dict[str, Any]]:
         if self._closed:
             raise RuntimeError("VectorSandboxEnv is closed")
+        _ensure_seq(actions, "actions")
         if len(actions) != self.num_envs:
             raise ValueError(
                 f"expected {self.num_envs} actions, got {len(actions)}"

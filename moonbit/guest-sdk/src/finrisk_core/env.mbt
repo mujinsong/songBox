@@ -2578,11 +2578,9 @@ fn finalize_out_after_scratch(
   scratch_len : Int32,
 ) -> Int32 {
   let resp_len = resp_end - out_base
-  let mut k = resp_end
   let scratch_end = out_base + scratch_len
-  while k < scratch_end {
-    @sdk.mem_store8(k, 0)
-    k = k + 1
+  if scratch_end > resp_end {
+    @sdk.mem_fill(resp_end, 0, scratch_end - resp_end)
   }
   resp_len
 }
@@ -2638,7 +2636,7 @@ fn find_order_idx_mem(
 /// falling back to `parse_action` for Unicode, escapes, floats, nested objects, or malformed JSON.
 pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String] {
   if len <= 0 {
-    return parse_action(@sdk.read_utf8(ptr, len))
+    return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
   }
   let end = ptr + len
   let mut i = @sdk.json_skip_ws_mem(ptr, end)
@@ -2647,7 +2645,7 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
   }
   i = @sdk.json_skip_ws_mem(i + 1, end)
   if i >= end || @sdk.mem_load8_u(i) == 125 {
-    return parse_action(@sdk.read_utf8(ptr, len))
+    return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
   }
   let mut act_s = -1
   let mut act_e = -1
@@ -2686,11 +2684,11 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
 
   while i < end {
     if top_count >= 8 {
-      return parse_action(@sdk.read_utf8(ptr, len))
+      return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
     }
     let k_close = @sdk.json_scan_quoted_end_mem(i, end)
     if k_close < 0 {
-      return parse_action(@sdk.read_utf8(ptr, len))
+      return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
     }
     let ks = i + 1
     let klen = k_close - ks
@@ -2703,21 +2701,21 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
     } else {
       unk_top_count = unk_top_count + 1
       if unk_top_count >= 2 {
-        return parse_action(@sdk.read_utf8(ptr, len))
+        return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
       }
     }
     i = @sdk.json_skip_ws_mem(k_close + 1, end)
     if i >= end || @sdk.mem_load8_u(i) != 58 {
-      return parse_action(@sdk.read_utf8(ptr, len))
+      return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
     }
     i = @sdk.json_skip_ws_mem(i + 1, end)
     if i >= end {
-      return parse_action(@sdk.read_utf8(ptr, len))
+      return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
     }
     let c = @sdk.mem_load8_u(i)
     if kbit == 1 {
       if args_mode != 0 {
-        return parse_action(@sdk.read_utf8(ptr, len))
+        return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
       }
       // Clear any top-level fields captured before seeing `args`.
       uid_s = -1
@@ -2748,11 +2746,11 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
           let mut closed = false
           while j < end {
             if acount >= 8 {
-              return parse_action(@sdk.read_utf8(ptr, len))
+              return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
             }
             let ak_close = @sdk.json_scan_quoted_end_mem(j, end)
             if ak_close < 0 {
-              return parse_action(@sdk.read_utf8(ptr, len))
+              return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
             }
             let aks = j + 1
             let aklen = ak_close - aks
@@ -2765,16 +2763,16 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
             } else {
               unk_arg_count = unk_arg_count + 1
               if unk_arg_count >= 2 {
-                return parse_action(@sdk.read_utf8(ptr, len))
+                return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
               }
             }
             j = @sdk.json_skip_ws_mem(ak_close + 1, end)
             if j >= end || @sdk.mem_load8_u(j) != 58 {
-              return parse_action(@sdk.read_utf8(ptr, len))
+              return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
             }
             j = @sdk.json_skip_ws_mem(j + 1, end)
             if j >= end {
-              return parse_action(@sdk.read_utf8(ptr, len))
+              return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
             }
             let ac = @sdk.mem_load8_u(j)
             let mut vtag = 0
@@ -2785,7 +2783,7 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
             if ac == 34 {
               let v_close = @sdk.json_scan_quoted_end_mem(j, end)
               if v_close < 0 {
-                return parse_action(@sdk.read_utf8(ptr, len))
+                return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
               }
               vtag = 1
               vs = j + 1
@@ -2805,13 +2803,13 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
             } else if ac == 45 || (ac >= 48 && ac <= 57) {
               let n_end = @sdk.json_scan_i64_end_mem(j, end)
               if n_end < 0 {
-                return parse_action(@sdk.read_utf8(ptr, len))
+                return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
               }
               vtag = 2
               vnum = @sdk.json_decode_i64_mem(j, n_end)
               j = n_end
             } else {
-              return parse_action(@sdk.read_utf8(ptr, len))
+              return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
             }
             match akbit {
               4 => {
@@ -2877,15 +2875,15 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
               closed = true
               break
             } else {
-              return parse_action(@sdk.read_utf8(ptr, len))
+              return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
             }
           }
           if !closed {
-            return parse_action(@sdk.read_utf8(ptr, len))
+            return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
           }
         }
       } else {
-        return parse_action(@sdk.read_utf8(ptr, len))
+        return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
       }
     } else {
       let mut vtag = 0
@@ -2896,7 +2894,7 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
       if c == 34 {
         let v_close = @sdk.json_scan_quoted_end_mem(i, end)
         if v_close < 0 {
-          return parse_action(@sdk.read_utf8(ptr, len))
+          return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
         }
         vtag = 1
         vs = i + 1
@@ -2916,13 +2914,13 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
       } else if c == 45 || (c >= 48 && c <= 57) {
         let n_end = @sdk.json_scan_i64_end_mem(i, end)
         if n_end < 0 {
-          return parse_action(@sdk.read_utf8(ptr, len))
+          return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
         }
         vtag = 2
         vnum = @sdk.json_decode_i64_mem(i, n_end)
         i = n_end
       } else {
-        return parse_action(@sdk.read_utf8(ptr, len))
+        return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
       }
       if kbit == 2 {
         act_s = if vtag == 1 { vs } else { -1 }
@@ -2994,11 +2992,11 @@ pub fn parse_action_mem(ptr : Int32, len : Int32) -> Result[AgentAction, String]
       top_closed = true
       break
     } else {
-      return parse_action(@sdk.read_utf8(ptr, len))
+      return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
     }
   }
   if !top_closed || i != end {
-    return parse_action(@sdk.read_utf8(ptr, len))
+    return parse_action(@sdk.read_utf8_json_trimmed(ptr, len))
   }
   if act_s < 0 {
     return Err("missing_action_field")
@@ -3236,7 +3234,7 @@ pub fn EnvState::exec_step_mem(
   effects : HostEffects,
 ) -> (Int32, Int32, Bool) {
   if in_len <= 0 {
-    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+    return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
       Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
       Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
     }
@@ -3251,7 +3249,7 @@ pub fn EnvState::exec_step_mem(
   }
   i = @sdk.json_skip_ws_mem(i + 1, end)
   if i >= end || @sdk.mem_load8_u(i) == 125 {
-    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+    return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
       Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
       Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
     }
@@ -3293,7 +3291,7 @@ pub fn EnvState::exec_step_mem(
 
   while i < end {
     if top_count >= 8 {
-      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
         Ok(a) =>
           self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
         Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3301,7 +3299,7 @@ pub fn EnvState::exec_step_mem(
     }
     let k_close = @sdk.json_scan_quoted_end_mem(i, end)
     if k_close < 0 {
-      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
         Ok(a) =>
           self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
         Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3318,7 +3316,7 @@ pub fn EnvState::exec_step_mem(
     } else {
       unk_top_count = unk_top_count + 1
       if unk_top_count >= 2 {
-        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
           Ok(a) =>
             self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
           Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3327,7 +3325,7 @@ pub fn EnvState::exec_step_mem(
     }
     i = @sdk.json_skip_ws_mem(k_close + 1, end)
     if i >= end || @sdk.mem_load8_u(i) != 58 {
-      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
         Ok(a) =>
           self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
         Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3335,7 +3333,7 @@ pub fn EnvState::exec_step_mem(
     }
     i = @sdk.json_skip_ws_mem(i + 1, end)
     if i >= end {
-      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
         Ok(a) =>
           self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
         Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3344,7 +3342,7 @@ pub fn EnvState::exec_step_mem(
     let c = @sdk.mem_load8_u(i)
     if kbit == 1 {
       if args_mode != 0 {
-        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
           Ok(a) =>
             self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
           Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3378,7 +3376,7 @@ pub fn EnvState::exec_step_mem(
           let mut closed = false
           while j < end {
             if acount >= 8 {
-              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                 Ok(a) =>
                   self.step_to_mem(
                     out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3388,7 +3386,7 @@ pub fn EnvState::exec_step_mem(
             }
             let ak_close = @sdk.json_scan_quoted_end_mem(j, end)
             if ak_close < 0 {
-              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                 Ok(a) =>
                   self.step_to_mem(
                     out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3407,7 +3405,7 @@ pub fn EnvState::exec_step_mem(
             } else {
               unk_arg_count = unk_arg_count + 1
               if unk_arg_count >= 2 {
-                return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                   Ok(a) =>
                     self.step_to_mem(
                       out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3418,7 +3416,7 @@ pub fn EnvState::exec_step_mem(
             }
             j = @sdk.json_skip_ws_mem(ak_close + 1, end)
             if j >= end || @sdk.mem_load8_u(j) != 58 {
-              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                 Ok(a) =>
                   self.step_to_mem(
                     out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3428,7 +3426,7 @@ pub fn EnvState::exec_step_mem(
             }
             j = @sdk.json_skip_ws_mem(j + 1, end)
             if j >= end {
-              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                 Ok(a) =>
                   self.step_to_mem(
                     out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3445,7 +3443,7 @@ pub fn EnvState::exec_step_mem(
             if ac == 34 {
               let v_close = @sdk.json_scan_quoted_end_mem(j, end)
               if v_close < 0 {
-                return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                   Ok(a) =>
                     self.step_to_mem(
                       out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3471,7 +3469,7 @@ pub fn EnvState::exec_step_mem(
             } else if ac == 45 || (ac >= 48 && ac <= 57) {
               let n_end = @sdk.json_scan_i64_end_mem(j, end)
               if n_end < 0 {
-                return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+                return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                   Ok(a) =>
                     self.step_to_mem(
                       out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3483,7 +3481,7 @@ pub fn EnvState::exec_step_mem(
               vnum = @sdk.json_decode_i64_mem(j, n_end)
               j = n_end
             } else {
-              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                 Ok(a) =>
                   self.step_to_mem(
                     out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3555,7 +3553,7 @@ pub fn EnvState::exec_step_mem(
               closed = true
               break
             } else {
-              return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+              return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
                 Ok(a) =>
                   self.step_to_mem(
                     out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3565,7 +3563,7 @@ pub fn EnvState::exec_step_mem(
             }
           }
           if !closed {
-            return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+            return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
               Ok(a) =>
                 self.step_to_mem(
                   out_base, out_cap, a, now_ms, rand_u64, effects,
@@ -3575,7 +3573,7 @@ pub fn EnvState::exec_step_mem(
           }
         }
       } else {
-        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
           Ok(a) =>
             self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
           Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3590,7 +3588,7 @@ pub fn EnvState::exec_step_mem(
       if c == 34 {
         let v_close = @sdk.json_scan_quoted_end_mem(i, end)
         if v_close < 0 {
-          return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+          return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
             Ok(a) =>
               self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
             Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3614,7 +3612,7 @@ pub fn EnvState::exec_step_mem(
       } else if c == 45 || (c >= 48 && c <= 57) {
         let n_end = @sdk.json_scan_i64_end_mem(i, end)
         if n_end < 0 {
-          return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+          return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
             Ok(a) =>
               self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
             Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3624,7 +3622,7 @@ pub fn EnvState::exec_step_mem(
         vnum = @sdk.json_decode_i64_mem(i, n_end)
         i = n_end
       } else {
-        return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+        return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
           Ok(a) =>
             self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
           Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3700,7 +3698,7 @@ pub fn EnvState::exec_step_mem(
       top_closed = true
       break
     } else {
-      return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+      return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
         Ok(a) =>
           self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
         Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
@@ -3708,7 +3706,7 @@ pub fn EnvState::exec_step_mem(
     }
   }
   if !top_closed || i != end {
-    return match parse_action(@sdk.read_utf8(in_ptr, in_len)) {
+    return match parse_action(@sdk.read_utf8_json_trimmed(in_ptr, in_len)) {
       Ok(a) => self.step_to_mem(out_base, out_cap, a, now_ms, rand_u64, effects)
       Err(msg) => write_protocol_err_mem(out_base, out_cap, msg)
     }
@@ -4502,7 +4500,7 @@ fn is_valid_json_mem(ptr : Int32, len : Int32) -> Bool {
   if is_valid_flat_ascii_json_obj_mem(ptr, len) {
     return true
   }
-  ignore(@json.parse(@sdk.read_utf8(ptr, len), reject_duplicate_keys=true)) catch {
+  ignore(@json.parse(@sdk.read_utf8_json_trimmed(ptr, len), reject_duplicate_keys=true)) catch {
     _ => return false
   }
   true
