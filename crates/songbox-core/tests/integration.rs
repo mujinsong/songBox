@@ -3122,3 +3122,210 @@ tools:
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round16_atif_unwrapped_args_yaml_flush_seq_http_stub_json_clock_memfs_and_atomic_io() {
+    use songbox_core::{
+        build_env_wasm_from_str, parse_tool_call_name_and_args, parse_yaml_or_json,
+        AtifExportOptions, BuildEnvOptions, SkillPackage,
+    };
+
+    // 1. ATIF parse_tool_call_name_and_args unwraps single nested `args` / `arguments` while preserving flat payloads.
+    let (n1, a1) = parse_tool_call_name_and_args(r#"{"action":"lookup","args":{"id":"1"}}"#);
+    assert_eq!(n1, "lookup");
+    assert_eq!(a1, serde_json::json!({"id": "1"}));
+    let (n2, a2) = parse_tool_call_name_and_args(r#"{"action":"noop","args":null}"#);
+    assert_eq!(n2, "noop");
+    assert_eq!(a2, serde_json::json!({}));
+    let (n3, a3) = parse_tool_call_name_and_args(r#"{"action":"flat","id":"1","count":2}"#);
+    assert_eq!(n3, "flat");
+    assert_eq!(a3, serde_json::json!({"id": "1", "count": 2}));
+    let (n4, a4) = parse_tool_call_name_and_args(r#"{"action":"call","arguments":{"k":"v"}}"#);
+    assert_eq!(n4, "call");
+    assert_eq!(a4, serde_json::json!({"k": "v"}));
+
+    // 2. SKILL.md frontmatter strips inline `#` comments & handles single-quoted backslashes cleanly.
+    let commented_md = "---\nname: \"demo\" # env name\nversion: '1.2.3' # semver\ndescription: 'win\\path' # raw backslash\ncapabilities: [clock, outbox] # inline flow\n---\n## Tools\n- `ping`: `{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\"}},\"required\":[]}` — Ping\n";
+    let pkg = SkillPackage::parse_skill_md(commented_md).expect("parse commented SKILL.md");
+    assert_eq!(pkg.name, "demo");
+    assert_eq!(pkg.version, "1.2.3");
+    assert_eq!(pkg.description, "win\\path");
+    assert_eq!(pkg.capabilities, vec!["clock", "outbox"]);
+
+    let commented_list_md = "---\nname: demo2\ncapabilities:\n  - clock # virtual clock\n  - memfs # in-memory fs\n---\n## Tools\n- `ping`: `{}` — Ping\n";
+    let pkg2 = SkillPackage::parse_skill_md(commented_list_md).expect("parse list comment SKILL.md");
+    assert_eq!(pkg2.capabilities, vec!["clock", "memfs"]);
+
+    // 3. YAML parser supports flush block sequences inside compact sequence items + `|+` keep chomping.
+    let flush_yaml = "description: |+\n  line1\n  line2\n\nnext: ok\ntools:\n- name: t1\n  params:\n  - name: p1\n    type: str\n  - name: p2\n    type: int\n";
+    let fy = parse_yaml_or_json(flush_yaml).expect("parse flush yaml");
+    assert_eq!(fy["description"], "line1\nline2\n\n");
+    assert_eq!(fy["next"], "ok");
+    assert_eq!(fy["tools"][0]["params"].as_array().unwrap().len(), 2);
+    assert_eq!(fy["tools"][0]["params"][1]["name"], "p2");
+
+    // 4. Declarative EnvSpec covering:
+    //    - literal "https://self.portal.local" & $clock_ms in init_response (no `self.` corruption!)
+    //    - http_stub response_key embedding structured JSON object & falling back cleanly on raw text
+    //    - memfs_write + $memfs.<path> read operand in tool response & scenario goals
+    //    - $clock_ms comparison in scenario goals
+    let r16_spec = r#"
+name: r16-env
+capabilities: [clock, memfs, http_stub, outbox]
+state:
+  - { name: booted_at, type: int, default: 0 }
+  - { name: last_note, type: str, default: "" }
+scenarios:
+  - name: default
+    init_response:
+      portal: "https://self.portal.local"
+      boot_clock_ms: $clock_ms
+    goals:
+      - name: audit_written
+        left: $memfs./audit/status.txt
+        op: eq
+        right: "approved"
+      - name: clock_positive
+        left: $clock_ms
+        op: gt
+        right: 0
+tools:
+  - name: record_quote
+    params:
+      - { name: pair, type: str, required: true }
+      - { name: status, type: str, required: true }
+    host_effects:
+      - kind: http_stub
+        endpoint: /fx/quote
+        query:
+          pair: $arg.pair
+        response_key: fx
+      - kind: memfs_write
+        path: /audit/status.txt
+        content: $arg.status
+    mutations:
+      - { target: $state.booted_at, op: set, value: $clock_ms }
+      - { target: $state.last_note, op: set, value: $arg.status }
+    response:
+      pair: $arg.pair
+  - name: read_audit
+    response:
+      audit: $memfs./audit/status.txt
+      clock_ms: $clock_ms
+"#;
+
+    let cache_dir = temp_cache_dir("round16");
+    let out_wasm = cache_dir.join("r16.wasm");
+    let skill_dir = cache_dir.join("r16_skill");
+    let mut opts = BuildEnvOptions::new(&out_wasm);
+    opts.cache_dir = Some(cache_dir.join("bcache"));
+    opts.skill_dir = Some(skill_dir.clone());
+    let art = build_env_wasm_from_str(r16_spec, &opts).expect("build r16 env");
+    assert!(!art.cache_hit);
+
+    // Symlink refusal on output_wasm_path.
+    #[cfg(unix)]
+    {
+        let target_file = cache_dir.join("real_target.wasm");
+        std::fs::write(&target_file, b"sentinel").unwrap();
+        let sym_out = cache_dir.join("symlink_out.wasm");
+        std::os::unix::fs::symlink(&target_file, &sym_out).unwrap();
+        let mut sym_opts = BuildEnvOptions::new(&sym_out);
+        sym_opts.cache_dir = Some(cache_dir.join("bcache"));
+        let sym_err = build_env_wasm_from_str(r16_spec, &sym_opts)
+            .err()
+            .expect("must refuse symlinked output_wasm_path");
+        assert!(sym_err.to_string().contains("symlink"), "unexpected: {sym_err}");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"sentinel");
+    }
+
+    let mut cfg = PoolConfig::new(&out_wasm)
+        .with_skill_dir(&skill_dir)
+        .expect("with_skill_dir");
+    cfg.cache_dir = cache_dir.join("pcache");
+    cfg.num_workers = 4;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    assert!(pool.artifact_info().can_fast_reset);
+
+    // Register one structured JSON stub (with >2^53 int) and one plain non-JSON stub.
+    pool.register_http_stub(
+        "/fx/quote",
+        r#"{"pair":"USD/CNY"}"#,
+        r#"{"rate":725,"big":9007199254740993}"#,
+    );
+    pool.register_http_stub("/fx/quote", r#"{"pair":"RAW"}"#, "raw-fallback");
+
+    let eids = pool.create_envs(40, 1000, "{}").unwrap();
+    let eid = eids[0];
+    let init_res = pool.reset_batch(&[eid], &[1000], &["{}".to_string()]).unwrap();
+    let init_json: serde_json::Value = serde_json::from_str(&init_res[0].response_json).unwrap();
+    assert_eq!(init_json["portal"], "https://self.portal.local");
+    assert!(init_json["boot_clock_ms"].as_i64().unwrap() > 0);
+
+    let s_json = pool
+        .step_transactional(
+            eid,
+            r#"{"action":"record_quote","args":{"pair":"USD/CNY","status":"approved"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s_json.status, 0, "resp={}", s_json.response_json);
+    let r_json: serde_json::Value = serde_json::from_str(&s_json.response_json).unwrap();
+    assert_eq!(r_json["fx"]["rate"], 725);
+    assert_eq!(r_json["fx"]["big"], 9007199254740993i64);
+
+    let s_raw = pool
+        .step_transactional(
+            eid,
+            r#"{"action":"record_quote","args":{"pair":"RAW","status":"approved"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(s_raw.status, 0, "resp={}", s_raw.response_json);
+    let r_raw: serde_json::Value = serde_json::from_str(&s_raw.response_json).unwrap();
+    assert_eq!(r_raw["fx"], "raw-fallback");
+
+    let s_read = pool
+        .step_transactional(eid, r#"{"action":"read_audit","args":{}}"#, None, None)
+        .unwrap();
+    assert_eq!(s_read.status, 0);
+    let r_read: serde_json::Value = serde_json::from_str(&s_read.response_json).unwrap();
+    assert_eq!(r_read["audit"], "approved");
+    assert!(r_read["clock_ms"].as_i64().unwrap() > 0);
+
+    let ev = pool.evaluate(eid).unwrap();
+    assert!(ev.hard_gate_passed, "report: {}", ev.report_json);
+    assert_eq!(ev.score, 1.0);
+
+    // ATIF tool_calls[0].arguments is unwrapped!
+    let atif_opts = AtifExportOptions::default();
+    let atif_val: serde_json::Value =
+        serde_json::from_str(&pool.export_atif_json(eid, &atif_opts).unwrap()).unwrap();
+    assert_strict_atif_v1_6(&atif_val);
+    assert_eq!(
+        atif_val["steps"][1]["tool_calls"][0]["arguments"],
+        serde_json::json!({"pair": "USD/CNY", "status": "approved"})
+    );
+
+    // Parallel chunked export_atif_jsonl across 40 envs preserves deterministic session order.
+    let jsonl_path = cache_dir.join("r16_parallel.atif.jsonl");
+    assert_eq!(
+        pool.export_atif_jsonl(&eids, &jsonl_path, &atif_opts).unwrap(),
+        40
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&jsonl_path)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 40);
+    for (idx, line) in lines.iter().enumerate() {
+        let doc: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_strict_atif_v1_6(&doc);
+        assert_eq!(doc["session_id"], format!("songbox-env-{}", eids[idx]));
+    }
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

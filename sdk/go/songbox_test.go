@@ -873,6 +873,24 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if atifDoc.Steps[2].ToolCalls[0].FunctionName != "verify_kyc" {
 		t.Fatalf("unexpected ATIF step 3 tool call: %+v", atifDoc.Steps[2].ToolCalls)
 	}
+	// Round 16: verify nested `args` are unwrapped cleanly into ToolCall.Arguments.
+	if atifDoc.Steps[2].ToolCalls[0].Arguments["user_id"] != "USR-1001" {
+		t.Fatalf("expected unwrapped user_id=USR-1001, got %+v", atifDoc.Steps[2].ToolCalls[0].Arguments)
+	}
+	// Round 16: ExportATIFBatch & SaveATIF Go parity.
+	atifBatch, err := bigPool.ExportATIFBatch([]uint64{atifEnvIDs[0], atifFork}, &AtifExportOptions{AgentName: "go-batch"})
+	if err != nil || len(atifBatch) != 2 || atifBatch[0].Agent.Name != "go-batch" || atifBatch[1].Agent.Name != "go-batch" {
+		t.Fatalf("ExportATIFBatch failed: len=%d err=%v", len(atifBatch), err)
+	}
+	atifSingleFile := filepath.Join(t.TempDir(), "single.atif.json")
+	savedSteps, err := bigPool.SaveATIF(atifFork, atifSingleFile, &AtifExportOptions{AgentName: "go-save"})
+	if err != nil || savedSteps != 3 {
+		t.Fatalf("SaveATIF failed: steps=%d err=%v", savedSteps, err)
+	}
+	savedBytes, err := os.ReadFile(atifSingleFile)
+	if err != nil || !strings.Contains(string(savedBytes), `"go-save"`) {
+		t.Fatalf("unexpected SaveATIF file output: err=%v len=%d", err, len(savedBytes))
+	}
 	if atifDoc.FinalMetrics == nil || atifDoc.FinalMetrics.Extra == nil || atifDoc.FinalMetrics.Extra["eval_score"] == nil {
 		t.Fatalf("expected eval_score in ATIF final_metrics.extra, got %+v", atifDoc.FinalMetrics)
 	}

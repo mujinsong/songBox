@@ -786,6 +786,67 @@ func (p *Pool) ExportATIF(envID uint64, opts *AtifExportOptions) (AtifTrajectory
 	return out, nil
 }
 
+// ExportATIFBatch exports multiple environments' episode histories as typed AtifTrajectory values.
+func (p *Pool) ExportATIFBatch(envIDs []uint64, opts *AtifExportOptions) ([]AtifTrajectory, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
+	if len(envIDs) == 0 {
+		return []AtifTrajectory{}, nil
+	}
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return nil, err
+	}
+	cIDs := C.CString(string(idsB))
+	defer C.free(unsafe.Pointer(cIDs))
+	var cOpts *C.char
+	if opts != nil {
+		b, err := json.Marshal(opts)
+		if err != nil {
+			return nil, err
+		}
+		cOpts = C.CString(string(b))
+		defer C.free(unsafe.Pointer(cOpts))
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_export_atif_batch_json(p.ptr, cIDs, cOpts)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []AtifTrajectory
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SaveATIF writes one environment's Harbor ATIF-v1.6 trajectory as pretty JSON; returns step count.
+func (p *Pool) SaveATIF(envID uint64, path string, opts *AtifExportOptions) (int64, error) {
+	if err := p.checkOpen(); err != nil {
+		return 0, err
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	var cOpts *C.char
+	if opts != nil {
+		b, err := json.Marshal(opts)
+		if err != nil {
+			return 0, err
+		}
+		cOpts = C.CString(string(b))
+		defer C.free(unsafe.Pointer(cOpts))
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	n := int64(C.songbox_write_atif_file(p.ptr, C.uint64_t(envID), cPath, cOpts))
+	if n < 0 {
+		return 0, lastError()
+	}
+	return n, nil
+}
+
 // ExportATIFJSONL writes multiple environments' Harbor ATIF-v1.6 trajectories as JSONL.
 func (p *Pool) ExportATIFJSONL(envIDs []uint64, path string, opts *AtifExportOptions) (int64, error) {
 	if err := p.checkOpen(); err != nil {

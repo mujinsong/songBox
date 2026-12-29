@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v1";
+const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v2";
 const ALLOWED_CAPABILITIES: &[&str] = &["clock", "rng", "memfs", "http_stub", "http", "outbox"];
 static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -676,6 +676,11 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
                 if *pos < lines.len() && lines[*pos].indent > item_indent {
                     let ci = lines[*pos].indent;
                     parse_yaml_block(lines, pos, ci)?
+                } else if *pos < lines.len()
+                    && lines[*pos].indent == item_indent
+                    && is_seq_item(strip_inline_comment(&lines[*pos].content))
+                {
+                    parse_yaml_seq(lines, pos, item_indent)?
                 } else {
                     Value::Null
                 }
@@ -714,6 +719,11 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
                     if *pos < lines.len() && lines[*pos].indent > item_indent {
                         let ci = lines[*pos].indent;
                         parse_yaml_block(lines, pos, ci)?
+                    } else if *pos < lines.len()
+                        && lines[*pos].indent == item_indent
+                        && is_seq_item(strip_inline_comment(&lines[*pos].content))
+                    {
+                        parse_yaml_seq(lines, pos, item_indent)?
                     } else {
                         Value::Null
                     }
@@ -786,16 +796,20 @@ fn parse_yaml_map(lines: &[YamlLine], pos: &mut usize, map_indent: usize) -> Res
 enum BlockScalarStyle {
     LiteralClip,
     LiteralStrip,
+    LiteralKeep,
     FoldedClip,
     FoldedStrip,
+    FoldedKeep,
 }
 
 fn parse_block_scalar_indicator(s: &str) -> Option<BlockScalarStyle> {
     match s.trim() {
         "|" => Some(BlockScalarStyle::LiteralClip),
         "|-" => Some(BlockScalarStyle::LiteralStrip),
+        "|+" => Some(BlockScalarStyle::LiteralKeep),
         ">" => Some(BlockScalarStyle::FoldedClip),
         ">-" => Some(BlockScalarStyle::FoldedStrip),
+        ">+" => Some(BlockScalarStyle::FoldedKeep),
         _ => None,
     }
 }
@@ -822,8 +836,10 @@ fn collect_block_scalar(
         collected.push((l.indent, l.content.clone()));
         *pos += 1;
     }
+    let mut trailing_blanks = 0usize;
     while matches!(collected.last(), Some((_, s)) if s.is_empty()) {
         collected.pop();
+        trailing_blanks += 1;
     }
     let base = min_content_indent.unwrap_or(parent_indent + 2);
     let mut out_lines: Vec<String> = Vec::with_capacity(collected.len());
@@ -836,8 +852,12 @@ fn collect_block_scalar(
         }
     }
     let mut joined = match style {
-        BlockScalarStyle::LiteralClip | BlockScalarStyle::LiteralStrip => out_lines.join("\n"),
-        BlockScalarStyle::FoldedClip | BlockScalarStyle::FoldedStrip => {
+        BlockScalarStyle::LiteralClip
+        | BlockScalarStyle::LiteralStrip
+        | BlockScalarStyle::LiteralKeep => out_lines.join("\n"),
+        BlockScalarStyle::FoldedClip
+        | BlockScalarStyle::FoldedStrip
+        | BlockScalarStyle::FoldedKeep => {
             let mut acc = String::new();
             for (i, line) in out_lines.iter().enumerate() {
                 if i > 0 {
@@ -852,12 +872,21 @@ fn collect_block_scalar(
             acc
         }
     };
-    if matches!(
-        style,
-        BlockScalarStyle::LiteralClip | BlockScalarStyle::FoldedClip
-    ) && !joined.is_empty()
-    {
-        joined.push('\n');
+    match style {
+        BlockScalarStyle::LiteralClip | BlockScalarStyle::FoldedClip => {
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+        }
+        BlockScalarStyle::LiteralKeep | BlockScalarStyle::FoldedKeep => {
+            if !joined.is_empty() {
+                joined.push('\n');
+            }
+            for _ in 0..trailing_blanks {
+                joined.push('\n');
+            }
+        }
+        BlockScalarStyle::LiteralStrip | BlockScalarStyle::FoldedStrip => {}
     }
     Ok(joined)
 }
@@ -1185,6 +1214,7 @@ enum ResolvedOperand {
         ty: FieldType,
     },
     Milestone(String),
+    MemfsStr(String),
     ClockMs,
 }
 
@@ -1193,7 +1223,7 @@ impl ResolvedOperand {
         match self {
             ResolvedOperand::LitInt(_) | ResolvedOperand::ClockMs => FieldType::Int,
             ResolvedOperand::LitBool(_) | ResolvedOperand::Milestone(_) => FieldType::Bool,
-            ResolvedOperand::LitStr(_) => FieldType::Str,
+            ResolvedOperand::LitStr(_) | ResolvedOperand::MemfsStr(_) => FieldType::Str,
             ResolvedOperand::StateField { ty, .. }
             | ResolvedOperand::Arg { ty, .. }
             | ResolvedOperand::RowCol { ty, .. }
@@ -1202,6 +1232,10 @@ impl ResolvedOperand {
     }
 
     fn emit_mbt(&self, ctx: &EmitCtx) -> String {
+        self.emit_mbt_with_recv("self", ctx)
+    }
+
+    fn emit_mbt_with_recv(&self, recv: &str, ctx: &EmitCtx) -> String {
         match self {
             ResolvedOperand::LitInt(n) => format!("{n}L"),
             ResolvedOperand::LitBool(b) => {
@@ -1212,14 +1246,14 @@ impl ResolvedOperand {
                 }
             }
             ResolvedOperand::LitStr(s) => mbt_str_lit(s),
-            ResolvedOperand::StateField { field, .. } => format!("self.st_{field}"),
+            ResolvedOperand::StateField { field, .. } => format!("{recv}.st_{field}"),
             ResolvedOperand::Arg { param, .. } => format!("arg_{param}"),
             ResolvedOperand::RowCol {
                 binding,
                 table,
                 col,
                 ..
-            } => format!("self.tbl_{table}[idx_{binding}].col_{col}"),
+            } => format!("{recv}.tbl_{table}[idx_{binding}].col_{col}"),
             ResolvedOperand::TableCell {
                 table,
                 key,
@@ -1228,10 +1262,20 @@ impl ResolvedOperand {
             } => {
                 let k_lit = mbt_str_lit(key);
                 let def = ty.default_mbt_literal();
-                format!("get_cell_{table}_{col}(self.tbl_{table}, {k_lit}, {def})")
+                format!("get_cell_{table}_{col}({recv}.tbl_{table}, {k_lit}, {def})")
             }
             ResolvedOperand::Milestone(m) => {
-                format!("self.dfa.has_milestone({})", mbt_str_lit(m))
+                format!("{recv}.dfa.has_milestone({})", mbt_str_lit(m))
+            }
+            ResolvedOperand::MemfsStr(path) => {
+                if ctx.has_memfs {
+                    format!(
+                        "match (fx.fs_read)({}) {{ Some(s) => s; None => \"\" }}",
+                        mbt_str_lit(path)
+                    )
+                } else {
+                    "\"\"".to_string()
+                }
             }
             ResolvedOperand::ClockMs => {
                 if ctx.has_clock {
@@ -1246,6 +1290,7 @@ impl ResolvedOperand {
 
 struct EmitCtx {
     has_clock: bool,
+    has_memfs: bool,
 }
 
 struct SchemaIndex<'a> {
@@ -1303,6 +1348,14 @@ impl<'a> SchemaIndex<'a> {
                 };
                 if ref_str == "clock_ms" {
                     return Ok(ResolvedOperand::ClockMs);
+                }
+                if let Some(path) = ref_str.strip_prefix("memfs.") {
+                    if path.is_empty() {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "{ctx_desc}: empty memfs reference `$memfs.`"
+                        )));
+                    }
+                    return Ok(ResolvedOperand::MemfsStr(path.to_string()));
                 }
                 if let Some(m) = ref_str.strip_prefix("milestone.") {
                     if m.is_empty() {
@@ -2000,6 +2053,7 @@ let live_fx : @env_core.HostEffects = {
   now_ms: @host_bus.now_ms,
   random_u64: @host_bus.random_u64,
   http_call: @host_bus.http_call_semantic,
+  fs_read: @host_bus.fs_read_string,
   fs_write: @host_bus.fs_write_string,
   emit_outbox: @host_bus.emit_outbox,
 }
@@ -2115,7 +2169,7 @@ pub fn guest_init(ptr : Int32, len : Int32) -> Int32 {
       }
     }
   }
-  match @env_core.EnvState::init_scenario(scenario, short_circuit=short_circuit) {
+  match @env_core.EnvState::init_scenario(scenario, live_fx, short_circuit=short_circuit) {
     Ok((state, init_bytes)) => {
       env_ref.val = Some(state)
       write_out_or_overflow(@sdk.STATUS_OK, init_bytes)
@@ -2143,7 +2197,7 @@ pub fn guest_step(ptr : Int32, len : Int32) -> Int32 {
         );
         writeln!(
             out,
-            "      match @env_core.EnvState::init_scenario({default_scenario}) {{"
+            "      match @env_core.EnvState::init_scenario({default_scenario}, live_fx) {{"
         )
         .unwrap();
         out.push_str(
@@ -2185,7 +2239,7 @@ pub fn guest_verify(_ptr : Int32, _len : Int32) -> Int32 {
       return @sdk.commit_mmio_output(@sdk.STATUS_PROTOCOL_ERR, err_len)
     }
   }
-  let (status, out_bytes, prune) = state.verify_bytes()
+  let (status, out_bytes, prune) = state.verify_bytes(live_fx)
   write_out_or_overflow(status, out_bytes, prune_branch=prune)
 }
 
@@ -2218,6 +2272,7 @@ pub fn guest_canonical_state() -> Int32 {
         let idx = SchemaIndex::build(self);
         let ctx = EmitCtx {
             has_clock: self.capabilities.iter().any(|c| c == "clock"),
+            has_memfs: self.capabilities.iter().any(|c| c == "memfs"),
         };
         let mut out = String::new();
         // Emit table row structs and lookup helpers.
@@ -2280,9 +2335,10 @@ pub fn guest_canonical_state() -> Int32 {
         writeln!(out, "\n///|").unwrap();
         writeln!(
             out,
-            "pub fn EnvState::init_scenario(\n  scenario : String,\n  short_circuit? : Bool = true,\n) -> Result[(EnvState, Bytes), String] {{"
+            "pub fn EnvState::init_scenario(\n  scenario : String,\n  fx : HostEffects,\n  short_circuit? : Bool = true,\n) -> Result[(EnvState, Bytes), String] {{"
         )
         .unwrap();
+        writeln!(out, "  ignore(fx)").unwrap();
         writeln!(out, "  match scenario {{").unwrap();
         for sc in &self.scenarios {
             writeln!(out, "    {} => {{", mbt_str_lit(&sc.name)).unwrap();
@@ -2878,7 +2934,7 @@ pub fn guest_canonical_state() -> Int32 {
                     writeln!(out, "      rbuf.write_byte(b':')").unwrap();
                     writeln!(
                         out,
-                        "      @sdk.write_json_str_utf8(rbuf, http_resp_{h_idx})"
+                        "      write_json_or_str_utf8(rbuf, http_resp_{h_idx})"
                     )
                     .unwrap();
                     h_idx += 1;
@@ -2902,9 +2958,10 @@ pub fn guest_canonical_state() -> Int32 {
         writeln!(out, "\n///|").unwrap();
         writeln!(
             out,
-            "pub fn EnvState::verify_bytes(self : EnvState) -> (Int32, Bytes, Bool) {{"
+            "pub fn EnvState::verify_bytes(self : EnvState, fx : HostEffects) -> (Int32, Bytes, Bool) {{"
         )
         .unwrap();
+        writeln!(out, "  ignore(fx)").unwrap();
         writeln!(out, "  let goal_assertions : Array[@sdk.AssertionResult] = []").unwrap();
         writeln!(
             out,
@@ -3213,6 +3270,7 @@ pub(all) struct HostEffects {
   now_ms : () -> Int64
   random_u64 : () -> UInt64
   http_call : (String, String) -> Result[String, String]
+  fs_read : (String) -> String?
   fs_write : (String, String) -> Bool
   emit_outbox : (String, String) -> Bool
 }
@@ -3353,6 +3411,22 @@ fn str_contains(items : Array[String], needle : String) -> Bool {
     }
   }
   false
+}
+"#,
+            );
+        }
+        if body.contains("write_json_or_str_utf8(") {
+            final_out.push_str(
+                r#"
+///|
+fn write_json_or_str_utf8(buf : Buffer, raw : String) -> Unit {
+  let _parsed = @json.parse(raw, preserve_number_repr=true) catch {
+    _ => {
+      @sdk.write_json_str_utf8(buf, raw)
+      return
+    }
+  }
+  buf.write_string_utf8(raw[:])
 }
 "#,
             );
@@ -3587,8 +3661,7 @@ fn emit_json_kv(
     state_prefix: &str,
     ctx: &EmitCtx,
 ) {
-    let raw_expr = op.emit_mbt(ctx);
-    let expr = raw_expr.replace("self.", &format!("{state_prefix}."));
+    let expr = op.emit_mbt_with_recv(state_prefix, ctx);
     writeln!(out, "{indent}{buf_name}.write_byte(b',')").unwrap();
     writeln!(out, "{indent}@sdk.write_json_str_utf8({buf_name}, {})", mbt_str_lit(key)).unwrap();
     writeln!(out, "{indent}{buf_name}.write_byte(b':')").unwrap();
@@ -3706,7 +3779,49 @@ fn infer_moon_home_from_bin(bin: &Path) -> Option<PathBuf> {
     None
 }
 
+fn ensure_not_symlink(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(SongBoxError::ProtocolError(format!(
+            "refusing symlinked path: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn write_atomic_output_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure_not_symlink(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let seq = NEXT_BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".sb_out_{pid}_{seq}.tmp"));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        use std::io::Write as _;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 fn write_if_changed(path: &Path, content: &str) -> Result<()> {
+    ensure_not_symlink(path)?;
     if let Ok(existing) = fs::read(path) {
         if existing == content.as_bytes() {
             return Ok(());
@@ -3949,22 +4064,23 @@ pub fn build_env_wasm(spec: &EnvSpec, opts: &BuildEnvOptions) -> Result<BuiltEnv
             let _ = fs::remove_dir_all(&ws_dir);
         }
         if !cached_wasm.exists() {
-            let _ = write_private_new_file(&cached_wasm, &final_wasm);
+            let tmp_seq = NEXT_BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_cached = artifacts_dir.join(format!(".{spec_hash}.{pid}.{tmp_seq}.tmp"));
+            if write_private_new_file(&tmp_cached, &final_wasm).is_ok() {
+                if fs::rename(&tmp_cached, &cached_wasm).is_err() {
+                    let _ = fs::remove_file(&tmp_cached);
+                }
+            }
         }
         (final_wasm, false)
     };
 
-    if let Some(parent) = opts.output_wasm_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(&opts.output_wasm_path, &wasm_bytes)?;
+    write_atomic_output_file(&opts.output_wasm_path, &wasm_bytes)?;
 
     let skill_md_path = if let Some(ref sdir) = opts.skill_dir {
         fs::create_dir_all(sdir)?;
         let p = sdir.join("SKILL.md");
-        fs::write(&p, &sources.skill_md)?;
+        write_atomic_output_file(&p, sources.skill_md.as_bytes())?;
         Some(p)
     } else if opts.emit_adjacent_skill_md {
         let p = opts
@@ -3972,7 +4088,7 @@ pub fn build_env_wasm(spec: &EnvSpec, opts: &BuildEnvOptions) -> Result<BuiltEnv
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("SKILL.md");
-        fs::write(&p, &sources.skill_md)?;
+        write_atomic_output_file(&p, sources.skill_md.as_bytes())?;
         Some(p)
     } else {
         None

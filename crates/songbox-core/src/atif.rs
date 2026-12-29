@@ -208,6 +208,21 @@ pub fn parse_tool_call_name_and_args(action_json: &str) -> (String, Value) {
                     })
                 })
                 .unwrap_or_else(|| "unknown".to_string());
+            if map.len() == 1 {
+                let unwrap_key = if matches!(map.get("args"), Some(Value::Object(_) | Value::Null)) {
+                    Some("args")
+                } else if matches!(map.get("arguments"), Some(Value::Object(_) | Value::Null)) {
+                    Some("arguments")
+                } else {
+                    None
+                };
+                if let Some(key) = unwrap_key {
+                    return match map.remove(key) {
+                        Some(Value::Object(inner)) => (name, Value::Object(inner)),
+                        _ => (name, Value::Object(Map::new())),
+                    };
+                }
+            }
             (name, Value::Object(map))
         }
         _ => {

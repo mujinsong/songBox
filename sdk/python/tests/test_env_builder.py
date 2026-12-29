@@ -238,3 +238,89 @@ def test_round15_from_yaml_chaining_and_non_autoreset_final_atif(tmp_path):
         assert info["final_atif"][0]["schema_version"] == "ATIF-v1.6"
         assert info["final_atif"][0]["agent"]["name"] == "r15-vec"
 
+
+def test_round16_http_stub_json_memfs_clock_atif_args_and_short_generator(tmp_path):
+    from songbox import VectorSandboxEnv
+
+    builder = (
+        EnvBuilder(
+            "r16-py-env",
+            capabilities=["clock", "memfs", "http_stub", "outbox"],
+        )
+        .add_state("done", "bool", False)
+        .add_tool(
+            "fetch_quote",
+            params=[{"name": "pair", "type": "str", "required": True}],
+            host_effects=[
+                {
+                    "kind": "http_stub",
+                    "endpoint": "/fx/quote",
+                    "query": {"pair": "$arg.pair"},
+                    "response_key": "quote",
+                },
+                {
+                    "kind": "memfs_write",
+                    "path": "/audit/last_pair.txt",
+                    "content": "$arg.pair",
+                },
+            ],
+            mutations=[{"target": "$state.done", "op": "set", "value": True}],
+            response={"pair": "$arg.pair", "saved": "$memfs./audit/last_pair.txt"},
+        )
+        .add_scenario(
+            "default",
+            init_response={"portal": "https://self.portal.local", "ts": "$clock_ms"},
+            goals=[
+                {"name": "memfs_pair", "left": "$memfs./audit/last_pair.txt", "op": "==", "right": "USD/CNY"},
+                {"name": "clock_pos", "left": "$clock_ms", "op": ">", "right": 0},
+            ],
+        )
+    )
+    pool = builder.build_pool(
+        tmp_path / "r16_py.wasm",
+        skill_dir=tmp_path / "r16_py_skill",
+        cache_dir=tmp_path / "r16_py_cache",
+        num_workers=2,
+    )
+    pool.register_http_stub("/fx/quote", {"pair": "USD/CNY"}, {"rate": 725, "ok": True})
+
+    eids = pool.create_envs(2, base_seed=42)
+    res_init = pool.reset_batch([eids[0]], seeds=[42], configs=["{}"])[0]
+    assert res_init.response["portal"] == "https://self.portal.local"
+    assert res_init.response["ts"] > 0
+
+    step_out = pool.step_transactional(
+        eids[0], {"action": "fetch_quote", "args": {"pair": "USD/CNY"}}
+    )
+    assert step_out.status == 0
+    assert step_out.response["quote"] == {"rate": 725, "ok": True}
+    assert step_out.response["saved"] == "USD/CNY"
+    ev = pool.evaluate(eids[0])
+    assert ev.hard_gate_passed and ev.score == 1.0
+
+    # ATIF tool call arguments are unwrapped directly to {"pair": "USD/CNY"}.
+    atif = pool.export_atif(eids[0], agent_name="r16-agent")
+    assert atif["steps"][1]["tool_calls"][0]["arguments"] == {"pair": "USD/CNY"}
+
+    # Short generator passed to step_batch must raise RuntimeError.
+    act1 = {"action": "fetch_quote", "args": {"pair": "USD/CNY"}}
+    with pytest.raises(RuntimeError, match="lengths must match"):
+        pool.step_batch(eids, (a for a in [act1]))
+
+    # VectorSandboxEnv(autoreset=True) captures info["final_turns"] before reset.
+    with VectorSandboxEnv(
+        pool,
+        num_envs=2,
+        base_seed=16,
+        terminal_actions=("fetch_quote",),
+        max_turns=4,
+        autoreset=True,
+        record_atif=True,
+    ) as vec:
+        vec.reset()
+        _obs, _rew, term, _trunc, info = vec.step([act1, {"action": "unknown_noop", "args": {}}])
+        assert term == [True, False]
+        assert info["final_turns"] == {0: 1}
+        assert info["turns"] == [0, 1]
+        assert info["final_atif"][0]["steps"][1]["tool_calls"][0]["arguments"] == {"pair": "USD/CNY"}
+

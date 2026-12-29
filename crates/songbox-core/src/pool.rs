@@ -2206,11 +2206,32 @@ impl SandboxPool {
     ) -> Result<usize> {
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
-        for &env_id in env_ids {
-            let traj = self.atif_trajectory(env_id, opts)?;
-            serde_json::to_writer(&mut writer, &traj)
-                .map_err(|e| SongBoxError::ProtocolError(e.to_string()))?;
-            writer.write_all(b"\n")?;
+        let threads = self.rayon_pool.current_num_threads();
+        if threads > 1 && env_ids.len() >= par_step_threshold(threads) {
+            for batch in env_ids.chunks(256) {
+                let lines: Vec<Vec<u8>> = self.rayon_pool.install(|| {
+                    batch
+                        .par_iter()
+                        .map(|&env_id| {
+                            let traj = self.atif_trajectory(env_id, opts)?;
+                            let mut line = serde_json::to_vec(&traj)
+                                .map_err(|e| SongBoxError::ProtocolError(e.to_string()))?;
+                            line.push(b'\n');
+                            Ok(line)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                for line in lines {
+                    writer.write_all(&line)?;
+                }
+            }
+        } else {
+            for &env_id in env_ids {
+                let traj = self.atif_trajectory(env_id, opts)?;
+                serde_json::to_writer(&mut writer, &traj)
+                    .map_err(|e| SongBoxError::ProtocolError(e.to_string()))?;
+                writer.write_all(b"\n")?;
+            }
         }
         writer.flush()?;
         Ok(env_ids.len())

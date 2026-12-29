@@ -441,6 +441,9 @@ impl PySandboxPool {
                 push_item(item?)?;
                 seen += 1;
             }
+            if seen != env_ids.len() {
+                return Err(py_err("env_ids and actions lengths must match"));
+            }
         }
 
         let act_refs: Vec<&str> = spans.iter().map(|&(s, e)| &arena[s..e]).collect();

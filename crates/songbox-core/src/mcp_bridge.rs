@@ -85,7 +85,7 @@ impl SkillPackage {
                     } else if let Some(v) = t.strip_prefix("description:") {
                         description = unquote_yaml_scalar(v);
                     } else if let Some(v) = t.strip_prefix("capabilities:") {
-                        let vt = v.trim();
+                        let vt = strip_yaml_inline_comment(v).trim();
                         if vt.is_empty() {
                             in_caps = true;
                         } else if let Some(inner) =
@@ -601,8 +601,41 @@ fn find_closing_backtick(s: &str) -> Option<usize> {
     None
 }
 
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ws = true;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if q == '"' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            } else if ch == '\'' {
+                quote = None;
+            }
+            prev_ws = false;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                prev_ws = false;
+            }
+            '#' if prev_ws => return s[..idx].trim_end(),
+            c if c.is_whitespace() => prev_ws = true,
+            _ => prev_ws = false,
+        }
+    }
+    s.trim_end()
+}
+
 fn unquote_yaml_scalar(s: &str) -> String {
-    let t = s.trim();
+    let t = strip_yaml_inline_comment(s).trim();
     if t.len() >= 2 {
         if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
             if let Ok(unescaped) = serde_json::from_str::<String>(t) {
@@ -627,7 +660,7 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if q == '"' && ch == '\\' {
                 escaped = true;
             } else if ch == q {
                 quote = None;

@@ -77,6 +77,12 @@ int64_t songbox_export_trajectories_jsonl(SongBoxPool* pool, const char* path);
 /* Exports one environment's episode history as Harbor ATIF-v1.6 JSON (opts_json may be NULL). */
 char* songbox_export_atif_json(SongBoxPool* pool, uint64_t env_id, const char* opts_json);
 
+/* Exports multiple environments' episode histories as a JSON array of Harbor ATIF-v1.6 trajectories. */
+char* songbox_export_atif_batch_json(SongBoxPool* pool, const char* env_ids_json, const char* opts_json);
+
+/* Writes one environment's Harbor ATIF-v1.6 trajectory as pretty JSON; returns step count (>= 0), or -1 on error. */
+int64_t songbox_write_atif_file(SongBoxPool* pool, uint64_t env_id, const char* path, const char* opts_json);
+
 /* Exports multiple environments' Harbor ATIF-v1.6 trajectories as JSONL; returns count written (>= 0), or -1 on error. */
 int64_t songbox_export_atif_jsonl(SongBoxPool* pool, const char* env_ids_json, const char* path, const char* opts_json);
 

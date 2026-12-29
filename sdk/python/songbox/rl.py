@@ -625,6 +625,7 @@ class VectorSandboxEnv:
             if done_indices:
                 info["final_observation"] = {i: obs[i] for i in done_indices}
                 info["final_eval"] = {i: eval_map[i] for i in done_indices if i in eval_map}
+                info["final_turns"] = {i: self._turns[i] for i in done_indices}
                 reset_seeds = [self._next_seed + k for k in range(len(done_indices))]
                 self._next_seed += len(done_indices)
                 reset_outs = self.pool.reset_batch(
