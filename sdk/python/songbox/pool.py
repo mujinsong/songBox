@@ -224,7 +224,7 @@ class SandboxPool:
     ) -> StepOutcome:
         return self._inner.step(
             int(env_id),
-            self._encode_action(action),
+            action if isinstance(action, (str, dict)) else self._encode_action(action),
             fuel_budget,
             epoch_deadline_ms,
         )
@@ -239,7 +239,7 @@ class SandboxPool:
     ) -> StepOutcome:
         return self._inner.step_transactional(
             int(env_id),
-            self._encode_action(action),
+            action if isinstance(action, (str, dict)) else self._encode_action(action),
             fuel_budget,
             epoch_deadline_ms,
         )
@@ -273,7 +273,7 @@ class SandboxPool:
         id_list = env_ids if isinstance(env_ids, list) else [int(i) for i in env_ids]
         return self._inner.step_batch_same_action(
             id_list,
-            self._encode_action(action),
+            action if isinstance(action, (str, dict)) else self._encode_action(action),
             transactional,
             fuel_budget,
             epoch_deadline_ms,

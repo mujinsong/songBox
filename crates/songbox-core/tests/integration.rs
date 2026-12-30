@@ -3597,3 +3597,156 @@ tools:
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round18_atomic_builder_mutations_immutable_pk_single_quote_yaml_and_rollback_eval_reset() {
+    use songbox_core::{
+        build_env_wasm_from_str, parse_yaml_or_json, AtifExportOptions, BuildEnvOptions, EnvSpec,
+        SkillPackage,
+    };
+
+    let cache_dir = temp_cache_dir("round18");
+
+    // 1. YAML 1.2 `''` escaped single quotes with `#` and `: ` + `--- # comment` header.
+    let sq_yaml = "--- # header comment\nname: sq-env\ndescription: 'Alice''s #1 note: ok'\nscenarios:\n  - name: s1\ntools:\n  - name: noop\n";
+    let parsed = parse_yaml_or_json(sq_yaml).expect("parse single-quoted YAML");
+    assert_eq!(parsed["description"], "Alice's #1 note: ok");
+
+    let skill_md = "---\nname: 'Alice''s #1 skill'\nversion: 0.1.0\ndescription: 'Check: ''ok'' #fine'\ncapabilities: ['clock', 'memfs']\n---\n\n## Tools\n- `lookup_customer`: `{\"user_id\": string}` — Lookup\n";
+    let skill = SkillPackage::parse_skill_md(skill_md).expect("parse single-quoted SKILL.md");
+    assert_eq!(skill.name, "Alice's #1 skill");
+    assert_eq!(skill.description, "Check: 'ok' #fine");
+    assert_eq!(skill.capabilities, vec!["clock", "memfs"]);
+
+    // 2. Immutable primary key column rejected at validation time.
+    let pk_mut_yaml = r#"
+name: pk-mut-bad
+tables:
+  - name: users
+    key_field: user_id
+    columns:
+      - { name: user_id, type: str, default: "" }
+      - { name: role, type: str, default: "guest" }
+    rows:
+      - { user_id: "u1", role: "guest" }
+scenarios:
+  - name: s1
+tools:
+  - name: rename_pk
+    params:
+      - { name: uid, type: str, required: true }
+    bind_rows:
+      - { binding: u, table: users, key_arg: uid }
+    mutations:
+      - { target: $u.user_id, op: set, value: "u2" }
+"#;
+    let pk_err = EnvSpec::from_yaml_or_json(pk_mut_yaml)
+        .err()
+        .expect("mutating primary key must fail")
+        .to_string();
+    assert!(
+        pk_err.contains("cannot mutate primary key column"),
+        "unexpected error: {pk_err}"
+    );
+
+    // 3. All-or-nothing atomic mutations:
+    //    - failing TableCell lookup on mutation[1] must NOT persist mutation[0].
+    //    - failing deferred enum check on mutation[2] (reading mutation[1]) must roll back both.
+    let atomic_yaml = r#"
+name: r18-atomic-mut
+state:
+  - { name: counter, type: int, default: 0 }
+  - { name: next_status, type: str, default: "open" }
+  - { name: status, type: str, default: "open", enum_values: ["open", "closed"] }
+tables:
+  - name: users
+    key_field: email
+    columns:
+      - { name: email, type: str, default: "" }
+      - { name: verified, type: bool, default: false }
+    rows:
+      - { email: "alice@example.com", verified: false }
+scenarios:
+  - name: s1
+tools:
+  - name: fail_missing_row
+    mutations:
+      - { target: $state.counter, op: add, value: 1 }
+      - { target: $table.users.missing@example.com.verified, op: set, value: true }
+    response:
+      counter: $state.counter
+  - name: fail_deferred_enum
+    params:
+      - { name: bad, type: str, required: true }
+    mutations:
+      - { target: $state.counter, op: add, value: 10 }
+      - { target: $state.next_status, op: set, value: $arg.bad }
+      - { target: $state.status, op: set, value: $state.next_status }
+    response:
+      counter: $state.counter
+  - name: read_state
+    response:
+      counter: $state.counter
+      next_status: $state.next_status
+      status: $state.status
+"#;
+    let out_wasm = cache_dir.join("r18_atomic.wasm");
+    let skill_dir = cache_dir.join("r18_skill");
+    let mut opts = BuildEnvOptions::new(&out_wasm);
+    opts.cache_dir = Some(cache_dir.join("bcache"));
+    opts.skill_dir = Some(skill_dir.clone());
+    build_env_wasm_from_str(atomic_yaml, &opts).expect("compile atomic env");
+
+    let mut cfg = PoolConfig::new(&out_wasm)
+        .with_skill_dir(&skill_dir)
+        .expect("with_skill_dir");
+    cfg.cache_dir = cache_dir.join("pcache");
+    cfg.num_workers = 1;
+    let pool = SandboxPool::new(cfg).expect("atomic pool init");
+    let e = pool.create_envs(1, 18, r#"{"scenario":"s1"}"#).unwrap()[0];
+
+    let r_miss = pool
+        .step_transactional(e, r#"{"action":"fail_missing_row","args":{}}"#, None, None)
+        .unwrap();
+    assert_eq!(r_miss.status, 1);
+    let r_enum = pool
+        .step_transactional(
+            e,
+            r#"{"action":"fail_deferred_enum","args":{"bad":"invalid_state"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(r_enum.status, 1);
+    let st: serde_json::Value = serde_json::from_str(
+        &pool
+            .step_transactional(e, r#"{"action":"read_state","args":{}}"#, None, None)
+            .unwrap()
+            .response_json,
+    )
+    .unwrap();
+    assert_eq!(st["counter"], 0, "counter must remain 0 after failed atomic mutations");
+    assert_eq!(st["next_status"], "open");
+    assert_eq!(st["status"], "open");
+
+    // 4. rollback() clears stale last_eval even when max_trajectory_records == 0.
+    let mut rb_cfg = PoolConfig::new(finrisk_wasm_path());
+    rb_cfg.cache_dir = cache_dir.join("rb_cache");
+    rb_cfg.num_workers = 1;
+    rb_cfg.max_trajectory_records = 0;
+    let rb_pool = SandboxPool::new(rb_cfg).expect("rb pool init");
+    let re = rb_pool.create_envs(1, 18, "{}").unwrap()[0];
+    let snap = rb_pool.snapshot(re).unwrap();
+    let _ = rb_pool.evaluate(re).unwrap();
+    rb_pool.rollback(re, snap).unwrap();
+    let atif_raw = rb_pool
+        .export_atif_json(re, &AtifExportOptions::default())
+        .unwrap();
+    let atif: serde_json::Value = serde_json::from_str(&atif_raw).unwrap();
+    assert_eq!(atif["extra"]["parent_snapshot_id"], snap);
+    assert!(atif["final_metrics"]["extra"].get("eval_score").is_none());
+    assert!(atif["final_metrics"]["extra"].get("hard_gate_passed").is_none());
+    assert!(atif["final_metrics"]["extra"].get("eval_report").is_none());
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

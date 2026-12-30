@@ -37,6 +37,9 @@ mkdir -p /tmp/sb_outside && cd /tmp/sb_outside
 
 # 3. 查看失败业务用例与身份核验后 A/B/C 分支账本差异（默认隐藏 PIN / OTP / Token）
 /tmp/sb_venv/bin/python -m songbox replay --run ./runs/demo --failed
+
+# （已安装 MoonBit CLI `moon` 时）运行 6 用例电商退款自检与跨单审批 R2 分叉对比
+/tmp/sb_venv/bin/python -m songbox eval --env ecommerce --policy scripted --seed 42 --out ./runs/ecom
 ```
 
 - **严格区分三种回放模式**：

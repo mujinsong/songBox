@@ -1,6 +1,9 @@
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
+};
+use std::fmt::Write as _;
 use songbox_core::{
     build_env_wasm_from_str, parse_yaml_or_json, schema_to_mbti, AbiCodec, AtifExportOptions,
     BuildEnvOptions, CapabilityPolicy, CodeModeEngine, EnvSpec, EvalOutcome, PoolConfig,
@@ -8,6 +11,157 @@ use songbox_core::{
 };
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
+
+const MAX_FAST_JSON_DEPTH: usize = 32;
+
+fn write_py_json_str(s: &str, out: &mut String) {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()));
+    }
+}
+
+fn write_py_json_to_buf(
+    obj: &Bound<'_, PyAny>,
+    out: &mut String,
+    depth: usize,
+) -> PyResult<bool> {
+    if depth > MAX_FAST_JSON_DEPTH {
+        return Ok(false);
+    }
+    if obj.is_none() {
+        out.push_str("null");
+        return Ok(true);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        out.push_str(if obj.is_truthy()? { "true" } else { "false" });
+        return Ok(true);
+    }
+    if obj.is_exact_instance_of::<PyInt>() {
+        if let Ok(n) = obj.extract::<i64>() {
+            let _ = write!(out, "{n}");
+            return Ok(true);
+        }
+        if let Ok(n) = obj.extract::<u64>() {
+            let _ = write!(out, "{n}");
+            return Ok(true);
+        }
+        if let Ok(n) = obj.extract::<i128>() {
+            let _ = write!(out, "{n}");
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if obj.is_exact_instance_of::<PyFloat>() {
+        let f = obj.extract::<f64>()?;
+        if !f.is_finite() {
+            return Ok(false);
+        }
+        if let Some(num) = serde_json::Number::from_f64(f) {
+            out.push_str(&num.to_string());
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if obj.is_exact_instance_of::<PyString>() {
+        let s = obj.downcast::<PyString>()?.to_cow()?;
+        write_py_json_str(s.as_ref(), out);
+        return Ok(true);
+    }
+    if obj.is_exact_instance_of::<PyList>() {
+        let list = obj.downcast::<PyList>()?;
+        out.push('[');
+        for (i, elem) in list.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if !write_py_json_to_buf(&elem, out, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        out.push(']');
+        return Ok(true);
+    }
+    if obj.is_exact_instance_of::<PyTuple>() {
+        let tup = obj.downcast::<PyTuple>()?;
+        out.push('[');
+        for (i, elem) in tup.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if !write_py_json_to_buf(&elem, out, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        out.push(']');
+        return Ok(true);
+    }
+    if obj.is_exact_instance_of::<PyDict>() {
+        let dict = obj.downcast::<PyDict>()?;
+        out.push('{');
+        for (i, (k, v)) in dict.iter().enumerate() {
+            if !k.is_exact_instance_of::<PyString>() {
+                return Ok(false);
+            }
+            if i > 0 {
+                out.push(',');
+            }
+            let ks = k.downcast::<PyString>()?.to_cow()?;
+            write_py_json_str(ks.as_ref(), out);
+            out.push(':');
+            if !write_py_json_to_buf(&v, out, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        out.push('}');
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn encode_py_action_into<'py>(
+    py: Python<'py>,
+    item: &Bound<'_, PyAny>,
+    out: &mut String,
+    json_dumps: &mut Option<Bound<'py, PyAny>>,
+    dumps_kw: &mut Option<Bound<'py, PyDict>>,
+) -> PyResult<(usize, usize)> {
+    let start = out.len();
+    if item.is_exact_instance_of::<PyString>() {
+        let s = item.downcast::<PyString>()?.to_cow()?;
+        out.push_str(s.as_ref());
+        return Ok((start, out.len()));
+    }
+    if write_py_json_to_buf(item, out, 0)? {
+        return Ok((start, out.len()));
+    }
+    out.truncate(start);
+    if json_dumps.is_none() {
+        let json_mod = py.import("json")?;
+        *json_dumps = Some(json_mod.getattr("dumps")?);
+        let kw = PyDict::new(py);
+        kw.set_item("separators", (",", ":"))?;
+        *dumps_kw = Some(kw);
+    }
+    let dumped: String = json_dumps
+        .as_ref()
+        .unwrap()
+        .call((item,), dumps_kw.as_ref())?
+        .extract()?;
+    out.push_str(&dumped);
+    Ok((start, out.len()))
+}
+
+fn encode_single_py_action(py: Python<'_>, item: &Bound<'_, PyAny>) -> PyResult<String> {
+    let mut buf = String::with_capacity(64);
+    let mut json_dumps = None;
+    let mut dumps_kw = None;
+    let _ = encode_py_action_into(py, item, &mut buf, &mut json_dumps, &mut dumps_kw)?;
+    Ok(buf)
+}
 
 fn py_err(e: impl ToString) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -275,34 +429,34 @@ impl PySandboxPool {
         Ok(res.into_iter().map(PyStepOutcome::from).collect())
     }
 
-    #[pyo3(signature = (env_id, action_json, fuel_budget = None, epoch_deadline_ms = None))]
+    #[pyo3(signature = (env_id, action, fuel_budget = None, epoch_deadline_ms = None))]
     fn step(
         &self,
         py: Python<'_>,
         env_id: u64,
-        action_json: &str,
+        action: &Bound<'_, PyAny>,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<PyStepOutcome> {
         let pool = self.pool()?;
-        let act = action_json.to_string();
+        let act = encode_single_py_action(py, action)?;
         let res = py
             .allow_threads(|| pool.step(env_id, &act, fuel_budget, epoch_deadline_ms))
             .map_err(py_err)?;
         Ok(PyStepOutcome::from(res))
     }
 
-    #[pyo3(signature = (env_id, action_json, fuel_budget = None, epoch_deadline_ms = None))]
+    #[pyo3(signature = (env_id, action, fuel_budget = None, epoch_deadline_ms = None))]
     fn step_transactional(
         &self,
         py: Python<'_>,
         env_id: u64,
-        action_json: &str,
+        action: &Bound<'_, PyAny>,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<PyStepOutcome> {
         let pool = self.pool()?;
-        let act = action_json.to_string();
+        let act = encode_single_py_action(py, action)?;
         let res = py
             .allow_threads(|| {
                 pool.step_transactional(env_id, &act, fuel_budget, epoch_deadline_ms)
@@ -375,17 +529,7 @@ impl PySandboxPool {
         };
 
         if let Some(first) = homogeneous_first {
-            let single_act = if let Ok(py_str) = first.downcast::<PyString>() {
-                py_str.to_cow()?.into_owned()
-            } else {
-                let json_mod = py.import("json")?;
-                let kw = PyDict::new(py);
-                kw.set_item("separators", (",", ":"))?;
-                json_mod
-                    .getattr("dumps")?
-                    .call((first,), Some(&kw))?
-                    .extract()?
-            };
+            let single_act = encode_single_py_action(py, &first)?;
             let pool = self.pool()?;
             let res = py
                 .allow_threads(|| {
@@ -419,7 +563,8 @@ impl PySandboxPool {
                     return Ok(());
                 }
             }
-            if let Ok(py_str) = item.downcast::<PyString>() {
+            if item.is_exact_instance_of::<PyString>() {
+                let py_str = item.downcast::<PyString>()?;
                 let s = py_str.to_cow()?;
                 let start = arena.len();
                 arena.push_str(s.as_ref());
@@ -428,21 +573,14 @@ impl PySandboxPool {
                 last_span = span;
                 spans.push(span);
             } else {
-                if json_dumps.is_none() {
-                    let json_mod = py.import("json")?;
-                    json_dumps = Some(json_mod.getattr("dumps")?);
-                    let kw = PyDict::new(py);
-                    kw.set_item("separators", (",", ":"))?;
-                    dumps_kw = Some(kw);
-                }
-                let dumped: String = json_dumps
-                    .as_ref()
-                    .unwrap()
-                    .call((item,), dumps_kw.as_ref())?
-                    .extract()?;
-                let start = arena.len();
-                arena.push_str(&dumped);
-                spans.push((start, arena.len()));
+                let span = encode_py_action_into(
+                    py,
+                    &item,
+                    &mut arena,
+                    &mut json_dumps,
+                    &mut dumps_kw,
+                )?;
+                spans.push(span);
                 last_str = None;
             }
             Ok(())
@@ -477,9 +615,27 @@ impl PySandboxPool {
         }
 
         let pool = self.pool()?;
-        let act_refs: Vec<&str> = spans.iter().map(|&(s, e)| &arena[s..e]).collect();
-        let res = py
-            .allow_threads(|| {
+        let all_equal = if spans.len() > 1 {
+            let first_slice = &arena[spans[0].0..spans[0].1];
+            spans[1..].iter().all(|&(s, e)| &arena[s..e] == first_slice)
+        } else {
+            false
+        };
+        let res = if all_equal {
+            let first_slice = &arena[spans[0].0..spans[0].1];
+            py.allow_threads(|| {
+                pool.step_batch_same_action(
+                    &env_ids,
+                    first_slice,
+                    transactional,
+                    fuel_budget,
+                    epoch_deadline_ms,
+                )
+            })
+            .map_err(py_err)?
+        } else {
+            let act_refs: Vec<&str> = spans.iter().map(|&(s, e)| &arena[s..e]).collect();
+            py.allow_threads(|| {
                 pool.step_batch(
                     &env_ids,
                     &act_refs,
@@ -488,22 +644,23 @@ impl PySandboxPool {
                     epoch_deadline_ms,
                 )
             })
-            .map_err(py_err)?;
+            .map_err(py_err)?
+        };
         Ok(res.into_iter().map(PyStepOutcome::from).collect())
     }
 
-    #[pyo3(signature = (env_ids, action_json, transactional = true, fuel_budget = None, epoch_deadline_ms = None))]
+    #[pyo3(signature = (env_ids, action, transactional = true, fuel_budget = None, epoch_deadline_ms = None))]
     fn step_batch_same_action(
         &self,
         py: Python<'_>,
         env_ids: Vec<u64>,
-        action_json: &str,
+        action: &Bound<'_, PyAny>,
         transactional: bool,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
         let pool = self.pool()?;
-        let act = action_json.to_string();
+        let act = encode_single_py_action(py, action)?;
         let res = py
             .allow_threads(|| {
                 pool.step_batch_same_action(

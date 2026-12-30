@@ -953,6 +953,10 @@ impl SandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> Result<Vec<StepOutcome>> {
+        Self::validate_exec_budgets(fuel_budget, epoch_deadline_ms)?;
+        if env_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let same = SameAction {
             action: action_json,
             encoded: self.config.codec.encode_json_str(action_json),
@@ -1576,11 +1580,11 @@ impl SandboxPool {
         env.state = snap_rec.state;
         env.step_idx = snap_rec.step_idx;
         env.generation = env.generation.wrapping_add(1);
+        env.last_eval = None;
+        env.parent_snapshot_id = Some(snapshot_id);
         if self.telemetry.record_trajectories_enabled() {
             env.atif_init = snap_rec.atif_init;
             env.atif_turns = snap_rec.atif_turns;
-            env.last_eval = None;
-            env.parent_snapshot_id = Some(snapshot_id);
         }
         self.telemetry.record_rollback();
         Ok(())

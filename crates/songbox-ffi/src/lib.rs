@@ -482,6 +482,54 @@ pub unsafe extern "C" fn songbox_step_transactional(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_step_with_options(
+    pool: *mut SongBoxPool,
+    env_id: u64,
+    action_json: *const c_char,
+    transactional: i32,
+    fuel_budget: u64,
+    epoch_deadline_ms: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let action = read_c_str(action_json, "action_json")?;
+        let fuel = if fuel_budget == 0 {
+            None
+        } else {
+            Some(fuel_budget)
+        };
+        let deadline = if epoch_deadline_ms == 0 {
+            None
+        } else {
+            Some(epoch_deadline_ms)
+        };
+        let out = if transactional != 0 {
+            (*pool)
+                .0
+                .step_transactional(env_id, action, fuel, deadline)
+        } else {
+            (*pool).0.step(env_id, action, fuel, deadline)
+        }
+        .map_err(|e| e.to_string())?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_step_with_options");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_snapshot(pool: *mut SongBoxPool, env_id: u64) -> u64 {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {

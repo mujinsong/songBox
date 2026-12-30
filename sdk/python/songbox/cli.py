@@ -16,7 +16,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     ev = sub.add_parser("eval", help="Run deterministic business evaluation and fork comparison")
-    ev.add_argument("--env", default="finrisk", help="Built-in env name ('finrisk') or path to .wasm/.yaml/.json")
+    ev.add_argument("--env", default="finrisk", help="Built-in env ('finrisk' or 'ecommerce') or path to .wasm/.yaml/.json")
     ev.add_argument("--policy", default="scripted", help="Policy mode (offline v0.1 supports 'scripted')")
     ev.add_argument("--seed", type=int, default=42, help="Deterministic base seed")
     ev.add_argument("--suite", choices=("all", "selfcheck", "fork"), default="all", help="Evaluation suite to run")

@@ -69,14 +69,14 @@ class NativeSandboxPool:
     def step(
         self,
         env_id: int,
-        action_json: str,
+        action: Any,
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> StepOutcome: ...
     def step_transactional(
         self,
         env_id: int,
-        action_json: str,
+        action: Any,
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> StepOutcome: ...
@@ -91,7 +91,7 @@ class NativeSandboxPool:
     def step_batch_same_action(
         self,
         env_ids: List[int],
-        action_json: str,
+        action: Any,
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,

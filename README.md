@@ -37,6 +37,9 @@ mkdir -p /tmp/sb_outside && cd /tmp/sb_outside
 
 # 3. Inspect failed business cases & post-KYC Branch A/B/C ledger diffs (secrets redacted by default)
 /tmp/sb_venv/bin/python -m songbox replay --run ./runs/demo --failed
+
+# (When MoonBit CLI `moon` is installed) Run the 6-case e-commerce refund suite + cross-order R2 fork diff
+/tmp/sb_venv/bin/python -m songbox eval --env ecommerce --policy scripted --seed 42 --out ./runs/ecom
 ```
 
 - **Replay modes (clearly separated)**:

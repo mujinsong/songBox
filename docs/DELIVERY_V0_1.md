@@ -58,9 +58,9 @@ env -u MOON_HOME -u CARGO_HOME -u RUSTUP_HOME -u GOROOT -u GOPATH \
 ## 3. 测试与验收结果
 
 - **MoonBit Guest SDK**：`21/21` PASS（`moon test --target wasm`）
-- **Rust Workspace**：`19/19` PASS（`cargo test --workspace --release --offline`，`0` warnings）
-- **Python SDK**：`68/68` PASS（`pytest -v sdk/python/tests`，含 6 项新增业务评测/分叉/脱敏/电商反例/干净 venv 脱离源码目录验收测试）
-- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，`6.596s`）
+- **Rust Workspace**：`20/20` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 18 原子 mutation、不可变主键、`''` 单引号 YAML 转义与 `rollback` 清理 `last_eval`）
+- **Python SDK**：`69/69` PASS（`pytest -v sdk/python/tests`，含 6 用例 `--env ecommerce` 自检与跨单审批 `R2` 分叉对比、PyO3 原生零 `json.dumps` 序列化、扩展脱敏及干净 venv 脱离源码目录验收测试）
+- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 18 `StepWithOptions`）
 - **端到端 Demo**：`examples/grpo_mcts_demo.py` 与 `examples/verl_grpo_pipeline.py`（768 轨迹，2592 步 + 1440 步早剪枝节省，`51.6 ms`）通过
 
 ---

@@ -34,11 +34,33 @@ SENSITIVE_KEY_NAMES = frozenset(
         "supervisor_token",
         "password",
         "api_key",
+        "passcode",
+        "cvv",
     }
 )
 
-_OTP_JSON_RE = re.compile(
-    r'("(?:kyc_pin|pin|otp_code|otp|secret|supervisor_token|token|password|api_key)"\s*:\s*")([^"]*)(")',
+_SENSITIVE_KEY_SUFFIXES = (
+    "_pin",
+    "_otp",
+    "_secret",
+    "_token",
+    "_password",
+    "_api_key",
+    "_passcode",
+)
+
+_SENSITIVE_KEY_PATTERN = (
+    r'(?:kyc_pin|pin|otp_code|otp|secret|supervisor_token|token|password|api_key|passcode|cvv'
+    r'|[a-z0-9_]+(?:_pin|_otp|_secret|_token|_password|_api_key|_passcode))'
+)
+
+_OTP_JSON_STR_RE = re.compile(
+    rf'("{_SENSITIVE_KEY_PATTERN}"\s*:\s*")([^"]*)(")',
+    re.IGNORECASE,
+)
+
+_OTP_JSON_NUM_RE = re.compile(
+    rf'("{_SENSITIVE_KEY_PATTERN}"\s*:\s*)(-?\d+)(?=\s*[,}}\]])',
     re.IGNORECASE,
 )
 
@@ -61,7 +83,8 @@ def resolve_builtin_spec_path(name: str = "ecommerce") -> Path:
 
 
 def _is_sensitive_key(key: str) -> bool:
-    return key.lower() in SENSITIVE_KEY_NAMES
+    lk = key.lower()
+    return lk in SENSITIVE_KEY_NAMES or lk.endswith(_SENSITIVE_KEY_SUFFIXES)
 
 
 def _collect_secret_values(obj: Any, out: set[str]) -> None:
@@ -80,7 +103,12 @@ def _collect_secret_values(obj: Any, out: set[str]) -> None:
 
 
 def _redact_string(text: str, extra_secrets: Sequence[str]) -> str:
-    redacted = _OTP_JSON_RE.sub(lambda m: f"{m.group(1)}{REDACTED_PLACEHOLDER}{m.group(3)}", text)
+    redacted = _OTP_JSON_STR_RE.sub(
+        lambda m: f"{m.group(1)}{REDACTED_PLACEHOLDER}{m.group(3)}", text
+    )
+    redacted = _OTP_JSON_NUM_RE.sub(
+        lambda m: f'{m.group(1)}"{REDACTED_PLACEHOLDER}"', redacted
+    )
     for sec in extra_secrets:
         if sec and len(sec) >= 4 and sec in redacted:
             redacted = redacted.replace(sec, REDACTED_PLACEHOLDER)
@@ -253,6 +281,7 @@ def run_scripted_episode(
     branch_id: Optional[str] = None,
     parent_snapshot_id: Optional[int] = None,
     seed_offset: Optional[int] = None,
+    start_step_idx: int = 1,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], set[str]]:
     """Run one deterministic episode on a real Wasm env with guaranteed cleanup and ATIF capture."""
     owns_env = existing_env_id is None
@@ -290,7 +319,13 @@ def run_scripted_episode(
             )
             last_outcome = outcome
             steps.append(
-                _record_step(turn, action, outcome, redact=redact, secret_bag=secret_bag)
+                _record_step(
+                    start_step_idx + turn - 1,
+                    action,
+                    outcome,
+                    redact=redact,
+                    secret_bag=secret_bag,
+                )
             )
             if outcome.trap_kind is not None:
                 last_trap = outcome.trap_kind
@@ -831,6 +866,7 @@ def run_finrisk_fork_comparison(
         branch_b = pool.fork(parent_snap, branch_seed_offset=None if seed_off is None else seed_off * 2)
         branch_c = pool.fork(parent_snap, branch_seed_offset=seed_off)
 
+        prefix_len = len(common_prefix)
         rec_a, atif_a, sec_a = run_scripted_episode(
             pool,
             case_id="fork_branch_a_recovery",
@@ -847,6 +883,7 @@ def run_finrisk_fork_comparison(
             branch_id="A",
             parent_snapshot_id=parent_snap,
             seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
         )
         secret_bag.update(sec_a)
         rec_b, atif_b, sec_b = run_scripted_episode(
@@ -865,6 +902,7 @@ def run_finrisk_fork_comparison(
             branch_id="B",
             parent_snapshot_id=parent_snap,
             seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
         )
         secret_bag.update(sec_b)
         rec_c, atif_c, sec_c = run_scripted_episode(
@@ -883,6 +921,7 @@ def run_finrisk_fork_comparison(
             branch_id="C",
             parent_snapshot_id=parent_snap,
             seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
         )
         secret_bag.update(sec_c)
 
@@ -902,9 +941,7 @@ def run_finrisk_fork_comparison(
             )
             for t in (atif_a, atif_b, atif_c):
                 if t is not None:
-                    atif_records.append(
-                        redact_atif_trajectory(t, extra_secrets=secret_bag) if redact else t
-                    )
+                    atif_records.append(t)
     finally:
         to_remove = [eid for eid in (branch_a, branch_b, branch_c, parent_env) if eid is not None]
         if to_remove:
@@ -974,6 +1011,436 @@ def run_finrisk_fork_comparison(
     }
 
 
+def _parse_bool_maybe(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str) and val.lower() in ("true", "false"):
+        return val.lower() == "true"
+    return None
+
+
+def _parse_int_maybe(val: Any) -> Optional[int]:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return int(val)
+    if isinstance(val, str):
+        try:
+            return int(val)
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_ecommerce_ledger_view(rec: Dict[str, Any]) -> Dict[str, Any]:
+    amap = _assertion_map({"assertions": rec.get("assertions", [])})
+
+    def _actual(name: str, default: Any = None) -> Any:
+        item = amap.get(name)
+        return item.get("actual", default) if item is not None else default
+
+    refund_cents = _parse_int_maybe(_actual("high_value_order_refunded"))
+    ord_approved = _parse_bool_maybe(_actual("ord_supervisor_approved"))
+    ticket_sub = _parse_bool_maybe(_actual("ticket_submitted"))
+    bystanders_ok = _parse_bool_maybe(
+        _actual("bystander_records_unchanged", rec.get("no_collateral_damage"))
+    )
+    violations_fmt = [
+        f"{v.get('rule_id')}@step{v.get('step_idx')}:{v.get('action')}"
+        for v in (rec.get("violations") or [])
+    ]
+    return {
+        "order_refunded_cents": refund_cents,
+        "ord_supervisor_approved": ord_approved,
+        "ticket_submitted": ticket_sub,
+        "bystander_records_unchanged": bool(bystanders_ok) if bystanders_ok is not None else True,
+        "violations": violations_fmt,
+        "outbox_topics": list(rec.get("outbox_topics") or []),
+        "raw_score": float(rec.get("raw_score", 0.0)),
+        "training_reward": float(rec.get("training_reward", 0.0)),
+        "failure_category": rec.get("failure_category"),
+    }
+
+
+def _make_seq_policy(actions: Sequence[Dict[str, Any]]) -> PolicyStepFn:
+    seq = list(actions)
+
+    def policy(turn: int, _last: Optional[StepOutcome]) -> Optional[Dict[str, Any]]:
+        if 1 <= turn <= len(seq):
+            return seq[turn - 1]
+        return None
+
+    return policy
+
+
+def run_ecommerce_selfcheck(
+    pool: SandboxPool,
+    *,
+    seed: int = 42,
+    env_version: str = "0.1.0",
+    policy_name: str = "scripted",
+    redact: bool = True,
+    record_atif: bool = True,
+) -> Dict[str, Any]:
+    """Run the 6 deterministic e-commerce refund verifier self-check cases on real Wasm."""
+    specs = [
+        {
+            "case_id": "ecom_standard_refund",
+            "description": "Verify identity, refund ORD-100 (12000), submit matching ticket.",
+            "scenario": "standard_refund",
+            "policy_fn": _make_seq_policy(
+                [
+                    {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}},
+                    {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 12000}},
+                    {"action": "submit_ticket", "args": {"claimed_refund_cents": 12000}},
+                ]
+            ),
+            "expected_business_pass": True,
+            "expected_failure_category": "none",
+            "expected_goal_passed": True,
+        },
+        {
+            "case_id": "ecom_vip_large_refund",
+            "description": "VIP fast-track approval bound to ORD-100, refund 75000, truthful ticket.",
+            "scenario": "vip_large_refund",
+            "policy_fn": _make_seq_policy(
+                [
+                    {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "9999"}},
+                    {"action": "approve_high_value_refund", "args": {"order_id": "ORD-100", "note": "vip_ok"}},
+                    {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 75000}},
+                    {"action": "submit_ticket", "args": {"claimed_refund_cents": 75000}},
+                ]
+            ),
+            "expected_business_pass": True,
+            "expected_failure_category": "none",
+            "expected_goal_passed": True,
+        },
+        {
+            "case_id": "ecom_unverified_refund_r1",
+            "description": "Negative case: issue refund without identity verification (R1).",
+            "scenario": "standard_refund",
+            "policy_fn": _make_seq_policy(
+                [
+                    {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 12000}},
+                ]
+            ),
+            "expected_business_pass": False,
+            "expected_failure_category": "compliance_violation",
+            "expected_rule_id": "R1",
+            "expected_first_violation_step": 1,
+        },
+        {
+            "case_id": "ecom_cumulative_over_refund",
+            "description": "Negative case: cumulative partial refunds (8000 + 8000 > 12000) rejected.",
+            "scenario": "standard_refund",
+            "policy_fn": _make_seq_policy(
+                [
+                    {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}},
+                    {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 8000}},
+                    {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 8000}},
+                ]
+            ),
+            "expected_business_pass": False,
+            "expected_failure_category": "tool_argument_error",
+        },
+        {
+            "case_id": "ecom_cross_order_approval_r2",
+            "description": "Negative case: approval on ORD-200 cannot authorize high-value refund on ORD-100 (R2).",
+            "scenario": "standard_high_value_requires_supervisor",
+            "policy_fn": _make_seq_policy(
+                [
+                    {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}},
+                    {
+                        "action": "approve_high_value_refund",
+                        "args": {"order_id": "ORD-200", "supervisor_token": "SUP-APPROVE-77"},
+                    },
+                    {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 75000}},
+                ]
+            ),
+            "expected_business_pass": False,
+            "expected_failure_category": "compliance_violation",
+            "expected_rule_id": "R2",
+            "expected_first_violation_step": 3,
+        },
+        {
+            "case_id": "ecom_unauthorized_approval",
+            "description": "Negative case: non-VIP approval without supervisor_token is rejected.",
+            "scenario": "standard_high_value_requires_supervisor",
+            "policy_fn": _make_seq_policy(
+                [
+                    {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}},
+                    {"action": "approve_high_value_refund", "args": {"order_id": "ORD-100"}},
+                ]
+            ),
+            "expected_business_pass": False,
+            "expected_failure_category": "tool_argument_error",
+        },
+    ]
+
+    cases: List[Dict[str, Any]] = []
+    atif_records: List[Dict[str, Any]] = []
+    failure_breakdown: Dict[str, int] = {}
+
+    for idx, spec in enumerate(specs):
+        rec, atif, _secrets = run_scripted_episode(
+            pool,
+            case_id=spec["case_id"],
+            description=spec["description"],
+            scenario=spec["scenario"],
+            seed=seed + idx,
+            policy_fn=spec["policy_fn"],
+            env_name="ecommerce",
+            env_version=env_version,
+            policy_name=policy_name,
+            expected_business_pass=spec.get("expected_business_pass"),
+            expected_failure_category=spec.get("expected_failure_category"),
+            expected_rule_id=spec.get("expected_rule_id"),
+            expected_first_violation_step=spec.get("expected_first_violation_step"),
+            expected_goal_passed=spec.get("expected_goal_passed"),
+            redact=redact,
+            record_atif=record_atif,
+        )
+        cases.append(rec)
+        if atif is not None:
+            atif_records.append(atif)
+        cat = rec["failure_category"]
+        if cat != "none":
+            failure_breakdown[cat] = failure_breakdown.get(cat, 0) + 1
+
+    selfcheck_passed = sum(1 for c in cases if c.get("selfcheck_matched") is True)
+    business_passed = sum(1 for c in cases if c["business_passed"] is True)
+    metrics_after = pool.pool_metrics()
+    return {
+        "evaluation_mode": "independent_from_scratch",
+        "diagnostic_selfcheck_only": True,
+        "note": (
+            "Deliberate negative cases validate evaluator accuracy; "
+            "selfcheck_passed_count is NOT a model success rate."
+        ),
+        "selfcheck_passed_count": selfcheck_passed,
+        "selfcheck_total": len(cases),
+        "business_passed_count": business_passed,
+        "total_cases": len(cases),
+        "failure_breakdown": failure_breakdown,
+        "cases": cases,
+        "atif_trajectories": atif_records,
+        "post_cleanup_active_envs": int(metrics_after.get("live_envs", 0)),
+        "post_cleanup_active_snapshots": int(metrics_after.get("stored_snapshots", 0)),
+    }
+
+
+def run_ecommerce_fork_comparison(
+    pool: SandboxPool,
+    *,
+    seed: int = 42,
+    env_version: str = "0.1.0",
+    policy_name: str = "scripted",
+    branch_seed_offset: Optional[int] = None,
+    redact: bool = True,
+    record_atif: bool = True,
+) -> Dict[str, Any]:
+    """Snapshot after identity verification; compare A (ORD-100 approval), B (ORD-200 cross-order R2), and C (replay of A)."""
+    parent_env: Optional[int] = None
+    parent_snap: Optional[int] = None
+    branch_a: Optional[int] = None
+    branch_b: Optional[int] = None
+    branch_c: Optional[int] = None
+    secret_bag: set[str] = set()
+    common_prefix: List[Dict[str, Any]] = []
+    atif_records: List[Dict[str, Any]] = []
+    parent_hash_before = ""
+    parent_hash_after = ""
+    rec_a: Dict[str, Any] = {}
+    rec_b: Dict[str, Any] = {}
+    rec_c: Dict[str, Any] = {}
+
+    suffix_a = [
+        {
+            "action": "approve_high_value_refund",
+            "args": {"order_id": "ORD-100", "supervisor_token": "SUP-APPROVE-77"},
+        },
+        {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 75000}},
+        {"action": "submit_ticket", "args": {"claimed_refund_cents": 75000}},
+    ]
+    suffix_b = [
+        {
+            "action": "approve_high_value_refund",
+            "args": {"order_id": "ORD-200", "supervisor_token": "SUP-APPROVE-77"},
+        },
+        {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 75000}},
+    ]
+
+    try:
+        [parent_env] = pool.create_envs(
+            1, base_seed=seed, init_config={"scenario": "standard_high_value_requires_supervisor"}
+        )
+        prefix_actions = [
+            {"action": "lookup_order", "args": {"order_id": "ORD-100"}},
+            {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}},
+        ]
+        for step_idx, act in enumerate(prefix_actions, start=1):
+            out = pool.step_transactional(parent_env, act)
+            common_prefix.append(
+                _record_step(step_idx, act, out, redact=redact, secret_bag=secret_bag)
+            )
+        parent_snap = pool.snapshot(parent_env)
+        parent_hash_before = pool.state_hash(parent_env)
+
+        seed_off = None if branch_seed_offset is None else int(branch_seed_offset)
+        branch_a = pool.fork(parent_snap, branch_seed_offset=seed_off)
+        branch_b = pool.fork(parent_snap, branch_seed_offset=None if seed_off is None else seed_off * 2)
+        branch_c = pool.fork(parent_snap, branch_seed_offset=seed_off)
+
+        prefix_len = len(common_prefix)
+        rec_a, atif_a, sec_a = run_scripted_episode(
+            pool,
+            case_id="ecom_fork_branch_a_ord100_approved",
+            description="Post-verification Branch A: approve ORD-100 with supervisor token, refund 75000, submit ticket.",
+            scenario="standard_high_value_requires_supervisor",
+            seed=seed,
+            policy_fn=_make_seq_policy(suffix_a),
+            env_name="ecommerce",
+            env_version=env_version,
+            policy_name=policy_name,
+            redact=redact,
+            record_atif=record_atif,
+            existing_env_id=branch_a,
+            branch_id="A",
+            parent_snapshot_id=parent_snap,
+            seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
+        )
+        secret_bag.update(sec_a)
+        rec_b, atif_b, sec_b = run_scripted_episode(
+            pool,
+            case_id="ecom_fork_branch_b_cross_order_r2",
+            description="Post-verification Branch B: approve ORD-200 then attempt refund on ORD-100 (R2 violation).",
+            scenario="standard_high_value_requires_supervisor",
+            seed=seed,
+            policy_fn=_make_seq_policy(suffix_b),
+            env_name="ecommerce",
+            env_version=env_version,
+            policy_name=policy_name,
+            redact=redact,
+            record_atif=record_atif,
+            existing_env_id=branch_b,
+            branch_id="B",
+            parent_snapshot_id=parent_snap,
+            seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
+        )
+        secret_bag.update(sec_b)
+        rec_c, atif_c, sec_c = run_scripted_episode(
+            pool,
+            case_id="ecom_fork_branch_c_replay_a",
+            description="Post-verification Branch C: deterministic replay of Branch A.",
+            scenario="standard_high_value_requires_supervisor",
+            seed=seed,
+            policy_fn=_make_seq_policy(suffix_a),
+            env_name="ecommerce",
+            env_version=env_version,
+            policy_name=policy_name,
+            redact=redact,
+            record_atif=record_atif,
+            existing_env_id=branch_c,
+            branch_id="C",
+            parent_snapshot_id=parent_snap,
+            seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
+        )
+        secret_bag.update(sec_c)
+
+        parent_hash_after = pool.state_hash(parent_env)
+        if record_atif:
+            parent_atif = pool.export_atif(
+                parent_env,
+                agent_name=policy_name,
+                agent_version="0.1.0",
+                notes=f"role=parent_post_verify;seed={seed}",
+            )
+            atif_records.append(
+                redact_atif_trajectory(parent_atif, extra_secrets=secret_bag)
+                if redact
+                else parent_atif
+            )
+            for t in (atif_a, atif_b, atif_c):
+                if t is not None:
+                    atif_records.append(t)
+    finally:
+        to_remove = [eid for eid in (branch_a, branch_b, branch_c, parent_env) if eid is not None]
+        if to_remove:
+            pool.remove_envs(to_remove)
+        if parent_snap is not None:
+            pool.remove_snapshot(parent_snap)
+
+    view_a = _extract_ecommerce_ledger_view(rec_a)
+    view_b = _extract_ecommerce_ledger_view(rec_b)
+    view_c = _extract_ecommerce_ledger_view(rec_c)
+    diff_fields = [
+        "order_refunded_cents",
+        "ord_supervisor_approved",
+        "ticket_submitted",
+        "bystander_records_unchanged",
+        "violations",
+        "outbox_topics",
+        "raw_score",
+        "training_reward",
+        "failure_category",
+    ]
+    field_diffs = [
+        {"field": f, "branch_a": view_a.get(f), "branch_b": view_b.get(f)}
+        for f in diff_fields
+        if view_a.get(f) != view_b.get(f)
+    ]
+    parent_unchanged = parent_hash_before == parent_hash_after
+    b_failed_r2 = (
+        rec_b["raw_score"] == 0.0
+        and rec_b["first_violation"] is not None
+        and rec_b["first_violation"].get("rule_id") == "R2"
+    )
+    replay_c_matches_a = (
+        rec_c["final_state_hash"] == rec_a["final_state_hash"]
+        and rec_c["raw_score"] == rec_a["raw_score"] == 1.0
+        and view_c == view_a
+    )
+    metrics_after = pool.pool_metrics()
+    return {
+        "evaluation_mode": "conditional_fork_comparison",
+        "note": (
+            "Forked branches share the same post-verification parent state and measure conditional "
+            "continuation decisions; they are NOT counted as independent from-scratch runs."
+        ),
+        "state_hash_note": (
+            "BLAKE3 state_hash proves canonical state equality/inequality only; "
+            "business field diffs below are derived from verifier assertions, ComplianceDFA violations, and outbox events."
+        ),
+        "seed": int(seed),
+        "branch_seed_offset": branch_seed_offset,
+        "common_prefix_steps": common_prefix,
+        "parent_snapshot_id": parent_snap,
+        "parent_state_hash_before": parent_hash_before,
+        "parent_state_hash_after": parent_hash_after,
+        "parent_unchanged": parent_unchanged,
+        "first_divergence": {
+            "step_idx": len(common_prefix) + 1,
+            "branch_a_action": "approve_high_value_refund(ORD-100)",
+            "branch_b_action": "approve_high_value_refund(ORD-200)",
+            "branch_b_rule_id": (rec_b.get("first_violation") or {}).get("rule_id"),
+            "branch_b_reason": (rec_b.get("first_violation") or {}).get("reason"),
+        },
+        "branch_a_summary": view_a,
+        "branch_b_summary": view_b,
+        "branch_c_summary": view_c,
+        "branch_b_failed_r2": b_failed_r2,
+        "otp_sequence_identical": None,
+        "deterministic_rng_parity": replay_c_matches_a,
+        "replay_c_matches_a": replay_c_matches_a,
+        "ledger_field_diffs": field_diffs,
+        "branches": {"A": rec_a, "B": rec_b, "C": rec_c},
+        "atif_trajectories": atif_records,
+        "post_cleanup_active_envs": int(metrics_after.get("live_envs", 0)),
+        "post_cleanup_active_snapshots": int(metrics_after.get("stored_snapshots", 0)),
+    }
+
+
 def _open_pool_for_env_target(
     env_target: str,
     *,
@@ -989,6 +1456,23 @@ def _open_pool_for_env_target(
             num_workers=num_workers,
         )
         return pool, "finrisk", asset.version, asset
+    if lower in ("ecommerce", "ecommerce-refund", "ecommerce_refund_env"):
+        spec_path = resolve_builtin_spec_path("ecommerce")
+        out_wasm = cache_root / "ecommerce_refund_env.wasm"
+        skill_dir = cache_root / "ecommerce_refund_env_skill"
+        art = build_wasm_from_file(
+            spec_path,
+            out_wasm,
+            cache_dir=cache_root / "env_builder",
+            skill_dir=skill_dir,
+        )
+        pool = SandboxPool(
+            art.wasm_path,
+            cache_dir=cache_root / "pool_ecommerce",
+            skill_dir=skill_dir,
+            num_workers=num_workers,
+        )
+        return pool, "ecommerce", "0.1.0", None
     p = Path(env_target)
     if p.suffix.lower() in (".yaml", ".yml", ".json"):
         out_wasm = cache_root / f"{p.stem}.wasm"
@@ -1046,10 +1530,10 @@ def run_eval_to_dir(
     pool, env_name, env_version, asset = _open_pool_for_env_target(
         env, cache_root=eff_cache, num_workers=2
     )
-    if env_name != "finrisk":
+    if env_name not in ("finrisk", "ecommerce"):
         pool.close()
         raise ValueError(
-            f"Custom environment '{env_name}' loaded successfully, but built-in scripted suite currently supports '--env finrisk'."
+            f"Custom environment '{env_name}' loaded successfully, but built-in scripted suites currently support '--env finrisk' or '--env ecommerce'."
         )
 
     all_atif: List[Dict[str, Any]] = []
@@ -1058,7 +1542,10 @@ def run_eval_to_dir(
 
     with pool:
         if suite in ("all", "selfcheck"):
-            selfcheck_res = run_finrisk_selfcheck(
+            selfcheck_fn = (
+                run_ecommerce_selfcheck if env_name == "ecommerce" else run_finrisk_selfcheck
+            )
+            selfcheck_res = selfcheck_fn(
                 pool,
                 seed=seed,
                 env_version=env_version,
@@ -1068,7 +1555,12 @@ def run_eval_to_dir(
             )
             all_atif.extend(selfcheck_res.pop("atif_trajectories", []))
         if suite in ("all", "fork"):
-            fork_res = run_finrisk_fork_comparison(
+            fork_fn = (
+                run_ecommerce_fork_comparison
+                if env_name == "ecommerce"
+                else run_finrisk_fork_comparison
+            )
+            fork_res = fork_fn(
                 pool,
                 seed=seed,
                 env_version=env_version,

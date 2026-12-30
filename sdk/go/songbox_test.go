@@ -1028,6 +1028,27 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 		t.Fatalf("NewCodeModeEngine auto-discover failed: %v", err)
 	}
 	cmAuto.Close()
+
+	// Round 18: StepWithOptions enforces explicit wall-clock EpochDeadlineMs from Go SDK.
+	optEnvs, err := snapCfgPool.CreateEnvs(1, 180, "{}")
+	if err != nil || len(optEnvs) != 1 {
+		t.Fatalf("r18 CreateEnvs failed: %v", err)
+	}
+	optOut, err := snapCfgPool.StepWithOptions(
+		optEnvs[0],
+		`{"action":"__test_infinite_loop","args":{}}`,
+		StepOptions{
+			Transactional:   true,
+			FuelBudget:      5_000_000_000,
+			EpochDeadlineMs: 15,
+		},
+	)
+	if err != nil {
+		t.Fatalf("StepWithOptions failed: %v", err)
+	}
+	if optOut.TrapKind == nil || *optOut.TrapKind != "EpochTimeout" || !optOut.RolledBack {
+		t.Fatalf("expected EpochTimeout + RolledBack, got %+v", optOut)
+	}
 }
 
 func fmtString(v any) string {

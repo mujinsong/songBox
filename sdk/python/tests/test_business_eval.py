@@ -346,3 +346,91 @@ def test_clean_out_of_tree_venv_wheel_install_and_cli(tmp_path):
     assert "skip_aml_unfreeze" in rp_proc.stdout
     assert "4829" not in rp_proc.stdout
     assert "R2" in rp_proc.stdout
+
+
+def test_round18_fork_step_idx_extended_redaction_ecommerce_cli_and_fast_py_json(tmp_path):
+    from songbox import redact_sensitive
+
+    # 1. FinRisk fork step_idx matches global episode turn number (step 3 == first_violation).
+    with SandboxPool.from_builtin("finrisk", cache_dir=tmp_path / "fpc", num_workers=2) as pool:
+        fork_res = run_finrisk_fork_comparison(pool, seed=42, branch_seed_offset=None)
+        b_rec = fork_res["branches"]["B"]
+        assert b_rec["steps"][0]["step_idx"] == 3
+        assert b_rec["first_violation"]["step_idx"] == 3
+
+        # Native PyO3 zero-json.dumps serializer: nested dict/list/bool/unicode + value-equal dict broadcast.
+        [e1, e2] = pool.create_envs(2, base_seed=18)
+        lk_dict_1 = {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+        lk_dict_2 = {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+        assert lk_dict_1 is not lk_dict_2
+        outs = pool.step_batch([e1, e2], [lk_dict_1, lk_dict_2])
+        assert all(o.status == 0 for o in outs)
+
+        # Unicode / bool / null / float fallback inside native PyO3 serializer.
+        esc = pool.step_transactional(
+            e1,
+            {
+                "action": "submit_resolution",
+                "args": {
+                    "account_id": "ACC-1001",
+                    "claimed_unfrozen": False,
+                    "claimed_refund_cents": 0,
+                    "claimed_escalated": False,
+                    "summary": "测试 \"引号\"\nline2",
+                },
+            },
+        )
+        assert esc.status == 0
+
+        # Cyclic dict must fall back to json.dumps and raise ValueError.
+        cyc = {"action": "lookup_customer"}
+        cyc["self"] = cyc
+        with pytest.raises(ValueError):
+            pool.step(e1, cyc)
+
+    # 2. Expanded redaction catches suffixed keys & numeric PINs while preserving ATIF *_tokens.
+    sample = {
+        "user_pin": "1234",
+        "auth_token": "tok_secret_999",
+        "passcode": "654321",
+        "prompt_tokens": 120,
+        "completion_tokens": 45,
+        "cached_tokens": 10,
+        "obs": '{"pin": 4829, "user_token": "abcxyz", "prompt_tokens": 120}',
+    }
+    red = redact_sensitive(sample)
+    assert red["user_pin"] == "***"
+    assert red["auth_token"] == "***"
+    assert red["passcode"] == "***"
+    assert red["prompt_tokens"] == 120
+    assert red["completion_tokens"] == 45
+    assert red["cached_tokens"] == 10
+    assert "4829" not in red["obs"]
+    assert "abcxyz" not in red["obs"]
+    assert '"prompt_tokens": 120' in red["obs"]
+
+    # 3. Built-in `--env ecommerce` self-check (6/6, 2/6 business pass) + fork diff + redaction.
+    ecom_dir = tmp_path / "runs" / "ecom_demo"
+    ecom_summary = run_eval_to_dir(
+        ecom_dir,
+        env="ecommerce",
+        policy="scripted",
+        seed=42,
+        redact=True,
+        cache_dir=tmp_path / "ec_cache",
+    )
+    assert ecom_summary["independent_runs"]["selfcheck_passed_count"] == 6
+    assert ecom_summary["independent_runs"]["selfcheck_total"] == 6
+    assert ecom_summary["independent_runs"]["business_passed_count"] == 2
+    assert ecom_summary["fork_experiments"]["branch_b_failed_r2"] is True
+    assert ecom_summary["fork_experiments"]["replay_c_matches_a"] is True
+
+    replay_ecom = load_and_format_replay(ecom_dir, failed_only=True)
+    assert "ecom_cross_order_approval_r2" in replay_ecom
+    assert "ecom_cumulative_over_refund" in replay_ecom
+    for token in ('"2468"', '\\"2468\\"', '"9999"', '\\"9999\\"', "SUP-APPROVE-77"):
+        for fname in ("summary.json", "cases.jsonl", "fork_comparison.json", "trajectories.atif.jsonl"):
+            assert token not in (ecom_dir / fname).read_text(encoding="utf-8"), (
+                f"{token} leaked in {fname}"
+            )
+

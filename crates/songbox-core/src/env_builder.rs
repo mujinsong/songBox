@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v3";
+const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v4";
 const ALLOWED_CAPABILITIES: &[&str] = &["clock", "rng", "memfs", "http_stub", "http", "outbox"];
 static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -479,7 +479,8 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
             });
             continue;
         }
-        if indent == 0 && (trimmed_rest == "---" || trimmed_rest == "...") {
+        let doc_marker = strip_inline_comment(rest);
+        if indent == 0 && (doc_marker == "---" || doc_marker == "...") {
             continue;
         }
         lines.push(YamlLine {
@@ -548,7 +549,8 @@ fn strip_inline_comment(s: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut prev_ws = true;
-    for (idx, ch) in s.char_indices() {
+    let mut it = s.char_indices().peekable();
+    while let Some((idx, ch)) = it.next() {
         if let Some(q) = quote {
             if q == '"' {
                 if escaped {
@@ -559,7 +561,11 @@ fn strip_inline_comment(s: &str) -> &str {
                     quote = None;
                 }
             } else if ch == '\'' {
-                quote = None;
+                if matches!(it.peek(), Some(&(_, '\''))) {
+                    it.next();
+                } else {
+                    quote = None;
+                }
             }
             prev_ws = false;
             continue;
@@ -586,7 +592,9 @@ fn split_yaml_mapping(content: &str) -> Option<(&str, &str)> {
     let mut escaped = false;
     let mut depth = 0usize;
     let chars: Vec<(usize, char)> = content.char_indices().collect();
-    for (i, &(idx, ch)) in chars.iter().enumerate() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (idx, ch) = chars[i];
         if let Some(q) = quote {
             if q == '"' {
                 if escaped {
@@ -597,8 +605,13 @@ fn split_yaml_mapping(content: &str) -> Option<(&str, &str)> {
                     quote = None;
                 }
             } else if ch == '\'' {
+                if i + 1 < chars.len() && chars[i + 1].1 == '\'' {
+                    i += 2;
+                    continue;
+                }
                 quote = None;
             }
+            i += 1;
             continue;
         }
         match ch {
@@ -621,6 +634,7 @@ fn split_yaml_mapping(content: &str) -> Option<(&str, &str)> {
             }
             _ => {}
         }
+        i += 1;
     }
     None
 }
@@ -1925,6 +1939,19 @@ impl EnvSpec {
                         mut_spec.target
                     )));
                 }
+                match &target_op {
+                    ResolvedOperand::RowCol { table, col, .. }
+                    | ResolvedOperand::TableCell { table, col, .. } => {
+                        let tbl = idx.table_map[table.as_str()];
+                        if col == &tbl.key_field {
+                            return Err(SongBoxError::InvalidArgument(format!(
+                                "{ctx}: cannot mutate primary key column `{}` of table `{}`",
+                                tbl.key_field, tbl.name
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
                 let val_op = idx.resolve_operand(
                     &mut_spec.value,
                     Some(&param_map),
@@ -2766,125 +2793,156 @@ pub fn guest_canonical_state() -> Int32 {
                 }
             }
 
-            // 6. Mutations.
-            for (mi, mut_spec) in tool.mutations.iter().enumerate() {
-                let target_op = idx.resolve_operand(
-                    &Value::String(mut_spec.target.clone()),
-                    None,
-                    Some(&binding_map),
-                    "mutation.target",
-                )?;
-                let val_op = idx.resolve_operand(
-                    &mut_spec.value,
-                    Some(&param_map),
-                    Some(&binding_map),
-                    "mutation.value",
-                )?;
-                let v_expr = val_op.emit_mbt(&ctx);
-                let val_var = if mut_spec.op == MutationOp::Set
-                    && !matches!(val_op, ResolvedOperand::LitStr(_))
-                {
-                    let enums = target_enum_values(&idx, &target_op);
-                    if !enums.is_empty() {
-                        let allowed_list: Vec<String> =
-                            enums.iter().map(|s| mbt_str_lit(s)).collect();
-                        writeln!(out, "      let mval_{mi} = {v_expr}").unwrap();
-                        writeln!(
-                            out,
-                            "      if !str_contains([{}], mval_{mi}) {{ return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"INVALID_ENUM\", action_name, {}), false) }}",
-                            allowed_list.join(", "),
-                            mbt_str_lit(&format!("invalid enum value for {}", mut_spec.target))
-                        )
-                        .unwrap();
-                        format!("mval_{mi}")
-                    } else {
-                        v_expr
-                    }
-                } else {
-                    v_expr
-                };
-                match target_op {
-                    ResolvedOperand::StateField { field, .. } => match mut_spec.op {
-                        MutationOp::Set => {
-                            writeln!(out, "      self.st_{field} = {val_var}").unwrap();
-                        }
-                        MutationOp::Add => {
-                            writeln!(out, "      self.st_{field} = self.st_{field} + ({val_var})")
-                                .unwrap();
-                        }
-                        MutationOp::Sub => {
-                            writeln!(out, "      self.st_{field} = self.st_{field} - ({val_var})")
-                                .unwrap();
-                        }
-                    },
+            // 6. All-or-nothing atomic mutations (Phase 6a preflight -> Phase 6b apply/rollback).
+            struct ResolvedMutation {
+                op: MutationOp,
+                target_str: String,
+                target: ResolvedOperand,
+                val: ResolvedOperand,
+                v_expr: String,
+                enums: Vec<String>,
+                needs_enum_check: bool,
+                deferred_enum: bool,
+            }
+            fn operand_depends_on_targets(val: &ResolvedOperand, prior: &[&ResolvedOperand]) -> bool {
+                prior.iter().any(|t| match (val, t) {
+                    (
+                        ResolvedOperand::StateField { field: vf, .. },
+                        ResolvedOperand::StateField { field: tf, .. },
+                    ) => vf == tf,
+                    (
+                        ResolvedOperand::RowCol { table: vt, col: vc, .. }
+                        | ResolvedOperand::TableCell { table: vt, col: vc, .. },
+                        ResolvedOperand::RowCol { table: tt, col: tc, .. }
+                        | ResolvedOperand::TableCell { table: tt, col: tc, .. },
+                    ) => vt == tt && vc == tc,
+                    _ => false,
+                })
+            }
+            fn mutation_lvalue(mi: usize, target: &ResolvedOperand) -> String {
+                match target {
+                    ResolvedOperand::StateField { field, .. } => format!("self.st_{field}"),
                     ResolvedOperand::RowCol {
                         binding,
                         table,
                         col,
                         ..
-                    } => match mut_spec.op {
-                        MutationOp::Set => {
-                            writeln!(
-                                out,
-                                "      self.tbl_{table}[idx_{binding}].col_{col} = {val_var}"
-                            )
-                            .unwrap();
-                        }
-                        MutationOp::Add => {
-                            writeln!(
-                                out,
-                                "      self.tbl_{table}[idx_{binding}].col_{col} = self.tbl_{table}[idx_{binding}].col_{col} + ({val_var})"
-                            )
-                            .unwrap();
-                        }
-                        MutationOp::Sub => {
-                            writeln!(
-                                out,
-                                "      self.tbl_{table}[idx_{binding}].col_{col} = self.tbl_{table}[idx_{binding}].col_{col} - ({val_var})"
-                            )
-                            .unwrap();
-                        }
-                    },
-                    ResolvedOperand::TableCell {
-                        table, key, col, ..
-                    } => {
-                        writeln!(
-                            out,
-                            "      let midx_{mi} = find_row_{table}(self.tbl_{table}, {})",
-                            mbt_str_lit(&key)
-                        )
-                        .unwrap();
-                        writeln!(
-                            out,
-                            "      if midx_{mi} < 0 {{ return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"NOT_FOUND\", action_name, {}), false) }}",
-                            mbt_str_lit(&format!("row {key} not found in {table}"))
-                        )
-                        .unwrap();
-                        match mut_spec.op {
-                            MutationOp::Set => {
-                                writeln!(
-                                    out,
-                                    "      self.tbl_{table}[midx_{mi}].col_{col} = {val_var}"
-                                )
-                                .unwrap();
-                            }
-                            MutationOp::Add => {
-                                writeln!(
-                                    out,
-                                    "      self.tbl_{table}[midx_{mi}].col_{col} = self.tbl_{table}[midx_{mi}].col_{col} + ({val_var})"
-                                )
-                                .unwrap();
-                            }
-                            MutationOp::Sub => {
-                                writeln!(
-                                    out,
-                                    "      self.tbl_{table}[midx_{mi}].col_{col} = self.tbl_{table}[midx_{mi}].col_{col} - ({val_var})"
-                                )
-                                .unwrap();
-                            }
-                        }
+                    } => format!("self.tbl_{table}[idx_{binding}].col_{col}"),
+                    ResolvedOperand::TableCell { table, col, .. } => {
+                        format!("self.tbl_{table}[midx_{mi}].col_{col}")
                     }
                     _ => unreachable!(),
+                }
+            }
+            let mut resolved_muts: Vec<ResolvedMutation> = Vec::with_capacity(tool.mutations.len());
+            for mut_spec in &tool.mutations {
+                let target = idx.resolve_operand(
+                    &Value::String(mut_spec.target.clone()),
+                    None,
+                    Some(&binding_map),
+                    "mutation.target",
+                )?;
+                let val = idx.resolve_operand(
+                    &mut_spec.value,
+                    Some(&param_map),
+                    Some(&binding_map),
+                    "mutation.value",
+                )?;
+                let v_expr = val.emit_mbt(&ctx);
+                let enums = if mut_spec.op == MutationOp::Set
+                    && !matches!(val, ResolvedOperand::LitStr(_))
+                {
+                    target_enum_values(&idx, &target).to_vec()
+                } else {
+                    Vec::new()
+                };
+                let needs_enum_check = !enums.is_empty();
+                let deferred_enum = if needs_enum_check {
+                    let prior_targets: Vec<&ResolvedOperand> =
+                        resolved_muts.iter().map(|rm| &rm.target).collect();
+                    operand_depends_on_targets(&val, &prior_targets)
+                } else {
+                    false
+                };
+                resolved_muts.push(ResolvedMutation {
+                    op: mut_spec.op,
+                    target_str: mut_spec.target.clone(),
+                    target,
+                    val,
+                    v_expr,
+                    enums,
+                    needs_enum_check,
+                    deferred_enum,
+                });
+            }
+            // Phase 6a: Pre-validate all TableCell row lookups & non-dependent enum constraints.
+            for (mi, rm) in resolved_muts.iter().enumerate() {
+                if let ResolvedOperand::TableCell { table, key, .. } = &rm.target {
+                    writeln!(
+                        out,
+                        "      let midx_{mi} = find_row_{table}(self.tbl_{table}, {})",
+                        mbt_str_lit(key)
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "      if midx_{mi} < 0 {{ return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"NOT_FOUND\", action_name, {}), false) }}",
+                        mbt_str_lit(&format!("row {key} not found in {table}"))
+                    )
+                    .unwrap();
+                }
+                if rm.needs_enum_check && !rm.deferred_enum {
+                    let allowed_list: Vec<String> =
+                        rm.enums.iter().map(|s| mbt_str_lit(s)).collect();
+                    writeln!(out, "      let mval_{mi} = {}", rm.v_expr).unwrap();
+                    writeln!(
+                        out,
+                        "      if !str_contains([{}], mval_{mi}) {{ return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"INVALID_ENUM\", action_name, {}), false) }}",
+                        allowed_list.join(", "),
+                        mbt_str_lit(&format!("invalid enum value for {}", rm.target_str))
+                    )
+                    .unwrap();
+                }
+            }
+            // Phase 6b: Apply writes with rollback backups only if a later deferred enum check exists.
+            let last_deferred_enum = resolved_muts
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, rm)| rm.deferred_enum)
+                .map(|(mi, _)| mi);
+            for (mi, rm) in resolved_muts.iter().enumerate() {
+                let lval = mutation_lvalue(mi, &rm.target);
+                if last_deferred_enum.is_some_and(|last| mi < last) {
+                    writeln!(out, "      let prev_mut_{mi} = {lval}").unwrap();
+                }
+                let rhs = if rm.needs_enum_check && rm.deferred_enum {
+                    let allowed_list: Vec<String> =
+                        rm.enums.iter().map(|s| mbt_str_lit(s)).collect();
+                    writeln!(out, "      let mval_{mi} = {}", rm.v_expr).unwrap();
+                    writeln!(out, "      if !str_contains([{}], mval_{mi}) {{", allowed_list.join(", ")).unwrap();
+                    for k in (0..mi).rev() {
+                        let klval = mutation_lvalue(k, &resolved_muts[k].target);
+                        writeln!(out, "        {klval} = prev_mut_{k}").unwrap();
+                    }
+                    writeln!(
+                        out,
+                        "        return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"INVALID_ENUM\", action_name, {}), false)",
+                        mbt_str_lit(&format!("invalid enum value for {}", rm.target_str))
+                    )
+                    .unwrap();
+                    writeln!(out, "      }}").unwrap();
+                    format!("mval_{mi}")
+                } else if rm.needs_enum_check {
+                    format!("mval_{mi}")
+                } else {
+                    let _ = &rm.val;
+                    rm.v_expr.clone()
+                };
+                match rm.op {
+                    MutationOp::Set => writeln!(out, "      {lval} = {rhs}").unwrap(),
+                    MutationOp::Add => writeln!(out, "      {lval} = {lval} + ({rhs})").unwrap(),
+                    MutationOp::Sub => writeln!(out, "      {lval} = {lval} - ({rhs})").unwrap(),
                 }
             }
 

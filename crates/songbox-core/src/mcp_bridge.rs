@@ -606,7 +606,8 @@ fn strip_yaml_inline_comment(s: &str) -> &str {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut prev_ws = true;
-    for (idx, ch) in s.char_indices() {
+    let mut it = s.char_indices().peekable();
+    while let Some((idx, ch)) = it.next() {
         if let Some(q) = quote {
             if q == '"' {
                 if escaped {
@@ -617,7 +618,11 @@ fn strip_yaml_inline_comment(s: &str) -> &str {
                     quote = None;
                 }
             } else if ch == '\'' {
-                quote = None;
+                if matches!(it.peek(), Some(&(_, '\''))) {
+                    it.next();
+                } else {
+                    quote = None;
+                }
             }
             prev_ws = false;
             continue;
@@ -657,14 +662,23 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for (idx, ch) in s.char_indices() {
+    let mut it = s.char_indices().peekable();
+    while let Some((idx, ch)) = it.next() {
         if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if q == '"' && ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
+            if q == '"' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            } else if ch == '\'' {
+                if matches!(it.peek(), Some(&(_, '\''))) {
+                    it.next();
+                } else {
+                    quote = None;
+                }
             }
             continue;
         }

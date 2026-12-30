@@ -549,6 +549,44 @@ func (p *Pool) StepTransactional(envID uint64, actionJSON string, fuelBudget uin
 	return out, nil
 }
 
+// StepOptions configures per-step transactional rollback, fuel, and wall-clock epoch limits.
+type StepOptions struct {
+	Transactional   bool
+	FuelBudget      uint64
+	EpochDeadlineMs uint64
+}
+
+// StepWithOptions executes a single step with explicit transactional, fuel, and epoch deadline settings.
+func (p *Pool) StepWithOptions(envID uint64, actionJSON string, opts StepOptions) (StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return StepOutcome{}, err
+	}
+	cAct := C.CString(actionJSON)
+	defer C.free(unsafe.Pointer(cAct))
+	txFlag := C.int32_t(0)
+	if opts.Transactional {
+		txFlag = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_step_with_options(
+		p.ptr,
+		C.uint64_t(envID),
+		cAct,
+		txFlag,
+		C.uint64_t(opts.FuelBudget),
+		C.uint64_t(opts.EpochDeadlineMs),
+	)
+	if raw == nil {
+		return StepOutcome{}, lastError()
+	}
+	var out StepOutcome
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return StepOutcome{}, err
+	}
+	return out, nil
+}
+
 // Snapshot captures an atomic (Memory, Globals, HostCtx) TripletSnapshot.
 func (p *Pool) Snapshot(envID uint64) (uint64, error) {
 	if err := p.checkOpen(); err != nil {

@@ -26,7 +26,16 @@ def _sync_repo_assets() -> None:
         / "finrisk_env.wasm"
     )
     artifact_wasm = REPO_ROOT / "artifacts" / "finrisk_env.wasm"
-    src_wasm = artifact_wasm if artifact_wasm.is_file() else built_wasm
+    if built_wasm.is_file() and artifact_wasm.is_file():
+        src_wasm = (
+            built_wasm
+            if built_wasm.stat().st_mtime > artifact_wasm.stat().st_mtime
+            else artifact_wasm
+        )
+    elif built_wasm.is_file():
+        src_wasm = built_wasm
+    else:
+        src_wasm = artifact_wasm
     src_skill = REPO_ROOT / "moonbit" / "guest-sdk" / "src" / "finrisk_env" / "SKILL.md"
     src_ecom = REPO_ROOT / "examples" / "ecommerce_refund_env.yaml"
 
@@ -37,6 +46,8 @@ def _sync_repo_assets() -> None:
     ]
     for src, dst in copies:
         if src.is_file():
+            if dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime > src.stat().st_mtime:
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 

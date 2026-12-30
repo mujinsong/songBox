@@ -41,6 +41,9 @@ char* songbox_step(SongBoxPool* pool, uint64_t env_id, const char* action_json, 
 /* Executes a single transactional step (auto-rollback on trap); returns StepOutcome JSON. */
 char* songbox_step_transactional(SongBoxPool* pool, uint64_t env_id, const char* action_json, uint64_t fuel_budget);
 
+/* Executes a single step with explicit transactional flag, fuel budget, and epoch deadline in ms (0 = default). */
+char* songbox_step_with_options(SongBoxPool* pool, uint64_t env_id, const char* action_json, int32_t transactional, uint64_t fuel_budget, uint64_t epoch_deadline_ms);
+
 /* Captures an atomic TripletSnapshot (Memory + Globals + HostCtx); returns snapshot ID (0 on error). */
 uint64_t songbox_snapshot(SongBoxPool* pool, uint64_t env_id);
 
