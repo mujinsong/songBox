@@ -3750,3 +3750,42 @@ tools:
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round19_http_stub_memo_eviction_after_512_nonces() {
+    use songbox_core::host_bus::SemanticStubRegistry;
+    use std::sync::Arc;
+
+    let mut reg = SemanticStubRegistry::new();
+    reg.register(
+        "/v1/aml",
+        r#"{"account_id":"ACC-1001"}"#,
+        r#"{"risk_score":12}"#,
+    );
+    let resp: Arc<str> = Arc::from(r#"{"risk_score":12}"#);
+
+    // Fill raw_memo beyond MAX_RAW_STUB_MEMO_ENTRIES (512) using distinct ephemeral nonces.
+    for i in 0..600usize {
+        let req = format!(r#"{{"account_id":"ACC-1001","nonce":"n-{i}"}}"#);
+        reg.cache_raw(&req, "/v1/aml", Some(Arc::clone(&resp)));
+    }
+
+    // Previously, cache_raw froze permanently at entry 512 so entry 599 never cached.
+    let late_req = r#"{"account_id":"ACC-1001","nonce":"n-599"}"#;
+    let hit = reg
+        .lookup_raw(late_req)
+        .expect("entry inserted after 512 nonces must hit raw_memo");
+    assert_eq!(hit.0.as_ref(), "/v1/aml");
+    assert_eq!(hit.1.as_deref(), Some(r#"{"risk_score":12}"#));
+
+    // Old evicted entry from epoch 0 should be absent after generational clear.
+    let early_req = r#"{"account_id":"ACC-1001","nonce":"n-0"}"#;
+    assert!(
+        reg.lookup_raw(early_req).is_none(),
+        "expected evicted epoch-0 entry n-0 to be cleared after 512 cap"
+    );
+
+    // Verify canonical semantic stub registry remains completely intact.
+    let parsed: serde_json::Value = serde_json::from_str(early_req).unwrap();
+    assert_eq!(reg.lookup("/v1/aml", &parsed), Some(r#"{"risk_score":12}"#));
+}

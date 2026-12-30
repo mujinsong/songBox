@@ -58,13 +58,13 @@ class NativeSandboxPool:
         self,
         count: int,
         base_seed: int = 42,
-        init_config_json: str = "{}",
+        init_config_json: Any = "{}",
     ) -> List[int]: ...
     def reset_batch(
         self,
         env_ids: List[int],
         seeds: List[int],
-        config_jsons: List[str],
+        config_jsons: Any,
     ) -> List[StepOutcome]: ...
     def step(
         self,

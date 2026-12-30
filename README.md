@@ -40,6 +40,9 @@ mkdir -p /tmp/sb_outside && cd /tmp/sb_outside
 
 # (When MoonBit CLI `moon` is installed) Run the 6-case e-commerce refund suite + cross-order R2 fork diff
 /tmp/sb_venv/bin/python -m songbox eval --env ecommerce --policy scripted --seed 42 --out ./runs/ecom
+
+# Run declarative eval_cases / fork_experiment against any custom YAML/JSON/Wasm environment
+/tmp/sb_venv/bin/python -m songbox eval --env ./my_env.yaml --cases ./my_cases.yaml --policy scripted --seed 42 --out ./runs/custom
 ```
 
 - **Replay modes (clearly separated)**:

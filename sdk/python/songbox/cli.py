@@ -17,6 +17,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     ev = sub.add_parser("eval", help="Run deterministic business evaluation and fork comparison")
     ev.add_argument("--env", default="finrisk", help="Built-in env ('finrisk' or 'ecommerce') or path to .wasm/.yaml/.json")
+    ev.add_argument("--cases", default=None, help="Optional YAML/JSON file containing declarative eval_cases / fork_experiment")
     ev.add_argument("--policy", default="scripted", help="Policy mode (offline v0.1 supports 'scripted')")
     ev.add_argument("--seed", type=int, default=42, help="Deterministic base seed")
     ev.add_argument("--suite", choices=("all", "selfcheck", "fork"), default="all", help="Evaluation suite to run")
@@ -38,6 +39,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         summary = run_eval_to_dir(
             args.out,
             env=args.env,
+            cases_path=args.cases,
             policy=args.policy,
             seed=args.seed,
             suite=args.suite,
@@ -53,9 +55,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 f"(business passed: {indep['business_passed_count']}/{indep['total_cases']}; diagnostic only)"
             )
         if fork is not None:
+            rule_label = fork.get("branch_b_expected_rule_id") or "R2"
             print(
                 f"Fork check: parent_unchanged={fork['parent_unchanged']}, "
-                f"branch_b_failed_r2={fork['branch_b_failed_r2']}, "
+                f"branch_b_failed_{rule_label.lower()}={fork['branch_b_failed_r2']}, "
                 f"replay_c_matches_a={fork['replay_c_matches_a']}, "
                 f"otp_sequence_identical={fork['otp_sequence_identical']}"
             )

@@ -401,16 +401,20 @@ impl PySandboxPool {
         }
     }
 
-    #[pyo3(signature = (count, base_seed = 42, init_config_json = "{}"))]
+    #[pyo3(signature = (count, base_seed = 42, init_config_json = None))]
     fn create_envs(
         &self,
         py: Python<'_>,
         count: usize,
         base_seed: u64,
-        init_config_json: &str,
+        init_config_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<u64>> {
         let pool = self.pool()?;
-        let cfg = init_config_json.to_string();
+        let cfg = match init_config_json {
+            None => "{}".to_string(),
+            Some(c) if c.is_none() => "{}".to_string(),
+            Some(c) => encode_single_py_action(py, c)?,
+        };
         py.allow_threads(|| pool.create_envs(count, base_seed, &cfg))
             .map_err(py_err)
     }
@@ -420,11 +424,56 @@ impl PySandboxPool {
         py: Python<'_>,
         env_ids: Vec<u64>,
         seeds: Vec<u64>,
-        config_jsons: Vec<String>,
+        config_jsons: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyStepOutcome>> {
+        if config_jsons.is_instance_of::<PyString>()
+            || config_jsons.is_instance_of::<PyBytes>()
+            || config_jsons.is_instance_of::<PyByteArray>()
+            || config_jsons.is_instance_of::<PyDict>()
+        {
+            return Err(PyTypeError::new_err(
+                "config_jsons must be a sequence of config dicts or JSON strings, not a bare str/bytes/dict",
+            ));
+        }
+        let cap = if let Ok(py_list) = config_jsons.downcast::<PyList>() {
+            py_list.len()
+        } else if let Ok(py_tuple) = config_jsons.downcast::<PyTuple>() {
+            py_tuple.len()
+        } else {
+            0
+        };
+        let mut encoded: Vec<String> = Vec::with_capacity(cap);
+        let mut last_obj: Option<Py<PyAny>> = None;
+        let mut last_encoded: Option<String> = None;
+        let mut push_cfg = |item: Bound<'_, PyAny>| -> PyResult<()> {
+            if let Some(ref prev) = last_obj {
+                if item.as_ptr() == prev.as_ptr() {
+                    encoded.push(last_encoded.as_ref().unwrap().clone());
+                    return Ok(());
+                }
+            }
+            let s = encode_single_py_action(py, &item)?;
+            last_obj = Some(item.unbind());
+            last_encoded = Some(s.clone());
+            encoded.push(s);
+            Ok(())
+        };
+        if let Ok(py_list) = config_jsons.downcast::<PyList>() {
+            for item in py_list.iter() {
+                push_cfg(item)?;
+            }
+        } else if let Ok(py_tuple) = config_jsons.downcast::<PyTuple>() {
+            for item in py_tuple.iter() {
+                push_cfg(item)?;
+            }
+        } else {
+            for item in config_jsons.try_iter()? {
+                push_cfg(item?)?;
+            }
+        }
         let pool = self.pool()?;
         let res = py
-            .allow_threads(|| pool.reset_batch(&env_ids, &seeds, &config_jsons))
+            .allow_threads(|| pool.reset_batch(&env_ids, &seeds, &encoded))
             .map_err(py_err)?;
         Ok(res.into_iter().map(PyStepOutcome::from).collect())
     }

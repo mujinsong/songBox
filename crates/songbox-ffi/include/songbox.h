@@ -32,8 +32,14 @@ char* songbox_reset_batch(SongBoxPool* pool, const char* env_ids_json, const cha
 /* Executes a vectorized parallel batch of steps; returns JSON array of StepOutcome. */
 char* songbox_step_batch(SongBoxPool* pool, const char* env_ids_json, const char* actions_json, int32_t transactional, uint64_t fuel_budget);
 
+/* Executes a vectorized parallel batch of steps with explicit epoch deadline in ms (0 = default). */
+char* songbox_step_batch_with_options(SongBoxPool* pool, const char* env_ids_json, const char* actions_json, int32_t transactional, uint64_t fuel_budget, uint64_t epoch_deadline_ms);
+
 /* Executes a vectorized parallel broadcast step using raw uint64_t env IDs with zero JSON array marshaling. */
 char* songbox_step_batch_same_action(SongBoxPool* pool, const uint64_t* env_ids, size_t count, const char* action_json, int32_t transactional, uint64_t fuel_budget);
+
+/* Executes a vectorized parallel broadcast step with explicit epoch deadline in ms (0 = default). */
+char* songbox_step_batch_same_action_with_options(SongBoxPool* pool, const uint64_t* env_ids, size_t count, const char* action_json, int32_t transactional, uint64_t fuel_budget, uint64_t epoch_deadline_ms);
 
 /* Executes a single non-transactional step; returns StepOutcome JSON. */
 char* songbox_step(SongBoxPool* pool, uint64_t env_id, const char* action_json, uint64_t fuel_budget);

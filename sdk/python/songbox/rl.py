@@ -107,6 +107,7 @@ class GRPOGroupRunner:
         branch_seed_offset: Optional[int] = 1_000,
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
         cleanup_branches: bool = False,
         record_atif: bool = False,
         agent_name: Optional[str] = None,
@@ -153,6 +154,7 @@ class GRPOGroupRunner:
                     step_actions,
                     transactional=transactional,
                     fuel_budget=fuel_budget,
+                    epoch_deadline_ms=epoch_deadline_ms,
                 )
                 steps_executed += len(outcomes)
 
@@ -226,6 +228,7 @@ class GRPOGroupRunner:
         branch_seed_offset: Optional[int] = 1_000,
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
         cleanup_branches: bool = True,
         record_atif: bool = False,
         agent_name: Optional[str] = None,
@@ -280,6 +283,7 @@ class GRPOGroupRunner:
                             p_acts,
                             transactional=transactional,
                             fuel_budget=fuel_budget,
+                            epoch_deadline_ms=epoch_deadline_ms,
                         )
                         for o in prefix_outs:
                             if o.status != 0 or o.trap_kind is not None:
@@ -341,6 +345,7 @@ class GRPOGroupRunner:
                     step_actions,
                     transactional=transactional,
                     fuel_budget=fuel_budget,
+                    epoch_deadline_ms=epoch_deadline_ms,
                 )
                 for flat, out in zip(step_flat_idx, outcomes):
                     p_idx = flat // group_size
@@ -448,6 +453,7 @@ class VectorSandboxEnv:
         pruned_reward: float = -1.0,
         transactional: bool = True,
         fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
         autoreset: bool = False,
         record_atif: bool = False,
         agent_name: Optional[str] = None,
@@ -469,6 +475,7 @@ class VectorSandboxEnv:
         self.pruned_reward = float(pruned_reward)
         self.transactional = transactional
         self.fuel_budget = fuel_budget
+        self.epoch_deadline_ms = epoch_deadline_ms
         self.autoreset = bool(autoreset)
         self.record_atif = bool(record_atif)
         self.agent_name = agent_name
@@ -569,6 +576,7 @@ class VectorSandboxEnv:
                 step_actions,
                 transactional=self.transactional,
                 fuel_budget=self.fuel_budget,
+                epoch_deadline_ms=self.epoch_deadline_ms,
             )
 
             for i, out in zip(active_idx, active_outcomes):

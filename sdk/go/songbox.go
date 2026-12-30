@@ -587,6 +587,92 @@ func (p *Pool) StepWithOptions(envID uint64, actionJSON string, opts StepOptions
 	return out, nil
 }
 
+// StepBatchWithOptions runs parallel vectorized steps with explicit transactional, fuel, and epoch deadline settings.
+func (p *Pool) StepBatchWithOptions(envIDs []uint64, actions []string, opts StepOptions) ([]StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
+	if len(envIDs) == 0 && len(actions) == 0 {
+		return []StepOutcome{}, nil
+	}
+	if envIDs == nil {
+		envIDs = []uint64{}
+	}
+	if actions == nil {
+		actions = []string{}
+	}
+	idsB, err := json.Marshal(envIDs)
+	if err != nil {
+		return nil, err
+	}
+	actsB, err := json.Marshal(actions)
+	if err != nil {
+		return nil, err
+	}
+	cIDs := C.CString(string(idsB))
+	cActs := C.CString(string(actsB))
+	defer C.free(unsafe.Pointer(cIDs))
+	defer C.free(unsafe.Pointer(cActs))
+
+	tx := C.int32_t(0)
+	if opts.Transactional {
+		tx = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_step_batch_with_options(
+		p.ptr,
+		cIDs,
+		cActs,
+		tx,
+		C.uint64_t(opts.FuelBudget),
+		C.uint64_t(opts.EpochDeadlineMs),
+	)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []StepOutcome
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// StepBatchSameActionWithOptions broadcasts one action JSON with explicit transactional, fuel, and epoch deadline settings.
+func (p *Pool) StepBatchSameActionWithOptions(envIDs []uint64, actionJSON string, opts StepOptions) ([]StepOutcome, error) {
+	if err := p.checkOpen(); err != nil {
+		return nil, err
+	}
+	if len(envIDs) == 0 {
+		return []StepOutcome{}, nil
+	}
+	cAct := C.CString(actionJSON)
+	defer C.free(unsafe.Pointer(cAct))
+	tx := C.int32_t(0)
+	if opts.Transactional {
+		tx = 1
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_step_batch_same_action_with_options(
+		p.ptr,
+		(*C.uint64_t)(unsafe.Pointer(&envIDs[0])),
+		C.size_t(len(envIDs)),
+		cAct,
+		tx,
+		C.uint64_t(opts.FuelBudget),
+		C.uint64_t(opts.EpochDeadlineMs),
+	)
+	if raw == nil {
+		return nil, lastError()
+	}
+	var out []StepOutcome
+	if err := json.Unmarshal([]byte(takeCString(raw)), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // Snapshot captures an atomic (Memory, Globals, HostCtx) TripletSnapshot.
 func (p *Pool) Snapshot(envID uint64) (uint64, error) {
 	if err := p.checkOpen(); err != nil {

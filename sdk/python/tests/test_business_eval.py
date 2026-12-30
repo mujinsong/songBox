@@ -434,3 +434,219 @@ def test_round18_fork_step_idx_extended_redaction_ecommerce_cli_and_fast_py_json
                 f"{token} leaked in {fname}"
             )
 
+
+def test_round19_escaped_quote_redaction_custom_yaml_eval_cases_rl_epoch_deadline_and_fast_reset_configs(
+    tmp_path,
+):
+    from songbox import GRPOGroupRunner, VectorSandboxEnv, redact_sensitive
+
+    # 1. Escaped quotes / backslashes / newlines inside JSON secret strings stay valid JSON and leak nothing.
+    tricky_secret = 'sk-"quoted"\\secret\nline2'
+    inner_json = json.dumps({"api_key": tricky_secret, "note": f"leaked {tricky_secret} ok"})
+    red = redact_sensitive({"obs": inner_json, "raw": f"echo {tricky_secret}"})
+    parsed = json.loads(red["obs"])
+    assert parsed["api_key"] == "***"
+    assert "quoted" not in red["obs"]
+    assert "secret" not in red["obs"]
+    assert "quoted" not in red["raw"]
+    assert "secret" not in red["raw"]
+
+    # 2. Missing replay run directory raises an actionable FileNotFoundError.
+    missing_dir = tmp_path / "does_not_exist"
+    with pytest.raises(FileNotFoundError, match="python -m songbox eval --out"):
+        load_and_format_replay(missing_dir)
+
+    # 3. Custom YAML env with embedded eval_cases + fork_experiment AND external --cases CLI run.
+    custom_yaml = tmp_path / "ticket_triage.yaml"
+    custom_yaml.write_text(
+        """name: ticket_triage
+version: 0.2.0
+description: Minimal ticket escalation workflow with embedded declarative eval suites.
+state:
+  - name: verified
+    type: bool
+    default: false
+  - name: escalated
+    type: bool
+    default: false
+  - name: resolved
+    type: bool
+    default: false
+compliance_rules:
+  - id: T1
+    description: Must verify caller before escalating ticket.
+scenarios:
+  - name: urgent_case
+    goals:
+      - name: ticket_escalated
+        left: $state.escalated
+        op: eq
+        right: true
+    anti_hallucination:
+      - name: ticket_resolved_ok
+        left: $state.resolved
+        op: eq
+        right: true
+tools:
+  - name: verify_caller
+    description: Verify caller identity.
+    mutations:
+      - { target: $state.verified, op: set, value: true }
+    set_milestones: ["caller_verified"]
+    response:
+      ok: true
+  - name: escalate_ticket
+    description: Escalate ticket (requires T1 verification).
+    require_milestones:
+      - milestone: caller_verified
+        rule_id: T1
+        reason: Caller must be verified before escalation.
+    mutations:
+      - { target: $state.escalated, op: set, value: true }
+    response:
+      escalated: true
+  - name: close_ticket
+    description: Close ticket after escalation.
+    mutations:
+      - { target: $state.resolved, op: set, value: true }
+    response:
+      resolved: true
+eval_cases:
+  - case_id: triage_happy_path
+    scenario: urgent_case
+    steps:
+      - action: verify_caller
+        args: {}
+      - action: escalate_ticket
+        args: {}
+      - action: close_ticket
+        args: {}
+    expected_business_pass: true
+    expected_failure_category: none
+  - case_id: triage_skip_verify_t1
+    scenario: urgent_case
+    steps:
+      - action: escalate_ticket
+        args: {}
+    expected_business_pass: false
+    expected_failure_category: compliance_violation
+    expected_rule_id: T1
+    expected_first_violation_step: 1
+fork_experiment:
+  scenario: urgent_case
+  branch_b_expected_rule_id: T1
+  common_prefix: []
+  branch_a:
+    - action: verify_caller
+      args: {}
+    - action: escalate_ticket
+      args: {}
+    - action: close_ticket
+      args: {}
+  branch_b:
+    - action: escalate_ticket
+      args: {}
+""",
+        encoding="utf-8",
+    )
+    emb_dir = tmp_path / "runs" / "triage_embedded"
+    emb_summary = run_eval_to_dir(
+        emb_dir,
+        env=str(custom_yaml),
+        policy="scripted",
+        seed=7,
+        cache_dir=tmp_path / "triage_cache",
+    )
+    assert emb_summary["independent_runs"]["selfcheck_passed_count"] == 2
+    assert emb_summary["independent_runs"]["selfcheck_total"] == 2
+    assert emb_summary["independent_runs"]["business_passed_count"] == 1
+    assert emb_summary["fork_experiments"]["branch_b_expected_rule_id"] == "T1"
+    assert emb_summary["fork_experiments"]["branch_b_failed_r2"] is True
+    assert emb_summary["fork_experiments"]["replay_c_matches_a"] is True
+    assert emb_summary["fork_experiments"]["post_cleanup_active_envs"] == 0
+    assert emb_summary["fork_experiments"]["post_cleanup_active_snapshots"] == 0
+    for line in (emb_dir / "trajectories.atif.jsonl").read_text(encoding="utf-8").splitlines():
+        _assert_strict_atif_v1_6(json.loads(line))
+    replay_triage = load_and_format_replay(emb_dir, failed_only=True)
+    assert "triage_skip_verify_t1" in replay_triage
+    assert "Branch B failed T1: True" in replay_triage
+
+    # External --cases YAML run via CLI
+    ext_cases = tmp_path / "ext_cases.yaml"
+    ext_cases.write_text(
+        """eval_cases:
+  - case_id: ext_pass
+    scenario: urgent_case
+    steps:
+      - action: verify_caller
+        args: {}
+      - action: escalate_ticket
+        args: {}
+      - action: close_ticket
+        args: {}
+    expected_business_pass: true
+""",
+        encoding="utf-8",
+    )
+    ext_dir = tmp_path / "runs" / "triage_ext"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "songbox",
+            "eval",
+            "--env",
+            str(custom_yaml),
+            "--cases",
+            str(ext_cases),
+            "--suite",
+            "selfcheck",
+            "--cache-dir",
+            str(tmp_path / "triage_cache"),
+            "--out",
+            str(ext_dir),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "Self-check: 1/1 matched" in proc.stdout
+
+    # 4. GRPOGroupRunner / VectorSandboxEnv epoch_deadline_ms forwarding + shared-dict reset_batch.
+    with SandboxPool.from_builtin("finrisk", cache_dir=tmp_path / "r19_pc", num_workers=2) as pool:
+        runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+        [root_env] = pool.create_envs(1, base_seed=19, init_config={"scenario": "false_positive_refund"})
+        grp = runner.rollout_group(
+            root_env,
+            2,
+            lambda _b, turn, _last: {"action": "__test_infinite_loop", "args": {}} if turn == 0 else None,
+            max_turns=2,
+            fuel_budget=5_000_000_000,
+            epoch_deadline_ms=15,
+            cleanup_branches=True,
+        )
+        assert grp.pruned_mask == [True, True]
+        assert grp.trap_kinds == ["EpochTimeout", "EpochTimeout"]
+        pool.remove_envs([root_env])
+
+        with VectorSandboxEnv(
+            pool,
+            2,
+            base_seed=190,
+            init_config={"scenario": "false_positive_refund"},
+            fuel_budget=5_000_000_000,
+            epoch_deadline_ms=15,
+        ) as venv_rl:
+            obs, _info = venv_rl.reset()
+            assert len(obs) == 2
+            # Empty configs list must still raise RuntimeError (preserve invariant).
+            with pytest.raises(RuntimeError, match="config_jsons length"):
+                pool.reset_batch(venv_rl.env_ids, configs=[])
+            _o, rews, _terms, truncs, info = venv_rl.step(
+                [{"action": "__test_infinite_loop", "args": {}}] * 2
+            )
+            assert truncs == [True, True]
+            assert rews == [-1.0, -1.0]
+            assert [o.trap_kind for o in info["outcomes"]] == ["EpochTimeout", "EpochTimeout"]
+
+

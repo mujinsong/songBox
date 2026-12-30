@@ -173,12 +173,12 @@ class SandboxPool:
         init_config: Optional[str | Dict[str, Any]] = None,
     ) -> List[int]:
         if init_config is None:
-            cfg_json = "{}"
-        elif isinstance(init_config, str):
-            cfg_json = init_config
+            cfg_arg: Any = "{}"
+        elif isinstance(init_config, (str, dict)):
+            cfg_arg = init_config
         else:
-            cfg_json = json.dumps(init_config, separators=(",", ":"))
-        return list(self._inner.create_envs(count, base_seed, cfg_json))
+            cfg_arg = json.dumps(init_config, separators=(",", ":"))
+        return list(self._inner.create_envs(count, base_seed, cfg_arg))
 
     def reset_batch(
         self,
@@ -201,14 +201,14 @@ class SandboxPool:
         else:
             seed_list = []
         if configs is not None:
-            cfg_list = [self._encode_action(c) for c in configs]
-            if len(cfg_list) != len(id_list):
+            cfg_seq = configs if isinstance(configs, (list, tuple)) else list(configs)
+            if len(cfg_seq) != len(id_list):
                 raise RuntimeError(
-                    f"reset_batch config_jsons length ({len(cfg_list)}) must match env_ids length ({len(id_list)})"
+                    f"reset_batch config_jsons length ({len(cfg_seq)}) must match env_ids length ({len(id_list)})"
                 )
         else:
-            cfg_list = []
-        return self._inner.reset_batch(id_list, seed_list, cfg_list)
+            cfg_seq = []
+        return self._inner.reset_batch(id_list, seed_list, cfg_seq)
 
     @staticmethod
     def _encode_action(action: str | Dict[str, Any]) -> str:

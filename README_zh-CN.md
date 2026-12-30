@@ -40,6 +40,9 @@ mkdir -p /tmp/sb_outside && cd /tmp/sb_outside
 
 # （已安装 MoonBit CLI `moon` 时）运行 6 用例电商退款自检与跨单审批 R2 分叉对比
 /tmp/sb_venv/bin/python -m songbox eval --env ecommerce --policy scripted --seed 42 --out ./runs/ecom
+
+# 对任意自定义 YAML / JSON / Wasm 环境运行声明式 eval_cases 与 fork_experiment
+/tmp/sb_venv/bin/python -m songbox eval --env ./my_env.yaml --cases ./my_cases.yaml --policy scripted --seed 42 --out ./runs/custom
 ```
 
 - **严格区分三种回放模式**：

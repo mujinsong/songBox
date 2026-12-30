@@ -13,6 +13,8 @@ from .eval import (
     redact_atif_trajectory,
     redact_sensitive,
     resolve_builtin_spec_path,
+    run_declarative_fork_comparison,
+    run_declarative_selfcheck,
     run_ecommerce_fork_comparison,
     run_ecommerce_selfcheck,
     run_eval_to_dir,
@@ -48,6 +50,8 @@ __all__ = [
     "run_finrisk_fork_comparison",
     "run_ecommerce_selfcheck",
     "run_ecommerce_fork_comparison",
+    "run_declarative_selfcheck",
+    "run_declarative_fork_comparison",
     "run_eval_to_dir",
     "load_and_format_replay",
 ]

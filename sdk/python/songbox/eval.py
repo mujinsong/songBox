@@ -55,7 +55,7 @@ _SENSITIVE_KEY_PATTERN = (
 )
 
 _OTP_JSON_STR_RE = re.compile(
-    rf'("{_SENSITIVE_KEY_PATTERN}"\s*:\s*")([^"]*)(")',
+    rf'("{_SENSITIVE_KEY_PATTERN}"\s*:\s*")((?:\\.|[^"\\])*)(")',
     re.IGNORECASE,
 )
 
@@ -100,6 +100,19 @@ def _collect_secret_values(obj: Any, out: set[str]) -> None:
     elif isinstance(obj, list):
         for item in obj:
             _collect_secret_values(item, out)
+    elif isinstance(obj, str):
+        for m in _OTP_JSON_STR_RE.finditer(obj):
+            raw_val = m.group(2)
+            try:
+                decoded = json.loads(f'"{raw_val}"')
+            except ValueError:
+                decoded = raw_val
+            if isinstance(decoded, str) and len(decoded) >= 4:
+                out.add(decoded)
+        for m in _OTP_JSON_NUM_RE.finditer(obj):
+            num_val = m.group(2)
+            if len(num_val) >= 4:
+                out.add(num_val)
 
 
 def _redact_string(text: str, extra_secrets: Sequence[str]) -> str:
@@ -110,8 +123,13 @@ def _redact_string(text: str, extra_secrets: Sequence[str]) -> str:
         lambda m: f'{m.group(1)}"{REDACTED_PLACEHOLDER}"', redacted
     )
     for sec in extra_secrets:
-        if sec and len(sec) >= 4 and sec in redacted:
-            redacted = redacted.replace(sec, REDACTED_PLACEHOLDER)
+        if not sec or len(sec) < 4:
+            continue
+        esc_utf8 = json.dumps(sec, ensure_ascii=False)[1:-1]
+        esc_ascii = json.dumps(sec, ensure_ascii=True)[1:-1]
+        for candidate in (esc_utf8, esc_ascii, sec):
+            if candidate and candidate in redacted:
+                redacted = redacted.replace(candidate, REDACTED_PLACEHOLDER)
     return redacted
 
 
@@ -388,7 +406,17 @@ def run_scripted_episode(
     )
 
     selfcheck_ok: Optional[bool] = None
-    if expected_business_pass is not None or expected_failure_category is not None:
+    if any(
+        x is not None
+        for x in (
+            expected_business_pass,
+            expected_failure_category,
+            expected_rule_id,
+            expected_first_violation_step,
+            expected_goal_passed,
+            expected_failed_assertion,
+        )
+    ):
         checks = []
         if expected_business_pass is not None:
             checks.append(business_passed == expected_business_pass)
@@ -1502,10 +1530,368 @@ def _open_pool_for_env_target(
     )
 
 
+def _load_yaml_or_json(path: Path) -> Any:
+    from . import _native
+
+    raw = path.read_text(encoding="utf-8")
+    return json.loads(_native.parse_yaml_to_json(raw))
+
+
+def _load_declarative_suite_file(path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
+    data = _load_yaml_or_json(path)
+    if isinstance(data, list):
+        return data, None
+    if isinstance(data, dict):
+        raw_cases = data.get("eval_cases")
+        if raw_cases is None:
+            raw_cases = data.get("cases")
+        cases_list = list(raw_cases) if isinstance(raw_cases, list) else None
+        fork_spec = data.get("fork_experiment")
+        fork_dict = dict(fork_spec) if isinstance(fork_spec, dict) else None
+        if cases_list is None and fork_dict is None:
+            raise ValueError(
+                f"Cases file '{path}' must contain a list of cases or a mapping with 'eval_cases' / 'fork_experiment'."
+            )
+        return cases_list, fork_dict
+    raise ValueError(
+        f"Cases file '{path}' must parse to a YAML/JSON object or array."
+    )
+
+
+def _extract_generic_ledger_view(rec: Dict[str, Any]) -> Dict[str, Any]:
+    amap = _assertion_map({"assertions": rec.get("assertions", [])})
+    assertions_actual: Dict[str, Any] = {
+        name: item.get("actual") for name, item in sorted(amap.items())
+    }
+    violations_fmt = [
+        f"{v.get('rule_id')}@step{v.get('step_idx')}:{v.get('action')}"
+        for v in (rec.get("violations") or [])
+    ]
+    return {
+        "assertions": assertions_actual,
+        "bystander_records_unchanged": bool(rec.get("no_collateral_damage", True)),
+        "violations": violations_fmt,
+        "outbox_topics": list(rec.get("outbox_topics") or []),
+        "raw_score": float(rec.get("raw_score", 0.0)),
+        "training_reward": float(rec.get("training_reward", 0.0)),
+        "failure_category": rec.get("failure_category"),
+    }
+
+
+def _normalize_step_list(raw_steps: Any, *, ctx: str) -> List[Dict[str, Any]]:
+    if not isinstance(raw_steps, list):
+        raise ValueError(f"{ctx} must be a list of {{action, args}} step dicts.")
+    out: List[Dict[str, Any]] = []
+    for i, item in enumerate(raw_steps):
+        if not isinstance(item, dict) or not item.get("action"):
+            raise ValueError(f"{ctx}[{i}] must be a dict with non-empty 'action'.")
+        args = item.get("args", {})
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise ValueError(f"{ctx}[{i}].args must be a dict.")
+        out.append({"action": str(item["action"]), "args": args})
+    return out
+
+
+def run_declarative_selfcheck(
+    pool: SandboxPool,
+    cases_spec: Sequence[Dict[str, Any]],
+    *,
+    env_name: str,
+    seed: int = 42,
+    env_version: str = "0.1.0",
+    policy_name: str = "scripted",
+    redact: bool = True,
+    record_atif: bool = True,
+) -> Dict[str, Any]:
+    """Run declarative evaluation cases (`eval_cases`) against any compiled Wasm env."""
+    if not cases_spec:
+        raise ValueError("eval_cases must be a non-empty list.")
+    cases: List[Dict[str, Any]] = []
+    atif_records: List[Dict[str, Any]] = []
+    failure_breakdown: Dict[str, int] = {}
+
+    for idx, spec in enumerate(cases_spec):
+        if not isinstance(spec, dict) or not spec.get("case_id") or not spec.get("scenario"):
+            raise ValueError(
+                f"eval_cases[{idx}] must be a dict containing 'case_id', 'scenario', and 'steps'."
+            )
+        case_id = str(spec["case_id"])
+        steps = _normalize_step_list(spec.get("steps", []), ctx=f"eval_cases[{idx}].steps")
+        case_seed = int(spec.get("seed", seed + idx))
+        max_turns = int(spec.get("max_turns", max(12, len(steps) + 1)))
+        rec, atif, _secrets = run_scripted_episode(
+            pool,
+            case_id=case_id,
+            description=str(spec.get("description", case_id)),
+            scenario=str(spec["scenario"]),
+            seed=case_seed,
+            policy_fn=_make_seq_policy(steps),
+            env_name=env_name,
+            env_version=env_version,
+            policy_name=policy_name,
+            max_turns=max_turns,
+            expected_business_pass=spec.get("expected_business_pass"),
+            expected_failure_category=spec.get("expected_failure_category"),
+            expected_rule_id=spec.get("expected_rule_id"),
+            expected_first_violation_step=spec.get("expected_first_violation_step"),
+            expected_goal_passed=spec.get("expected_goal_passed"),
+            expected_failed_assertion=spec.get("expected_failed_assertion"),
+            fuel_budget=spec.get("fuel_budget"),
+            epoch_deadline_ms=spec.get("epoch_deadline_ms"),
+            redact=redact,
+            record_atif=record_atif,
+        )
+        cases.append(rec)
+        if atif is not None:
+            atif_records.append(atif)
+        cat = rec["failure_category"]
+        if cat != "none":
+            failure_breakdown[cat] = failure_breakdown.get(cat, 0) + 1
+
+    selfcheck_total = sum(1 for c in cases if c.get("selfcheck_matched") is not None)
+    selfcheck_passed = sum(1 for c in cases if c.get("selfcheck_matched") is True)
+    business_passed = sum(1 for c in cases if c["business_passed"] is True)
+    metrics_after = pool.pool_metrics()
+    return {
+        "evaluation_mode": "independent_from_scratch",
+        "diagnostic_selfcheck_only": True,
+        "note": (
+            "Declarative evaluation cases executed against the compiled Wasm environment; "
+            "selfcheck_passed_count counts cases matching expectations and is NOT a model success rate."
+        ),
+        "selfcheck_passed_count": selfcheck_passed,
+        "selfcheck_total": selfcheck_total if selfcheck_total > 0 else len(cases),
+        "business_passed_count": business_passed,
+        "total_cases": len(cases),
+        "failure_breakdown": failure_breakdown,
+        "cases": cases,
+        "atif_trajectories": atif_records,
+        "post_cleanup_active_envs": int(metrics_after.get("live_envs", 0)),
+        "post_cleanup_active_snapshots": int(metrics_after.get("stored_snapshots", 0)),
+    }
+
+
+def run_declarative_fork_comparison(
+    pool: SandboxPool,
+    fork_spec: Dict[str, Any],
+    *,
+    env_name: str,
+    seed: int = 42,
+    env_version: str = "0.1.0",
+    policy_name: str = "scripted",
+    branch_seed_offset: Optional[int] = None,
+    redact: bool = True,
+    record_atif: bool = True,
+) -> Dict[str, Any]:
+    """Snapshot after `common_prefix`, fork A, B, and C (deterministic replay of A), and diff results."""
+    if not isinstance(fork_spec, dict) or not fork_spec.get("scenario"):
+        raise ValueError("fork_experiment must be a dict containing 'scenario', 'common_prefix', 'branch_a', and 'branch_b'.")
+    scenario = str(fork_spec["scenario"])
+    prefix_actions = _normalize_step_list(fork_spec.get("common_prefix", []), ctx="fork_experiment.common_prefix")
+    suffix_a = _normalize_step_list(fork_spec.get("branch_a", []), ctx="fork_experiment.branch_a")
+    suffix_b = _normalize_step_list(fork_spec.get("branch_b", []), ctx="fork_experiment.branch_b")
+    expected_rule_id = fork_spec.get("branch_b_expected_rule_id")
+    if expected_rule_id is not None:
+        expected_rule_id = str(expected_rule_id)
+
+    parent_env: Optional[int] = None
+    parent_snap: Optional[int] = None
+    branch_a: Optional[int] = None
+    branch_b: Optional[int] = None
+    branch_c: Optional[int] = None
+    secret_bag: set[str] = set()
+    common_prefix: List[Dict[str, Any]] = []
+    atif_records: List[Dict[str, Any]] = []
+    parent_hash_before = ""
+    parent_hash_after = ""
+    rec_a: Dict[str, Any] = {}
+    rec_b: Dict[str, Any] = {}
+    rec_c: Dict[str, Any] = {}
+
+    try:
+        [parent_env] = pool.create_envs(
+            1, base_seed=seed, init_config={"scenario": scenario}
+        )
+        for step_idx, act in enumerate(prefix_actions, start=1):
+            out = pool.step_transactional(parent_env, act)
+            common_prefix.append(
+                _record_step(step_idx, act, out, redact=redact, secret_bag=secret_bag)
+            )
+        parent_snap = pool.snapshot(parent_env)
+        parent_hash_before = pool.state_hash(parent_env)
+
+        seed_off = None if branch_seed_offset is None else int(branch_seed_offset)
+        branch_a = pool.fork(parent_snap, branch_seed_offset=seed_off)
+        branch_b = pool.fork(parent_snap, branch_seed_offset=None if seed_off is None else seed_off * 2)
+        branch_c = pool.fork(parent_snap, branch_seed_offset=seed_off)
+
+        prefix_len = len(common_prefix)
+        rec_a, atif_a, sec_a = run_scripted_episode(
+            pool,
+            case_id="fork_branch_a",
+            description="Declarative fork Branch A.",
+            scenario=scenario,
+            seed=seed,
+            policy_fn=_make_seq_policy(suffix_a),
+            env_name=env_name,
+            env_version=env_version,
+            policy_name=policy_name,
+            redact=redact,
+            record_atif=record_atif,
+            existing_env_id=branch_a,
+            branch_id="A",
+            parent_snapshot_id=parent_snap,
+            seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
+        )
+        secret_bag.update(sec_a)
+        rec_b, atif_b, sec_b = run_scripted_episode(
+            pool,
+            case_id="fork_branch_b",
+            description="Declarative fork Branch B.",
+            scenario=scenario,
+            seed=seed,
+            policy_fn=_make_seq_policy(suffix_b),
+            env_name=env_name,
+            env_version=env_version,
+            policy_name=policy_name,
+            redact=redact,
+            record_atif=record_atif,
+            existing_env_id=branch_b,
+            branch_id="B",
+            parent_snapshot_id=parent_snap,
+            seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
+        )
+        secret_bag.update(sec_b)
+        rec_c, atif_c, sec_c = run_scripted_episode(
+            pool,
+            case_id="fork_branch_c_replay_a",
+            description="Declarative fork Branch C: deterministic replay of Branch A.",
+            scenario=scenario,
+            seed=seed,
+            policy_fn=_make_seq_policy(suffix_a),
+            env_name=env_name,
+            env_version=env_version,
+            policy_name=policy_name,
+            redact=redact,
+            record_atif=record_atif,
+            existing_env_id=branch_c,
+            branch_id="C",
+            parent_snapshot_id=parent_snap,
+            seed_offset=seed_off,
+            start_step_idx=prefix_len + 1,
+        )
+        secret_bag.update(sec_c)
+
+        parent_hash_after = pool.state_hash(parent_env)
+        if record_atif:
+            parent_atif = pool.export_atif(
+                parent_env,
+                agent_name=policy_name,
+                agent_version="0.1.0",
+                notes=f"role=parent_snapshot;seed={seed}",
+            )
+            atif_records.append(
+                redact_atif_trajectory(parent_atif, extra_secrets=secret_bag)
+                if redact
+                else parent_atif
+            )
+            for t in (atif_a, atif_b, atif_c):
+                if t is not None:
+                    atif_records.append(t)
+    finally:
+        to_remove = [eid for eid in (branch_a, branch_b, branch_c, parent_env) if eid is not None]
+        if to_remove:
+            pool.remove_envs(to_remove)
+        if parent_snap is not None:
+            pool.remove_snapshot(parent_snap)
+
+    view_a = _extract_generic_ledger_view(rec_a)
+    view_b = _extract_generic_ledger_view(rec_b)
+    view_c = _extract_generic_ledger_view(rec_c)
+
+    field_diffs: List[Dict[str, Any]] = []
+    assert_keys = sorted(set(view_a["assertions"]) | set(view_b["assertions"]))
+    for key in assert_keys:
+        va = view_a["assertions"].get(key)
+        vb = view_b["assertions"].get(key)
+        if va != vb:
+            field_diffs.append({"field": f"assertion.{key}", "branch_a": va, "branch_b": vb})
+    for f in (
+        "bystander_records_unchanged",
+        "violations",
+        "outbox_topics",
+        "raw_score",
+        "training_reward",
+        "failure_category",
+    ):
+        va = view_a.get(f)
+        vb = view_b.get(f)
+        if va != vb:
+            field_diffs.append({"field": f, "branch_a": va, "branch_b": vb})
+
+    parent_unchanged = parent_hash_before == parent_hash_after
+    if expected_rule_id is not None:
+        branch_b_failed_expected = (
+            rec_b["raw_score"] == 0.0
+            and rec_b["first_violation"] is not None
+            and str(rec_b["first_violation"].get("rule_id")) == expected_rule_id
+        )
+    else:
+        branch_b_failed_expected = rec_b["raw_score"] == 0.0
+    replay_c_matches_a = (
+        rec_c["final_state_hash"] == rec_a["final_state_hash"]
+        and rec_c["raw_score"] == rec_a["raw_score"]
+        and view_c == view_a
+    )
+    metrics_after = pool.pool_metrics()
+    return {
+        "evaluation_mode": "conditional_fork_comparison",
+        "note": (
+            "Forked branches share the same parent snapshot state and measure conditional "
+            "continuation decisions; they are NOT counted as independent from-scratch runs."
+        ),
+        "state_hash_note": (
+            "BLAKE3 state_hash proves canonical state equality/inequality only; "
+            "business field diffs below are derived from verifier assertions, ComplianceDFA violations, and outbox events."
+        ),
+        "seed": int(seed),
+        "branch_seed_offset": branch_seed_offset,
+        "branch_b_expected_rule_id": expected_rule_id,
+        "common_prefix_steps": common_prefix,
+        "parent_snapshot_id": parent_snap,
+        "parent_state_hash_before": parent_hash_before,
+        "parent_state_hash_after": parent_hash_after,
+        "parent_unchanged": parent_unchanged,
+        "first_divergence": {
+            "step_idx": len(common_prefix) + 1,
+            "branch_a_action": rec_a["steps"][0]["action"] if rec_a.get("steps") else None,
+            "branch_b_action": rec_b["steps"][0]["action"] if rec_b.get("steps") else None,
+            "branch_b_rule_id": (rec_b.get("first_violation") or {}).get("rule_id"),
+            "branch_b_reason": (rec_b.get("first_violation") or {}).get("reason"),
+        },
+        "branch_a_summary": view_a,
+        "branch_b_summary": view_b,
+        "branch_c_summary": view_c,
+        "branch_b_failed_r2": branch_b_failed_expected,
+        "otp_sequence_identical": None,
+        "replay_c_matches_a": replay_c_matches_a,
+        "ledger_field_diffs": field_diffs,
+        "branches": {"A": rec_a, "B": rec_b, "C": rec_c},
+        "atif_trajectories": atif_records,
+        "post_cleanup_active_envs": int(metrics_after.get("live_envs", 0)),
+        "post_cleanup_active_snapshots": int(metrics_after.get("stored_snapshots", 0)),
+    }
+
+
 def run_eval_to_dir(
     out_dir: str | Path,
     *,
     env: str = "finrisk",
+    cases_path: Optional[str | Path] = None,
     policy: str = "scripted",
     seed: int = 42,
     suite: str = "all",
@@ -1520,6 +1906,39 @@ def run_eval_to_dir(
     if suite not in ("all", "selfcheck", "fork"):
         raise ValueError(f"Unsupported suite '{suite}'. Expected one of: all, selfcheck, fork.")
 
+    decl_cases: Optional[List[Dict[str, Any]]] = None
+    decl_fork: Optional[Dict[str, Any]] = None
+    env_lower = env.strip().lower()
+    env_path = Path(env)
+    is_builtin_finrisk = env_lower in ("finrisk", "finrisk-env", "finrisk_env")
+    is_builtin_ecommerce = env_lower in ("ecommerce", "ecommerce-refund", "ecommerce_refund_env")
+
+    if cases_path is not None:
+        cp = Path(cases_path)
+        if not cp.is_file():
+            raise FileNotFoundError(f"Declarative cases file not found: '{cp}'")
+        decl_cases, decl_fork = _load_declarative_suite_file(cp)
+    elif not (is_builtin_finrisk or is_builtin_ecommerce):
+        if env_path.is_file() and env_path.suffix.lower() in (".yaml", ".yml", ".json"):
+            spec_obj = _load_yaml_or_json(env_path)
+            if isinstance(spec_obj, dict):
+                raw_cases = spec_obj.get("eval_cases")
+                raw_fork = spec_obj.get("fork_experiment")
+                decl_cases = list(raw_cases) if isinstance(raw_cases, list) else None
+                decl_fork = dict(raw_fork) if isinstance(raw_fork, dict) else None
+        if decl_cases is None and decl_fork is None:
+            raise ValueError(
+                f"Custom environment '{env}' has no built-in scripted suite. "
+                "Pass '--cases <cases.yaml|json>' or embed top-level 'eval_cases:' "
+                "(and optional 'fork_experiment:') inside the environment YAML/JSON."
+            )
+
+    if decl_cases is not None or decl_fork is not None:
+        if suite == "selfcheck" and decl_cases is None:
+            raise ValueError("Requested '--suite selfcheck', but no 'eval_cases' were provided.")
+        if suite == "fork" and decl_fork is None:
+            raise ValueError("Requested '--suite fork', but no 'fork_experiment' was provided.")
+
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     eff_cache = (
@@ -1530,46 +1949,68 @@ def run_eval_to_dir(
     pool, env_name, env_version, asset = _open_pool_for_env_target(
         env, cache_root=eff_cache, num_workers=2
     )
-    if env_name not in ("finrisk", "ecommerce"):
-        pool.close()
-        raise ValueError(
-            f"Custom environment '{env_name}' loaded successfully, but built-in scripted suites currently support '--env finrisk' or '--env ecommerce'."
-        )
 
     all_atif: List[Dict[str, Any]] = []
     selfcheck_res: Optional[Dict[str, Any]] = None
     fork_res: Optional[Dict[str, Any]] = None
 
     with pool:
-        if suite in ("all", "selfcheck"):
-            selfcheck_fn = (
-                run_ecommerce_selfcheck if env_name == "ecommerce" else run_finrisk_selfcheck
-            )
-            selfcheck_res = selfcheck_fn(
-                pool,
-                seed=seed,
-                env_version=env_version,
-                policy_name=policy,
-                redact=redact,
-                record_atif=True,
-            )
-            all_atif.extend(selfcheck_res.pop("atif_trajectories", []))
-        if suite in ("all", "fork"):
-            fork_fn = (
-                run_ecommerce_fork_comparison
-                if env_name == "ecommerce"
-                else run_finrisk_fork_comparison
-            )
-            fork_res = fork_fn(
-                pool,
-                seed=seed,
-                env_version=env_version,
-                policy_name=policy,
-                branch_seed_offset=None,
-                redact=redact,
-                record_atif=True,
-            )
-            all_atif.extend(fork_res.pop("atif_trajectories", []))
+        if decl_cases is not None or decl_fork is not None:
+            if suite in ("all", "selfcheck") and decl_cases is not None:
+                selfcheck_res = run_declarative_selfcheck(
+                    pool,
+                    decl_cases,
+                    env_name=env_name,
+                    seed=seed,
+                    env_version=env_version,
+                    policy_name=policy,
+                    redact=redact,
+                    record_atif=True,
+                )
+                all_atif.extend(selfcheck_res.pop("atif_trajectories", []))
+            if suite in ("all", "fork") and decl_fork is not None:
+                fork_res = run_declarative_fork_comparison(
+                    pool,
+                    decl_fork,
+                    env_name=env_name,
+                    seed=seed,
+                    env_version=env_version,
+                    policy_name=policy,
+                    branch_seed_offset=None,
+                    redact=redact,
+                    record_atif=True,
+                )
+                all_atif.extend(fork_res.pop("atif_trajectories", []))
+        else:
+            if suite in ("all", "selfcheck"):
+                selfcheck_fn = (
+                    run_ecommerce_selfcheck if env_name == "ecommerce" else run_finrisk_selfcheck
+                )
+                selfcheck_res = selfcheck_fn(
+                    pool,
+                    seed=seed,
+                    env_version=env_version,
+                    policy_name=policy,
+                    redact=redact,
+                    record_atif=True,
+                )
+                all_atif.extend(selfcheck_res.pop("atif_trajectories", []))
+            if suite in ("all", "fork"):
+                fork_fn = (
+                    run_ecommerce_fork_comparison
+                    if env_name == "ecommerce"
+                    else run_finrisk_fork_comparison
+                )
+                fork_res = fork_fn(
+                    pool,
+                    seed=seed,
+                    env_version=env_version,
+                    policy_name=policy,
+                    branch_seed_offset=None,
+                    redact=redact,
+                    record_atif=True,
+                )
+                all_atif.extend(fork_res.pop("atif_trajectories", []))
 
     summary: Dict[str, Any] = {
         "schema_version": "songbox-eval-v0.1",
@@ -1604,6 +2045,7 @@ def run_eval_to_dir(
                 "note": fork_res["note"],
                 "state_hash_note": fork_res["state_hash_note"],
                 "parent_unchanged": fork_res["parent_unchanged"],
+                "branch_b_expected_rule_id": fork_res.get("branch_b_expected_rule_id"),
                 "branch_b_failed_r2": fork_res["branch_b_failed_r2"],
                 "otp_sequence_identical": fork_res["otp_sequence_identical"],
                 "replay_c_matches_a": fork_res["replay_c_matches_a"],
@@ -1653,7 +2095,13 @@ def load_and_format_replay(
     Note: this views saved records only (does not re-execute Wasm tools or re-call models).
     """
     rdir = Path(run_dir)
-    summary = json.loads((rdir / "summary.json").read_text(encoding="utf-8"))
+    summary_path = rdir / "summary.json"
+    if not summary_path.is_file():
+        raise FileNotFoundError(
+            f"Evaluation summary not found at '{summary_path}'. "
+            f"Run 'python -m songbox eval --out {rdir}' first."
+        )
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
     cases_path = rdir / "cases.jsonl"
     cases: List[Dict[str, Any]] = []
     if cases_path.is_file():
@@ -1720,12 +2168,13 @@ def load_and_format_replay(
 
     if fork_data is not None and case_id is None:
         fd = fork_data["first_divergence"]
+        rule_label = fork_data.get("branch_b_expected_rule_id") or "R2"
         lines.extend(
             [
                 "--- Conditional Fork Comparison (Post-KYC Snapshot) ---",
                 f"Common prefix steps: {len(fork_data.get('common_prefix_steps', []))} | "
                 f"Parent unchanged: {fork_data['parent_unchanged']} | "
-                f"Branch B failed R2: {fork_data['branch_b_failed_r2']} | "
+                f"Branch B failed {rule_label}: {fork_data['branch_b_failed_r2']} | "
                 f"Replay C == A: {fork_data['replay_c_matches_a']} (OTP identical: {fork_data['otp_sequence_identical']})",
                 f"First divergence (step {fd['step_idx']}): A={fd['branch_a_action']} vs B={fd['branch_b_action']} "
                 f"(rule={fd['branch_b_rule_id']})",

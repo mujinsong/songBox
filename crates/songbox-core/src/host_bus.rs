@@ -152,7 +152,7 @@ impl SemanticStubRegistry {
         }
         let mut memo = self.raw_memo.write();
         if memo.len() >= MAX_RAW_STUB_MEMO_ENTRIES {
-            return;
+            memo.clear();
         }
         memo.entry(Box::from(req_json))
             .or_insert_with(|| (Arc::from(endpoint), resp));

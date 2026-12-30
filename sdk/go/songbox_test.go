@@ -1049,6 +1049,36 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if optOut.TrapKind == nil || *optOut.TrapKind != "EpochTimeout" || !optOut.RolledBack {
 		t.Fatalf("expected EpochTimeout + RolledBack, got %+v", optOut)
 	}
+
+	// Round 19: StepBatchWithOptions and StepBatchSameActionWithOptions enforce EpochDeadlineMs.
+	batchOpts := StepOptions{
+		Transactional:   true,
+		FuelBudget:      5_000_000_000,
+		EpochDeadlineMs: 15,
+	}
+	r19Envs, err := snapCfgPool.CreateEnvs(2, 190, "{}")
+	if err != nil || len(r19Envs) != 2 {
+		t.Fatalf("r19 CreateEnvs failed: %v", err)
+	}
+	loopAct := `{"action":"__test_infinite_loop","args":{}}`
+	bOuts, err := snapCfgPool.StepBatchWithOptions(r19Envs, []string{loopAct, loopAct}, batchOpts)
+	if err != nil || len(bOuts) != 2 {
+		t.Fatalf("StepBatchWithOptions failed: %v (%+v)", err, bOuts)
+	}
+	for i, o := range bOuts {
+		if o.TrapKind == nil || *o.TrapKind != "EpochTimeout" || !o.RolledBack {
+			t.Fatalf("StepBatchWithOptions[%d] expected EpochTimeout + RolledBack, got %+v", i, o)
+		}
+	}
+	sOuts, err := snapCfgPool.StepBatchSameActionWithOptions(r19Envs, loopAct, batchOpts)
+	if err != nil || len(sOuts) != 2 {
+		t.Fatalf("StepBatchSameActionWithOptions failed: %v (%+v)", err, sOuts)
+	}
+	for i, o := range sOuts {
+		if o.TrapKind == nil || *o.TrapKind != "EpochTimeout" || !o.RolledBack {
+			t.Fatalf("StepBatchSameActionWithOptions[%d] expected EpochTimeout + RolledBack, got %+v", i, o)
+		}
+	}
 }
 
 func fmtString(v any) string {

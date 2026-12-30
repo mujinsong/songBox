@@ -530,6 +530,108 @@ pub unsafe extern "C" fn songbox_step_with_options(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn songbox_step_batch_with_options(
+    pool: *mut SongBoxPool,
+    env_ids_json: *const c_char,
+    actions_json: *const c_char,
+    transactional: i32,
+    fuel_budget: u64,
+    epoch_deadline_ms: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let ids: Vec<u64> =
+            serde_json::from_str(read_c_str(env_ids_json, "env_ids_json")?)
+                .map_err(|e| e.to_string())?;
+        let actions: Vec<String> =
+            serde_json::from_str(read_c_str(actions_json, "actions_json")?)
+                .map_err(|e| e.to_string())?;
+        let fuel = if fuel_budget == 0 {
+            None
+        } else {
+            Some(fuel_budget)
+        };
+        let deadline = if epoch_deadline_ms == 0 {
+            None
+        } else {
+            Some(epoch_deadline_ms)
+        };
+        let out = (*pool)
+            .0
+            .step_batch(&ids, &actions, transactional != 0, fuel, deadline)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_step_batch_with_options");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_step_batch_same_action_with_options(
+    pool: *mut SongBoxPool,
+    env_ids: *const u64,
+    count: usize,
+    action_json: *const c_char,
+    transactional: i32,
+    fuel_budget: u64,
+    epoch_deadline_ms: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let ids: &[u64] = if count == 0 {
+            &[]
+        } else {
+            if env_ids.is_null() {
+                return Err("null env_ids pointer for non-zero count".to_string());
+            }
+            std::slice::from_raw_parts(env_ids, count)
+        };
+        let action = read_c_str(action_json, "action_json")?;
+        let fuel = if fuel_budget == 0 {
+            None
+        } else {
+            Some(fuel_budget)
+        };
+        let deadline = if epoch_deadline_ms == 0 {
+            None
+        } else {
+            Some(epoch_deadline_ms)
+        };
+        let out = (*pool)
+            .0
+            .step_batch_same_action(ids, action, transactional != 0, fuel, deadline)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&out).map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_step_batch_same_action_with_options");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn songbox_snapshot(pool: *mut SongBoxPool, env_id: u64) -> u64 {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
