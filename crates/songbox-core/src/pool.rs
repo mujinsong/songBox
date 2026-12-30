@@ -190,13 +190,14 @@ struct AlignedWorkerSlot {
 
 struct WorkerPoolQueue {
     slots: Box<[AlignedWorkerSlot]>,
+    epoch_ticker: Arc<EpochTicker>,
     waiters: AtomicUsize,
     sleep_lock: Mutex<()>,
     cv: parking_lot::Condvar,
 }
 
 impl WorkerPoolQueue {
-    fn new(workers: Vec<HotWorker>) -> Self {
+    fn new(workers: Vec<HotWorker>, epoch_ticker: Arc<EpochTicker>) -> Self {
         let slots = workers
             .into_iter()
             .map(|w| AlignedWorkerSlot {
@@ -207,6 +208,7 @@ impl WorkerPoolQueue {
             .collect();
         Self {
             slots,
+            epoch_ticker,
             waiters: AtomicUsize::new(0),
             sleep_lock: Mutex::new(()),
             cv: parking_lot::Condvar::new(),
@@ -264,7 +266,11 @@ impl WorkerPoolQueue {
 
     fn acquire(&self, preferred_env_id: u64) -> WorkerLease<'_> {
         if let Some(idx) = self.try_acquire(preferred_env_id) {
-            return WorkerLease { pool: self, idx };
+            return WorkerLease {
+                pool: self,
+                idx,
+                _epoch: self.epoch_ticker.enter(),
+            };
         }
         let mut guard = self.sleep_lock.lock();
         self.waiters.fetch_add(1, Ordering::Relaxed);
@@ -272,7 +278,11 @@ impl WorkerPoolQueue {
         loop {
             if let Some(idx) = self.try_acquire(preferred_env_id) {
                 self.waiters.fetch_sub(1, Ordering::Relaxed);
-                return WorkerLease { pool: self, idx };
+                return WorkerLease {
+                    pool: self,
+                    idx,
+                    _epoch: self.epoch_ticker.enter(),
+                };
             }
             self.cv.wait(&mut guard);
         }
@@ -322,6 +332,7 @@ impl Drop for SlotGuard<'_> {
 struct WorkerLease<'a> {
     pool: &'a WorkerPoolQueue,
     idx: usize,
+    _epoch: crate::worker::EpochGuard<'a>,
 }
 
 impl<'a> WorkerLease<'a> {
@@ -350,7 +361,7 @@ pub struct SandboxPool {
     engine: Engine,
     _module: Module,
     _linker: Arc<Linker<crate::worker::StoreData>>,
-    _epoch_ticker: EpochTicker,
+    _epoch_ticker: Arc<EpochTicker>,
     artifact: AotArtifactInfo,
     pristine_triplet: Option<Arc<TripletSnapshot>>,
     workers: WorkerPoolQueue,
@@ -403,7 +414,7 @@ impl SandboxPool {
         let (module, artifact) = aot_cache.load_or_compile(&engine, &wasm_bytes)?;
         let linker = Arc::new(build_songbox_linker(&engine)?);
         let mut_global_names = Arc::new(artifact.exported_mut_globals.clone());
-        let epoch_ticker = EpochTicker::start(engine.clone(), 1);
+        let epoch_ticker = Arc::new(EpochTicker::start(engine.clone(), 1));
         let policy = Arc::new(config.policy.clone());
         let http_stubs = Arc::new(SemanticStubRegistry::new());
         let mut default_ctx = HostCtx::new(
@@ -417,25 +428,28 @@ impl SandboxPool {
 
         let mut workers = Vec::with_capacity(config.num_workers.max(1));
         let mut pristine_triplet: Option<Arc<TripletSnapshot>> = None;
-        for worker_idx in 0..config.num_workers.max(1) {
-            let capture_pristine = worker_idx == 0 && artifact.can_fast_reset;
-            let mut w = HotWorker::new(
-                engine.clone(),
-                module.clone(),
-                Arc::clone(&linker),
-                Arc::clone(&mut_global_names),
-                config.max_memory_bytes,
-                config.default_fuel_budget,
-                config.default_epoch_deadline_ms,
-                config.codec,
-                default_ctx.clone(),
-                capture_pristine,
-            )?;
-            if capture_pristine {
-                pristine_triplet = w.take_initial_pristine().map(Arc::new);
+        {
+            let _init_epoch = epoch_ticker.enter();
+            for worker_idx in 0..config.num_workers.max(1) {
+                let capture_pristine = worker_idx == 0 && artifact.can_fast_reset;
+                let mut w = HotWorker::new(
+                    engine.clone(),
+                    module.clone(),
+                    Arc::clone(&linker),
+                    Arc::clone(&mut_global_names),
+                    config.max_memory_bytes,
+                    config.default_fuel_budget,
+                    config.default_epoch_deadline_ms,
+                    config.codec,
+                    default_ctx.clone(),
+                    capture_pristine,
+                )?;
+                if capture_pristine {
+                    pristine_triplet = w.take_initial_pristine().map(Arc::new);
+                }
+                w.set_pristine_triplet(pristine_triplet.clone());
+                workers.push(w);
             }
-            w.set_pristine_triplet(pristine_triplet.clone());
-            workers.push(w);
         }
 
         let rayon_threads = config.num_workers.max(1).min(
@@ -455,10 +469,10 @@ impl SandboxPool {
             engine,
             _module: module,
             _linker: linker,
+            workers: WorkerPoolQueue::new(workers, Arc::clone(&epoch_ticker)),
             _epoch_ticker: epoch_ticker,
             artifact,
             pristine_triplet,
-            workers: WorkerPoolQueue::new(workers),
             rayon_pool,
             envs: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
             snapshots: Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new()))),
@@ -738,27 +752,16 @@ impl SandboxPool {
                 })
                 .collect();
         }
-        let tasks: Vec<(u64, u64, String)> = env_ids
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| {
-                let seed = seeds.get(i).copied().unwrap_or(i as u64);
-                let cfg = config_jsons
-                    .get(i)
-                    .map(String::as_str)
-                    .unwrap_or("{}")
-                    .to_string();
-                (id, seed, cfg)
-            })
-            .collect();
-
-        let min_len = (tasks.len() / (threads * 4)).max(2);
+        let min_len = (env_ids.len() / (threads * 4)).max(2);
         let results: Vec<Result<StepOutcome>> = self.rayon_pool.install(|| {
-            tasks
-                .par_iter()
+            (0..env_ids.len())
+                .into_par_iter()
                 .with_min_len(min_len)
-                .map(|(env_id, seed, cfg_json)| {
-                    self.reset_one(*env_id, *seed, cfg_json, &stubs, stubs_ver, eager)
+                .map(|i| {
+                    let env_id = env_ids[i];
+                    let seed = seeds.get(i).copied().unwrap_or(i as u64);
+                    let cfg_json = config_jsons.get(i).map(String::as_str).unwrap_or("{}");
+                    self.reset_one(env_id, seed, cfg_json, &stubs, stubs_ver, eager)
                 })
                 .collect()
         });
@@ -1813,16 +1816,22 @@ impl SandboxPool {
         drop(w);
         drop(lease);
         self.telemetry.record_verify();
+        if exec.trap_kind.is_some() {
+            self.telemetry.record_trap();
+        }
         let (score, hard_gate_passed) =
             extract_eval_score_and_gate(&exec.response_json, exec.status);
         if self.telemetry.record_trajectories_enabled() {
-            env_arc.lock().last_eval = Some(AtifEvalSummary {
-                status: exec.status,
-                score,
-                hard_gate_passed,
-                report_json: exec.response_json.clone(),
-                state_hash_hex: state_hash_hex.clone(),
-            });
+            let mut env = env_arc.lock();
+            if env.generation == gen {
+                env.last_eval = Some(AtifEvalSummary {
+                    status: exec.status,
+                    score,
+                    hard_gate_passed,
+                    report_json: exec.response_json.clone(),
+                    state_hash_hex: state_hash_hex.clone(),
+                });
+            }
         }
         Ok(EvalOutcome {
             env_id,
@@ -1937,16 +1946,22 @@ impl SandboxPool {
                             String::new()
                         };
                         local_verifies += 1;
+                        if exec.trap_kind.is_some() {
+                            self.telemetry.record_trap();
+                        }
                         let (score, hard_gate_passed) =
                             extract_eval_score_and_gate(&exec.response_json, exec.status);
                         if self.telemetry.record_trajectories_enabled() {
-                            env_arc.lock().last_eval = Some(AtifEvalSummary {
-                                status: exec.status,
-                                score,
-                                hard_gate_passed,
-                                report_json: exec.response_json.clone(),
-                                state_hash_hex: state_hash_hex.clone(),
-                            });
+                            let mut env = env_arc.lock();
+                            if env.generation == gen {
+                                env.last_eval = Some(AtifEvalSummary {
+                                    status: exec.status,
+                                    score,
+                                    hard_gate_passed,
+                                    report_json: exec.response_json.clone(),
+                                    state_hash_hex: state_hash_hex.clone(),
+                                });
+                            }
                         }
                         local.push(EvalOutcome {
                             env_id,
@@ -2204,6 +2219,11 @@ impl SandboxPool {
         path: impl AsRef<Path>,
         opts: &AtifExportOptions,
     ) -> Result<usize> {
+        for &env_id in env_ids {
+            if !self.env_exists(env_id) {
+                return Err(SongBoxError::EnvNotFound(env_id));
+            }
+        }
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
         let threads = self.rayon_pool.current_num_threads();
@@ -2423,12 +2443,20 @@ impl SandboxPool {
                 }
             }
         }
+        let inferred_step_idx = if snap.host_ctx.clock_step_delta_ms > 0
+            && snap.host_ctx.logical_clock_ms >= self.config.base_clock_ms
+        {
+            (snap.host_ctx.logical_clock_ms - self.config.base_clock_ms)
+                / snap.host_ctx.clock_step_delta_ms
+        } else {
+            0
+        };
         let snap_id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
         self.snap_shard(snap_id).write().insert(
             snap_id,
             SnapshotRecord {
                 state: Arc::new(snap),
-                step_idx: 0,
+                step_idx: inferred_step_idx,
                 atif_init: None,
                 atif_turns: Arc::clone(&self.empty_atif_turns),
             },

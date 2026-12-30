@@ -16,6 +16,10 @@ moon-build:
 		wasm-opt --all-features -O3 $(FINRISK_WASM) -o $(FINRISK_WASM); \
 	fi
 	@mkdir -p artifacts && cp $(FINRISK_WASM) artifacts/finrisk_env.wasm
+	@mkdir -p sdk/python/songbox/assets/finrisk sdk/python/songbox/assets/ecommerce
+	@cp artifacts/finrisk_env.wasm sdk/python/songbox/assets/finrisk/finrisk_env.wasm
+	@cp moonbit/guest-sdk/src/finrisk_env/SKILL.md sdk/python/songbox/assets/finrisk/SKILL.md
+	@cp examples/ecommerce_refund_env.yaml sdk/python/songbox/assets/ecommerce/ecommerce_refund_env.yaml
 	cd moonbit/codemode-workspace && moon check --target wasm && moon build --target wasm --release --target-dir target
 
 rust-build:

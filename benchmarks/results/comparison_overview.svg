@@ -39,7 +39,7 @@
 <text x="723.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">Docker</text>
 <text x="723.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Ref RPC)</text>
   <rect x="808" y="96" width="368" height="320" rx="12" fill="#131926" stroke="#263248" stroke-width="1"/>
-<text x="826" y="122" fill="#f1f5f9" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">3. State Fork Latency (p50 us)</text>
+<text x="826" y="122" fill="#f1f5f9" font-size="14" font-weight="700" font-family="ui-sans-serif, system-ui, sans-serif">3. Fork from Existing Snapshot (p50 us)</text>
 <text x="826" y="140" fill="#94a3b8" font-size="11" font-family="ui-sans-serif, system-ui, sans-serif">Lower is better (microseconds, log10 scale)</text>
 <line x1="828" y1="360" x2="1156" y2="360" stroke="#334155" stroke-width="1"/>
 <rect x="845.2" y="322.5" width="47.6" height="37.5" rx="5" fill="#06b6d4"/>
@@ -49,7 +49,7 @@
 <rect x="927.2" y="334.1" width="47.6" height="25.9" rx="5" fill="#10b981"/>
 <text x="951.0" y="327.1" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">0.7 us</text>
 <text x="951.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">SongBox</text>
-<text x="951.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Single p50)</text>
+<text x="951.0" y="391.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">(Fork p50)</text>
 <rect x="1009.2" y="272.3" width="47.6" height="87.7" rx="5" fill="#f59e0b"/>
 <text x="1033.0" y="265.3" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600" font-family="ui-monospace, monospace">65 us</text>
 <text x="1033.0" y="378.0" text-anchor="middle" fill="#cbd5e1" font-size="10.5" font-family="ui-sans-serif, system-ui, sans-serif">Python MP</text>

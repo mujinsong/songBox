@@ -289,6 +289,11 @@ impl TelemetryHub {
         self.total_verifications.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_trap(&self) {
+        self.total_traps.fetch_add(1, Ordering::Relaxed);
+        self.trap_counter.add(1, &[]);
+    }
+
     pub fn record_worker_hits_misses(&self, hits: u64, misses: u64) {
         if hits > 0 {
             self.worker_hot_hits.fetch_add(hits, Ordering::Relaxed);

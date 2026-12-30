@@ -324,3 +324,96 @@ def test_round16_http_stub_json_memfs_clock_atif_args_and_short_generator(tmp_pa
         assert info["turns"] == [0, 1]
         assert info["final_atif"][0]["steps"][1]["tool_calls"][0]["arguments"] == {"pair": "USD/CNY"}
 
+
+def test_round17_long_inline_yaml_dotted_keys_rng_and_pool_context_manager(tmp_path):
+    from songbox import CodeModeEngine
+
+    # 1. Long (> 400-byte) single-line flow YAML must not trigger OSError [Errno 36].
+    long_desc = "d" * 420
+    inline_flow = f'{{name: long-inline, description: "{long_desc}", scenarios: [{{name: s1}}], tools: [{{name: noop}}]}}'
+    b = EnvBuilder.from_yaml(inline_flow)
+    assert b.to_dict()["name"] == "long-inline"
+    assert len(b.to_dict()["description"]) == 420
+
+    # Directory path matching tmp_path name must NOT fail as IsADirectoryError.
+    dir_name_str = str(tmp_path)
+    with pytest.raises((RuntimeError, ValueError)):
+        EnvBuilder.from_yaml(dir_name_str)
+
+    # 2. Dotted email table keys + $random_range.<N> determinism + SandboxPool context manager.
+    spec = (
+        EnvBuilder("r17-py", capabilities=["clock", "rng"])
+        .add_state("otp", "int", -1)
+        .add_table(
+            "users",
+            "email",
+            [
+                {"name": "email", "type": "str", "default": ""},
+                {"name": "verified", "type": "bool", "default": False},
+            ],
+            rows=[
+                {"email": "alice@example.com", "verified": False},
+                {"email": "bob@example.com", "verified": False},
+            ],
+        )
+        .add_tool(
+            "gen_otp",
+            mutations=[{"target": "$state.otp", "op": "set", "value": "$random_range.100000"}],
+            response={"otp": "$state.otp"},
+        )
+        .add_tool(
+            "verify_alice",
+            mutations=[{"target": "$table.users.alice@example.com.verified", "op": "set", "value": True}],
+            response={"ok": "$table.users.alice@example.com.verified"},
+        )
+        .add_scenario(
+            "default",
+            protected_keys={"users": ["bob@example.com"]},
+            goals=[
+                {
+                    "name": "alice_ok",
+                    "left": "$table.users.alice@example.com.verified",
+                    "op": "==",
+                    "right": True,
+                }
+            ],
+        )
+    )
+    out_wasm = tmp_path / "r17_py.wasm"
+    skill_dir = tmp_path / "r17_py_skill"
+    spec.build_wasm(out_wasm, skill_dir=skill_dir, cache_dir=tmp_path / "r17_bc")
+
+    with SandboxPool(out_wasm, skill_dir=skill_dir, cache_dir=tmp_path / "r17_pc", num_workers=2) as pool:
+        assert pool.closed is False
+        eids = pool.create_envs(2, base_seed=777)
+        # Default reset_batch(eids) passes empty lists cleanly.
+        r_outs = pool.reset_batch(eids)
+        assert len(r_outs) == 2 and all(o.status == 0 for o in r_outs)
+        o1 = pool.step_transactional(eids[0], {"action": "gen_otp", "args": {}})
+        o2 = pool.step_transactional(eids[1], {"action": "gen_otp", "args": {}})
+        assert 0 <= o1.response["otp"] < 100000
+        assert o1.response["otp"] != -1
+        # Reset both to same seed -> identical deterministic RNG stream.
+        pool.reset_batch(eids, seeds=[123, 123])
+        s1 = pool.step_transactional(eids[0], {"action": "gen_otp", "args": {}})
+        s2 = pool.step_transactional(eids[1], {"action": "gen_otp", "args": {}})
+        assert s1.response["otp"] == s2.response["otp"]
+        pool.step_transactional(eids[0], {"action": "verify_alice", "args": {}})
+        assert pool.evaluate(eids[0]).hard_gate_passed is True
+
+    # Idempotent close() and post-close RuntimeError.
+    assert pool.closed is True
+    pool.close()
+    assert pool.closed is True
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.create_envs(1)
+
+    ws = ROOT / "moonbit/codemode-workspace"
+    with CodeModeEngine(ws, cache_dir=tmp_path / "r17_cm") as cm:
+        assert cm.closed is False
+        assert cm.cached_skill_count() == 0
+    assert cm.closed is True
+    cm.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        cm.cached_skill_count()
+

@@ -126,15 +126,18 @@ class EnvBuilder:
         if isinstance(yaml_text_or_path, Path):
             raw = yaml_text_or_path.read_text(encoding="utf-8")
         else:
-            p = Path(yaml_text_or_path)
+            raw = yaml_text_or_path
             if (
                 "\n" not in yaml_text_or_path
-                and not yaml_text_or_path.lstrip().startswith("{")
-                and p.exists()
+                and not yaml_text_or_path.lstrip().startswith(("{", "["))
+                and len(yaml_text_or_path.encode("utf-8")) <= 1024
             ):
-                raw = p.read_text(encoding="utf-8")
-            else:
-                raw = yaml_text_or_path
+                try:
+                    p = Path(yaml_text_or_path)
+                    if p.is_file():
+                        raw = p.read_text(encoding="utf-8")
+                except (OSError, ValueError):
+                    pass
         parsed = json.loads(_native.parse_yaml_to_json(raw))
         if not isinstance(parsed, dict):
             raise ValueError("YAML/JSON EnvSpec root must be a mapping")

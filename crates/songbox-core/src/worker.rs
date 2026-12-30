@@ -5,8 +5,9 @@ use crate::abi::{
 use crate::error::{Result, SongBoxError};
 use crate::host_bus::HostCtx;
 use crate::snapshot::{GlobalValue, MemorySnapshot, TripletSnapshot};
+use parking_lot::{Condvar, Mutex};
 use smallvec::SmallVec;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -36,32 +37,84 @@ pub struct WorkerExecResult {
     pub canonical_state_hash: Option<[u8; 32]>,
 }
 
+struct EpochTickerShared {
+    active_calls: AtomicUsize,
+    stop: AtomicBool,
+    park_lock: Mutex<()>,
+    cv: Condvar,
+}
+
+pub struct EpochGuard<'a> {
+    shared: &'a EpochTickerShared,
+}
+
+impl Drop for EpochGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.shared.active_calls.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub struct EpochTicker {
-    stop: Arc<AtomicBool>,
+    shared: Arc<EpochTickerShared>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl EpochTicker {
     pub fn start(engine: Engine, tick_ms: u64) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+        let shared = Arc::new(EpochTickerShared {
+            active_calls: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            park_lock: Mutex::new(()),
+            cv: Condvar::new(),
+        });
+        let shared_bg = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("songbox-epoch-ticker".to_string())
             .spawn(move || {
                 let interval = Duration::from_millis(tick_ms.max(1));
-                while !stop_flag.load(Ordering::Relaxed) {
-                    thread::sleep(interval);
-                    engine.increment_epoch();
+                let mut guard = shared_bg.park_lock.lock();
+                loop {
+                    if shared_bg.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if shared_bg.active_calls.load(Ordering::Acquire) == 0 {
+                        shared_bg.cv.wait(&mut guard);
+                        continue;
+                    }
+                    let _ = shared_bg.cv.wait_for(&mut guard, interval);
+                    if shared_bg.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if shared_bg.active_calls.load(Ordering::Acquire) > 0 {
+                        engine.increment_epoch();
+                    }
                 }
             })
             .ok();
-        Self { stop, handle }
+        Self { shared, handle }
+    }
+
+    #[inline]
+    pub fn enter(&self) -> EpochGuard<'_> {
+        let prev = self.shared.active_calls.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let _guard = self.shared.park_lock.lock();
+            self.shared.cv.notify_one();
+        }
+        EpochGuard {
+            shared: &self.shared,
+        }
     }
 }
 
 impl Drop for EpochTicker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.shared.stop.store(true, Ordering::Release);
+        {
+            let _guard = self.shared.park_lock.lock();
+            self.shared.cv.notify_one();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }

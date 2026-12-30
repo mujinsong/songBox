@@ -40,6 +40,7 @@ impl SkillPackage {
         let mut capabilities = Vec::new();
         let mut tools = Vec::new();
 
+        let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         let normalized: std::borrow::Cow<'_, str> = if text.contains("\r\n") {
             std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
         } else {

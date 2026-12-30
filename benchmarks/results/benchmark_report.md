@@ -8,14 +8,14 @@
 
 ## 1. Core Metrics Summary
 
-| Metric | SongBox (Measured) | Python MP + Pickle (Measured, 16 spawned procs) | Docker Container (Ref) |
+| Metric | SongBox (Measured / `实测`) | Python MP + Pickle (16 procs; mem projected / `16进程实测·内存外推`) | Docker Container (Reference / `行业参考值`) |
 | --- | ---: | ---: | ---: |
-| **10,000 Concurrent Envs Memory** | **168.1 MB (0.164 GB)** | 205.1 GB (projected) | 390.6 GB |
-| **Memory per Env** | **17.22 KB (active) / 1.29 KB (idle)** | 21.00 MB | 40.0 MB |
-| **Estimated Max Envs (16 GB Node)** | **974,467** | 780 | 409 |
-| **Rollout Throughput (hot-pinned)** | **145,483.8 steps/s** | 8,528.6 steps/s | 350.0 steps/s |
-| **Rollout Throughput (10k rotating swap)** | **111,086.0 steps/s** | OOM on 16 GB node | OOM on 16 GB node |
-| **Snapshot + Fork Latency (p50 / p99)** | **0.68 / 1.26 us** | 65.1 / 225.8 us | 150,000 / 350,000 us |
+| **10,000 Concurrent Envs Memory** | **168.1 MB (0.164 GB)** | 205.1 GB (projected from 16 procs) | 390.6 GB (ref) |
+| **Memory per Env** | **17.22 KB (active) / 1.29 KB (idle)** | 21.00 MB (measured) | 40.0 MB (ref) |
+| **Estimated Max Envs (16 GB Node)** | **974,467** (projected) | 780 (projected) | 409 (ref) |
+| **Rollout Throughput (hot-pinned)** | **145,483.8 steps/s** (measured) | 8,528.6 steps/s (measured) | 350.0 steps/s (ref) |
+| **Rollout Throughput (10k rotating swap)** | **111,086.0 steps/s** (measured) | OOM on 16 GB node (projected) | OOM on 16 GB node (ref) |
+| **Fork from Existing Snapshot (p50 / p99)** | **0.68 / 1.26 us** (parent snapshot created prior to timer) | 65.1 / 225.8 us (pickle+IPC) | 150,000 / 350,000 us (CRIU ref) |
 | **GRPO Batch Fork (8,000 branches)** | **12.80 ms (1.600 us/branch)** | N/A | N/A |
 | **Sparse Snapshot Wire (`SBSN` v1)** | **44.39 KB** (export `13.0 us` / import `15.4 us`) | N/A | N/A |
 | **Verifier Latency (hot / cold p50)** | **10.00 / 15.00 us** | 39.42 us (IPC p50) | 1,200 us |
@@ -37,6 +37,7 @@ Re-run locally:
 python benchmarks/run_benchmark.py
 ```
 
-- Python baseline runs **first** in clean `spawn`ed worker processes (before SongBox allocates 10k envs) communicating JSON + per-step `pickle` checkpoint over `multiprocessing.Pipe`; physical `VmRSS` is read directly from `/proc/<pid>/status`.
-- SongBox pool runs in-process with `max_memory_bytes = 2 MiB`, `linear_memory_keep_resident = 256 KiB`, `num_workers = 8`, and zero-`madvise` userspace dirty-watermark reset. Both hot-pinned throughput (matching Python's hot worker count) and full 10,000-env rotating swap throughput are reported transparently.
-- Docker numbers are standard reference figures for one-container-per-env deployments (~40 MB RSS/container, ~150 ms CRIU checkpoint/restore).
+- Python baseline runs **first** in clean `spawn`ed worker processes (before SongBox allocates 10k envs) communicating JSON + per-step `pickle` checkpoint over `multiprocessing.Pipe`; physical `VmRSS` is read directly from `/proc/<pid>/status`. Its 10,000-env total memory is linearly **projected** from the 16 measured processes.
+- SongBox pool runs in-process with `max_memory_bytes = 2 MiB`, `linear_memory_keep_resident = 256 KiB`, `num_workers = 8`, and zero-`madvise` userspace dirty-watermark reset. Both hot-pinned throughput (matching Python's hot worker count) and full 10,000-env rotating swap throughput are **measured**.
+- In `benchmarks/run_benchmark.py`, `snap_parent = pool.snapshot(env_ids[0])` is captured **before** the `single_fork_us` loop; therefore `0.68 us` is strictly the median **fork latency from an existing snapshot**, not end-to-end snapshot+fork+first-write+verify+cleanup latency.
+- Docker numbers are standard **reference** figures for one-container-per-env deployments (~40 MB RSS/container, ~150 ms CRIU checkpoint/restore).

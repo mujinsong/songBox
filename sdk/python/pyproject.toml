@@ -5,14 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "songbox"
 version = "0.1.0"
-description = "High-density MoonBit + Rust Wasm sandbox execution and RLVR eval harness for AI agents."
+description = "Forkable Wasm business-workflow evaluation and RLVR environment engine for tool-using AI agents."
 requires-python = ">=3.9"
 license = "MIT"
 authors = [{ name = "SongBox Contributors" }]
+
+[project.scripts]
+songbox = "songbox.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["songbox*"]
 
 [tool.setuptools.package-data]
-songbox = ["*.so", "*.pyd", "*.dylib", "py.typed", "*.pyi"]
+songbox = ["*.so", "*.pyd", "*.dylib", "py.typed", "*.pyi", "assets/**/*"]

@@ -98,11 +98,11 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
     )
     p3 = _svg_bar_panel(
         808, 96, 368, 320,
-        "3. State Fork Latency (p50 us)",
+        "3. Fork from Existing Snapshot (p50 us)",
         "Lower is better (microseconds, log10 scale)",
         [
             ("SongBox\n(GRPO avg)", max(sb["grpo_fork_avg_us"], 0.1), f'{sb["grpo_fork_avg_us"]:.1f} us', "#06b6d4"),
-            ("SongBox\n(Single p50)", max(sb["fork_single_p50_us"], 0.1), f'{sb["fork_single_p50_us"]:.1f} us', "#10b981"),
+            ("SongBox\n(Fork p50)", max(sb["fork_single_p50_us"], 0.1), f'{sb["fork_single_p50_us"]:.1f} us', "#10b981"),
             ("Python MP\n(Pickle IPC)", py["pickle_ipc_fork_p50_us"], f'{py["pickle_ipc_fork_p50_us"]:.0f} us', "#f59e0b"),
             ("Docker\n(CRIU Ref)", dk["fork_criu_p50_us"], "150 ms", "#ef4444"),
         ],
@@ -140,14 +140,14 @@ def generate_outputs(metrics: Dict[str, Any], out_dir: Path) -> None:
 
 ## 1. Core Metrics Summary
 
-| Metric | SongBox (Measured) | Python MP + Pickle (Measured, {py["workers_measured"]} spawned procs) | Docker Container (Ref) |
+| Metric | SongBox (Measured / `实测`) | Python MP + Pickle (16 procs; mem projected / `16进程实测·内存外推`) | Docker Container (Reference / `行业参考值`) |
 | --- | ---: | ---: | ---: |
-| **10,000 Concurrent Envs Memory** | **{sb["active_rss_10k_mb"]:.1f} MB ({sb["projected_10k_memory_gb"]:.3f} GB)** | {py["projected_10k_memory_gb"]:.1f} GB (projected) | {dk["projected_10k_memory_gb"]:.1f} GB |
-| **Memory per Env** | **{sb["active_kb_per_env"]:.2f} KB (active) / {sb["idle_kb_per_env"]:.2f} KB (idle)** | {py["rss_per_process_mb"]:.2f} MB | {dk["rss_per_container_mb"]:.1f} MB |
-| **Estimated Max Envs (16 GB Node)** | **{sb["max_envs_on_16gb_node"]:,}** | {py["max_envs_on_16gb_node"]:,} | {dk["max_envs_on_16gb_node"]:,} |
-| **Rollout Throughput (hot-pinned)** | **{sb["hot_steps_per_sec"]:,.1f} steps/s** | {py["ipc_steps_per_sec"]:,.1f} steps/s | {dk["rpc_steps_per_sec"]:,.1f} steps/s |
-| **Rollout Throughput (10k rotating swap)** | **{sb["steps_per_sec"]:,.1f} steps/s** | OOM on 16 GB node | OOM on 16 GB node |
-| **Snapshot + Fork Latency (p50 / p99)** | **{sb["fork_single_p50_us"]:.2f} / {sb["fork_single_p99_us"]:.2f} us** | {py["pickle_ipc_fork_p50_us"]:.1f} / {py["pickle_ipc_fork_p99_us"]:.1f} us | 150,000 / 350,000 us |
+| **10,000 Concurrent Envs Memory** | **{sb["active_rss_10k_mb"]:.1f} MB ({sb["projected_10k_memory_gb"]:.3f} GB)** | {py["projected_10k_memory_gb"]:.1f} GB (projected from 16 procs) | {dk["projected_10k_memory_gb"]:.1f} GB (ref) |
+| **Memory per Env** | **{sb["active_kb_per_env"]:.2f} KB (active) / {sb["idle_kb_per_env"]:.2f} KB (idle)** | {py["rss_per_process_mb"]:.2f} MB (measured) | {dk["rss_per_container_mb"]:.1f} MB (ref) |
+| **Estimated Max Envs (16 GB Node)** | **{sb["max_envs_on_16gb_node"]:,}** (projected) | {py["max_envs_on_16gb_node"]:,} (projected) | {dk["max_envs_on_16gb_node"]:,} (ref) |
+| **Rollout Throughput (hot-pinned)** | **{sb["hot_steps_per_sec"]:,.1f} steps/s** (measured) | {py["ipc_steps_per_sec"]:,.1f} steps/s (measured) | {dk["rpc_steps_per_sec"]:,.1f} steps/s (ref) |
+| **Rollout Throughput (10k rotating swap)** | **{sb["steps_per_sec"]:,.1f} steps/s** (measured) | OOM on 16 GB node (projected) | OOM on 16 GB node (ref) |
+| **Fork from Existing Snapshot (p50 / p99)** | **{sb["fork_single_p50_us"]:.2f} / {sb["fork_single_p99_us"]:.2f} us** (parent snapshot created prior to timer) | {py["pickle_ipc_fork_p50_us"]:.1f} / {py["pickle_ipc_fork_p99_us"]:.1f} us (pickle+IPC) | 150,000 / 350,000 us (CRIU ref) |
 | **GRPO Batch Fork (8,000 branches)** | **{sb["grpo_fork_8000_ms"]:.2f} ms ({sb["grpo_fork_avg_us"]:.3f} us/branch)** | N/A | N/A |
 | **Sparse Snapshot Wire (`SBSN` v1)** | **{sb.get("snapshot_export_kb", 0.0):.2f} KB** (export `{sb.get("snapshot_export_p50_us", 0.0):.1f} us` / import `{sb.get("snapshot_import_p50_us", 0.0):.1f} us`) | N/A | N/A |
 | **Verifier Latency (hot / cold p50)** | **{sb["verify_hot_p50_us"]:.2f} / {sb["verify_cold_p50_us"]:.2f} us** | {py["external_verify_p50_us"]:.2f} us (IPC p50) | 1,200 us |
@@ -169,9 +169,10 @@ Re-run locally:
 python benchmarks/run_benchmark.py
 ```
 
-- Python baseline runs **first** in clean `spawn`ed worker processes (before SongBox allocates 10k envs) communicating JSON + per-step `pickle` checkpoint over `multiprocessing.Pipe`; physical `VmRSS` is read directly from `/proc/<pid>/status`.
-- SongBox pool runs in-process with `max_memory_bytes = 2 MiB`, `linear_memory_keep_resident = 256 KiB`, `num_workers = {sb["num_workers"]}`, and zero-`madvise` userspace dirty-watermark reset. Both hot-pinned throughput (matching Python's hot worker count) and full 10,000-env rotating swap throughput are reported transparently.
-- Docker numbers are standard reference figures for one-container-per-env deployments (~40 MB RSS/container, ~150 ms CRIU checkpoint/restore).
+- Python baseline runs **first** in clean `spawn`ed worker processes (before SongBox allocates 10k envs) communicating JSON + per-step `pickle` checkpoint over `multiprocessing.Pipe`; physical `VmRSS` is read directly from `/proc/<pid>/status`. Its 10,000-env total memory is linearly **projected** from the 16 measured processes.
+- SongBox pool runs in-process with `max_memory_bytes = 2 MiB`, `linear_memory_keep_resident = 256 KiB`, `num_workers = {sb["num_workers"]}`, and zero-`madvise` userspace dirty-watermark reset. Both hot-pinned throughput (matching Python's hot worker count) and full 10,000-env rotating swap throughput are **measured**.
+- In `benchmarks/run_benchmark.py`, `snap_parent = pool.snapshot(env_ids[0])` is captured **before** the `single_fork_us` loop; therefore `{sb["fork_single_p50_us"]:.2f} us` is strictly the median **fork latency from an existing snapshot**, not end-to-end snapshot+fork+first-write+verify+cleanup latency.
+- Docker numbers are standard **reference** figures for one-container-per-env deployments (~40 MB RSS/container, ~150 ms CRIU checkpoint/restore).
 """
     (out_dir / "benchmark_report.md").write_text(md, encoding="utf-8")
 

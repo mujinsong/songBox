@@ -968,6 +968,66 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || !evEcom.HardGatePassed || evEcom.Score != 1.0 {
 		t.Fatalf("expected built env pass (score=1.0), got %+v err=%v", evEcom, err)
 	}
+
+	// Round 17: ImportSnapshot preserves inferred StepIdx & CodeMode auto-discovers moon toolchain.
+	snapCfgPool, err := NewPool(PoolConfig{
+		WasmPath:          wasmPath,
+		CacheDir:          filepath.Join(builtDir, "r17_pcache"),
+		NumWorkers:        1,
+		BaseClockMs:       1_700_000_000_000,
+		ClockStepDeltaMs:  1_000,
+		DefaultFuelBudget: 2_000_000,
+	})
+	if err != nil {
+		t.Fatalf("NewPool r17 failed: %v", err)
+	}
+	defer snapCfgPool.Close()
+	r17Envs, err := snapCfgPool.CreateEnvs(1, 71, "{}")
+	if err != nil {
+		t.Fatalf("r17 CreateEnvs failed: %v", err)
+	}
+	for _, act := range []string{
+		`{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`,
+		`{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`,
+	} {
+		if _, err := snapCfgPool.StepTransactional(r17Envs[0], act, 0); err != nil {
+			t.Fatalf("r17 step failed: %v", err)
+		}
+	}
+	r17Snap, err := snapCfgPool.Snapshot(r17Envs[0])
+	if err != nil {
+		t.Fatalf("r17 Snapshot failed: %v", err)
+	}
+	r17Blob, err := snapCfgPool.ExportSnapshot(r17Snap)
+	if err != nil {
+		t.Fatalf("r17 ExportSnapshot failed: %v", err)
+	}
+	r17Imp, err := snapCfgPool.ImportSnapshot(r17Blob)
+	if err != nil {
+		t.Fatalf("r17 ImportSnapshot failed: %v", err)
+	}
+	r17Fork, err := snapCfgPool.Fork(r17Imp, nil)
+	if err != nil {
+		t.Fatalf("r17 Fork failed: %v", err)
+	}
+	if _, err := snapCfgPool.DrainTrajectories(); err != nil {
+		t.Fatalf("r17 DrainTrajectories failed: %v", err)
+	}
+	if _, err := snapCfgPool.StepTransactional(r17Fork, `{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}`, 0); err != nil {
+		t.Fatalf("r17 fork step failed: %v", err)
+	}
+	r17Trajs, err := snapCfgPool.DrainTrajectories()
+	if err != nil || len(r17Trajs) != 1 || r17Trajs[0].StepIdx != 3 {
+		t.Fatalf("expected inferred StepIdx=3 after ImportSnapshot, got %+v err=%v", r17Trajs, err)
+	}
+	cmAuto, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir: wsCopy,
+		CacheDir:     t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine auto-discover failed: %v", err)
+	}
+	cmAuto.Close()
 }
 
 func fmtString(v any) string {

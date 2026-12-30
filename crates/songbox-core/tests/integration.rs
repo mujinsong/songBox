@@ -3329,3 +3329,271 @@ tools:
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round17_parked_epoch_large_cow_stored_bytes_import_step_idx_dotted_keys_rng_and_rel_toolchain() {
+    use songbox_core::{
+        build_env_wasm_from_str, parse_yaml_or_json, AtifExportOptions, BuildEnvOptions, EnvSpec,
+    };
+
+    let cache_dir = temp_cache_dir("round17");
+
+    // 1. Demand-parked EpochTicker still triggers EpochTimeout with high fuel and tight deadline.
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.join("epoch_pool");
+    cfg.num_workers = 2;
+    cfg.base_clock_ms = 1_700_000_000_000;
+    cfg.clock_step_delta_ms = 1_000;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    let e_epoch = pool.create_envs(1, 7, "{}").unwrap()[0];
+    let epoch_res = pool
+        .step_transactional(
+            e_epoch,
+            r#"{"action":"__test_infinite_loop","args":{}}"#,
+            Some(5_000_000_000),
+            Some(15),
+        )
+        .unwrap();
+    assert_eq!(epoch_res.trap_kind.as_deref(), Some("EpochTimeout"));
+    assert!(epoch_res.rolled_back);
+
+    // 2. LargeCowPages snapshot exports/imports as SBSN v1 with identical canonical hash.
+    let e_large = pool.create_envs(1, 8, "{}").unwrap()[0];
+    let inf = pool
+        .step_transactional(
+            e_large,
+            r#"{"action":"__test_inflate_state","args":{"kilobytes":320}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(inf.status, 0);
+    let lk = pool
+        .step_transactional(
+            e_large,
+            r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(lk.status, 0);
+    let snap_large = pool.snapshot(e_large).unwrap();
+    let (_logical, _stored, _reused, is_cow) = pool.snapshot_stats(snap_large).unwrap();
+    assert!(is_cow, "expected LargeCowPages tier");
+    let large_blob = pool.export_snapshot(snap_large).unwrap();
+    assert!(
+        large_blob.len() > 40 * 1024,
+        "expected non-empty SBSN v1 blob (> 40 KiB), got {}",
+        large_blob.len()
+    );
+    let large_imp = pool.import_snapshot(&large_blob).unwrap();
+    let large_fork = pool.fork(large_imp, None).unwrap();
+    assert_eq!(
+        pool.state_hash_hex(large_fork).unwrap(),
+        pool.state_hash_hex(e_large).unwrap()
+    );
+
+    // 3. Distributed import_snapshot preserves step_idx parity & export_atif_jsonl rejects bad ID before file creation.
+    let e_steps = pool.create_envs(1, 9, "{}").unwrap()[0];
+    pool.step_transactional(
+        e_steps,
+        r#"{"action":"lookup_customer","args":{"user_id":"USR-1001"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    pool.step_transactional(
+        e_steps,
+        r#"{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}"#,
+        None,
+        None,
+    )
+    .unwrap();
+    let snap2 = pool.snapshot(e_steps).unwrap();
+    let blob = pool.export_snapshot(snap2).unwrap();
+
+    let mut cfg2 = PoolConfig::new(finrisk_wasm_path());
+    cfg2.cache_dir = cache_dir.join("epoch_pool");
+    cfg2.num_workers = 1;
+    cfg2.base_clock_ms = 1_700_000_000_000;
+    cfg2.clock_step_delta_ms = 1_000;
+    let pool2 = SandboxPool::new(cfg2).expect("pool2 init");
+    let imported = pool2.import_snapshot(&blob).unwrap();
+    let f2 = pool2.fork(imported, None).unwrap();
+    pool2.drain_trajectories();
+    pool2
+        .step_transactional(
+            f2,
+            r#"{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    let trajs = pool2.drain_trajectories();
+    assert_eq!(trajs.len(), 1);
+    assert_eq!(trajs[0].step_idx, 3);
+
+    let missing_jsonl = cache_dir.join("must_not_exist.atif.jsonl");
+    assert!(pool2
+        .export_atif_jsonl(&[f2, 999_999], &missing_jsonl, &AtifExportOptions::default())
+        .is_err());
+    assert!(
+        !missing_jsonl.exists(),
+        "export_atif_jsonl must not create/truncate output file when any env_id is missing"
+    );
+
+    // 4. UTF-8 BOM + single-line flow YAML root parsing.
+    let flow_bom = "\u{FEFF}{name: bom-flow, scenarios: [{name: s1}], tools: [{name: noop}]}";
+    let fv = parse_yaml_or_json(flow_bom).expect("parse BOM flow YAML");
+    assert_eq!(fv["name"], "bom-flow");
+    assert_eq!(fv["tools"][0]["name"], "noop");
+
+    // 5. Compile-time rejection of missing protected_keys & $random_range in goals.
+    let bad_prot = r#"
+name: bad-prot
+tables:
+  - name: users
+    key_field: id
+    columns:
+      - { name: id, type: str, default: "" }
+    rows:
+      - { id: "alice@example.com" }
+scenarios:
+  - name: s1
+    protected_keys:
+      users: ["missing@example.com"]
+tools:
+  - name: noop
+"#;
+    assert!(EnvSpec::from_yaml_or_json(bad_prot)
+        .err()
+        .expect("missing protected key must fail")
+        .to_string()
+        .contains("missing key"));
+
+    let bad_rng_goal = r#"
+name: bad-rng-goal
+capabilities: [rng]
+scenarios:
+  - name: s1
+    goals:
+      - { left: $random_range.10, op: eq, right: 1 }
+tools:
+  - name: noop
+"#;
+    assert!(EnvSpec::from_yaml_or_json(bad_rng_goal)
+        .err()
+        .expect("$random_range in goal must fail")
+        .to_string()
+        .contains("not allowed in pure verifier assertions"));
+
+    // 6. Dotted table keys + deterministic $random_range.<N> + relative moon_bin/moon_home discovery.
+    let r17_spec = r#"
+name: r17-env
+capabilities: [clock, rng]
+state:
+  - { name: otp, type: int, default: -1 }
+tables:
+  - name: users
+    key_field: email
+    columns:
+      - { name: email, type: str, default: "" }
+      - { name: verified, type: bool, default: false }
+    rows:
+      - { email: "alice@example.com", verified: false }
+      - { email: "bob@example.com", verified: false }
+scenarios:
+  - name: default
+    protected_keys:
+      users: ["bob@example.com"]
+    goals:
+      - name: alice_verified
+        left: $table.users.alice@example.com.verified
+        op: eq
+        right: true
+tools:
+  - name: issue_otp
+    mutations:
+      - { target: $state.otp, op: set, value: $random_range.1000000 }
+    response:
+      otp: $state.otp
+  - name: verify_alice
+    mutations:
+      - { target: $table.users.alice@example.com.verified, op: set, value: true }
+    response:
+      verified: $table.users.alice@example.com.verified
+"#;
+
+    let out_wasm = cache_dir.join("r17.wasm");
+    let skill_dir = cache_dir.join("r17_skill");
+    let mut opts = BuildEnvOptions::new(&out_wasm);
+    opts.cache_dir = Some(cache_dir.join("bcache"));
+    opts.skill_dir = Some(skill_dir.clone());
+    // Pass relative moon_bin/moon_home when local .toolchains exists to verify cwd resolution.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    if root.join(".toolchains/moon/bin/moon").exists() {
+        opts.moon_bin = Some("moon".to_string());
+        opts.moon_home = Some(PathBuf::from("../../.toolchains/moon"));
+    }
+    let art = build_env_wasm_from_str(r17_spec, &opts).expect("build r17 env");
+    assert!(!art.cache_hit);
+
+    let mut rcfg = PoolConfig::new(&out_wasm)
+        .with_skill_dir(&skill_dir)
+        .expect("with_skill_dir");
+    rcfg.cache_dir = cache_dir.join("rcache");
+    rcfg.num_workers = 2;
+    let rpool = SandboxPool::new(rcfg).expect("rpool init");
+    let a = rpool.create_envs(1, 2026, "{}").unwrap()[0];
+    let b = rpool.create_envs(1, 2026, "{}").unwrap()[0];
+    let o1: serde_json::Value = serde_json::from_str(
+        &rpool
+            .step_transactional(a, r#"{"action":"issue_otp","args":{}}"#, None, None)
+            .unwrap()
+            .response_json,
+    )
+    .unwrap();
+    let o2: serde_json::Value = serde_json::from_str(
+        &rpool
+            .step_transactional(b, r#"{"action":"issue_otp","args":{}}"#, None, None)
+            .unwrap()
+            .response_json,
+    )
+    .unwrap();
+    let otp1 = o1["otp"].as_i64().unwrap();
+    assert!((0..1_000_000).contains(&otp1));
+    assert_eq!(otp1, o2["otp"].as_i64().unwrap());
+
+    rpool
+        .step_transactional(a, r#"{"action":"verify_alice","args":{}}"#, None, None)
+        .unwrap();
+    let ev = rpool.evaluate(a).unwrap();
+    assert!(ev.hard_gate_passed, "report: {}", ev.report_json);
+    assert_eq!(ev.score, 1.0);
+
+    // Missing moon compiler returns actionable remediation message.
+    let missing_spec = r#"
+name: missing-moon-remediation
+scenarios:
+  - name: s1
+tools:
+  - name: noop
+"#;
+    let mut missing_opts = BuildEnvOptions::new(cache_dir.join("missing.wasm"));
+    missing_opts.cache_dir = Some(cache_dir.join("missing_bcache"));
+    missing_opts.moon_bin = Some("/nonexistent/moon_binary".to_string());
+    let missing_err = build_env_wasm_from_str(missing_spec, &missing_opts)
+        .err()
+        .expect("expected missing moon error")
+        .to_string();
+    assert!(
+        missing_err.contains("MoonBit CLI")
+            && missing_err.contains("https://cli.moonbitlang.com/install/unix.sh"),
+        "unexpected missing moon error: {missing_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

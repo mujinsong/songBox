@@ -1,7 +1,8 @@
 use crate::aot_cache::{ensure_secure_cache_dir, is_safe_cached_file, write_private_new_file};
 use crate::codemode::{
-    run_command_with_timeout, scrub_command_env, try_wasm_opt, SubprocessOutcome,
-    DEFAULT_COMPILE_TIMEOUT_MS, MAX_COMPILER_OUTPUT_BYTES,
+    discover_moon_toolchain, format_moon_invoke_error, run_command_with_timeout,
+    scrub_command_env, try_wasm_opt, SubprocessOutcome, DEFAULT_COMPILE_TIMEOUT_MS,
+    MAX_COMPILER_OUTPUT_BYTES,
 };
 use crate::error::{Result, SongBoxError};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v2";
+const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v3";
 const ALLOWED_CAPABILITIES: &[&str] = &["clock", "rng", "memfs", "http_stub", "http", "outbox"];
 static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -446,16 +447,21 @@ struct YamlLine {
 /// Parses either JSON (when starting with `{`) or a clean YAML 1.2 core subset
 /// into `serde_json::Value` with zero external YAML crate dependencies.
 pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let trimmed = src.trim_start();
     if trimmed.is_empty() {
         return Err(SongBoxError::InvalidArgument(
             "environment spec is empty".into(),
         ));
     }
-    if trimmed.starts_with('{') {
-        return serde_json::from_str(trimmed)
-            .map_err(|e| SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")));
-    }
+    let json_err = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => return Ok(v),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
 
     let normalized = src.replace("\r\n", "\n");
     let mut lines: Vec<YamlLine> = Vec::new();
@@ -487,19 +493,31 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
     let mut pos = 0usize;
     skip_blank_lines(&lines, &mut pos);
     if pos >= lines.len() {
-        return Err(SongBoxError::InvalidArgument(
-            "YAML spec contains no data".into(),
-        ));
+        return Err(match json_err {
+            Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
+            None => SongBoxError::InvalidArgument("YAML spec contains no data".into()),
+        });
     }
     let min_indent = lines[pos].indent;
-    let val = parse_yaml_block(&lines, &mut pos, min_indent)?;
+    let val = match parse_yaml_block(&lines, &mut pos, min_indent) {
+        Ok(v) => v,
+        Err(yaml_err) => {
+            return Err(match json_err {
+                Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
+                None => yaml_err,
+            });
+        }
+    };
     skip_blank_lines(&lines, &mut pos);
     if pos < lines.len() {
-        return Err(SongBoxError::InvalidArgument(format!(
-            "YAML line {}: unexpected trailing content `{}`",
-            lines[pos].line_no,
-            lines[pos].content.trim()
-        )));
+        return Err(match json_err {
+            Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
+            None => SongBoxError::InvalidArgument(format!(
+                "YAML line {}: unexpected trailing content `{}`",
+                lines[pos].line_no,
+                lines[pos].content.trim()
+            )),
+        });
     }
     Ok(val)
 }
@@ -1215,13 +1233,16 @@ enum ResolvedOperand {
     },
     Milestone(String),
     MemfsStr(String),
+    RandomRange(i64),
     ClockMs,
 }
 
 impl ResolvedOperand {
     fn field_type(&self) -> FieldType {
         match self {
-            ResolvedOperand::LitInt(_) | ResolvedOperand::ClockMs => FieldType::Int,
+            ResolvedOperand::LitInt(_)
+            | ResolvedOperand::RandomRange(_)
+            | ResolvedOperand::ClockMs => FieldType::Int,
             ResolvedOperand::LitBool(_) | ResolvedOperand::Milestone(_) => FieldType::Bool,
             ResolvedOperand::LitStr(_) | ResolvedOperand::MemfsStr(_) => FieldType::Str,
             ResolvedOperand::StateField { ty, .. }
@@ -1277,6 +1298,13 @@ impl ResolvedOperand {
                     "\"\"".to_string()
                 }
             }
+            ResolvedOperand::RandomRange(n) => {
+                if ctx.has_rng {
+                    format!("(((fx.random_u64)() % {}UL).reinterpret_as_int64())", *n as u64)
+                } else {
+                    "0L".to_string()
+                }
+            }
             ResolvedOperand::ClockMs => {
                 if ctx.has_clock {
                     "(fx.now_ms)()".to_string()
@@ -1290,6 +1318,7 @@ impl ResolvedOperand {
 
 struct EmitCtx {
     has_clock: bool,
+    has_rng: bool,
     has_memfs: bool,
 }
 
@@ -1349,6 +1378,15 @@ impl<'a> SchemaIndex<'a> {
                 if ref_str == "clock_ms" {
                     return Ok(ResolvedOperand::ClockMs);
                 }
+                if let Some(bound_s) = ref_str.strip_prefix("random_range.") {
+                    let n = bound_s.parse::<i64>().ok().filter(|&v| v >= 1).ok_or_else(|| {
+                        SongBoxError::InvalidArgument(format!(
+                            "{ctx_desc}: `$random_range.<N>` requires an integer N in 1..={} (got `{bound_s}`)",
+                            i64::MAX
+                        ))
+                    })?;
+                    return Ok(ResolvedOperand::RandomRange(n));
+                }
                 if let Some(path) = ref_str.strip_prefix("memfs.") {
                     if path.is_empty() {
                         return Err(SongBoxError::InvalidArgument(format!(
@@ -1393,14 +1431,21 @@ impl<'a> SchemaIndex<'a> {
                     });
                 }
                 if let Some(rest) = ref_str.strip_prefix("table.") {
-                    let mut parts = rest.splitn(3, '.');
-                    let (Some(table), Some(key), Some(col)) =
-                        (parts.next(), parts.next(), parts.next())
-                    else {
+                    let Some((table, after_table)) = rest.split_once('.') else {
                         return Err(SongBoxError::InvalidArgument(format!(
                             "{ctx_desc}: malformed `$table.<table>.<key>.<col>` reference `{s}`"
                         )));
                     };
+                    let Some((key, col)) = after_table.rsplit_once('.') else {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "{ctx_desc}: malformed `$table.<table>.<key>.<col>` reference `{s}`"
+                        )));
+                    };
+                    if table.is_empty() || key.is_empty() || col.is_empty() {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "{ctx_desc}: malformed `$table.<table>.<key>.<col>` reference `{s}`"
+                        )));
+                    }
                     let cm = self.col_maps.get(table).ok_or_else(|| {
                         SongBoxError::InvalidArgument(format!(
                             "{ctx_desc}: unknown table `{table}` in `{s}`"
@@ -1687,12 +1732,24 @@ impl EnvSpec {
                 })?;
                 validate_rows(t, rows, &format!("scenario `{}` table `{tname}`", sc.name))?;
             }
-            for tname in sc.protected_keys.keys() {
-                if !idx.table_map.contains_key(tname.as_str()) {
-                    return Err(SongBoxError::InvalidArgument(format!(
+            for (tname, pkeys) in &sc.protected_keys {
+                let t = idx.table_map.get(tname.as_str()).ok_or_else(|| {
+                    SongBoxError::InvalidArgument(format!(
                         "scenario `{}` protected_keys references unknown table `{tname}`",
                         sc.name
-                    )));
+                    ))
+                })?;
+                let effective_rows = sc.table_rows.get(tname.as_str()).unwrap_or(&t.rows);
+                for pk in pkeys {
+                    let exists = effective_rows
+                        .iter()
+                        .any(|r| r.get(&t.key_field).and_then(Value::as_str) == Some(pk.as_str()));
+                    if !exists {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "scenario `{}` protected_keys references missing key `{pk}` in table `{tname}`",
+                            sc.name
+                        )));
+                    }
                 }
             }
             for (k, v) in &sc.init_response {
@@ -1704,15 +1761,36 @@ impl EnvSpec {
                 )?;
             }
             for (i, g) in sc.goals.iter().enumerate() {
-                idx.resolve_condition(g, None, None, &format!("scenario `{}` goals[{i}]", sc.name))?;
+                let (l, _, r) = idx.resolve_condition(
+                    g,
+                    None,
+                    None,
+                    &format!("scenario `{}` goals[{i}]", sc.name),
+                )?;
+                if matches!(l, ResolvedOperand::RandomRange(_))
+                    || matches!(r, ResolvedOperand::RandomRange(_))
+                {
+                    return Err(SongBoxError::InvalidArgument(format!(
+                        "scenario `{}` goals[{i}]: $random_range is not allowed in pure verifier assertions",
+                        sc.name
+                    )));
+                }
             }
             for (i, h) in sc.anti_hallucination.iter().enumerate() {
-                idx.resolve_condition(
+                let (l, _, r) = idx.resolve_condition(
                     h,
                     None,
                     None,
                     &format!("scenario `{}` anti_hallucination[{i}]", sc.name),
                 )?;
+                if matches!(l, ResolvedOperand::RandomRange(_))
+                    || matches!(r, ResolvedOperand::RandomRange(_))
+                {
+                    return Err(SongBoxError::InvalidArgument(format!(
+                        "scenario `{}` anti_hallucination[{i}]: $random_range is not allowed in pure verifier assertions",
+                        sc.name
+                    )));
+                }
             }
         }
 
@@ -2272,6 +2350,7 @@ pub fn guest_canonical_state() -> Int32 {
         let idx = SchemaIndex::build(self);
         let ctx = EmitCtx {
             has_clock: self.capabilities.iter().any(|c| c == "clock"),
+            has_rng: self.capabilities.iter().any(|c| c == "rng"),
             has_memfs: self.capabilities.iter().any(|c| c == "memfs"),
         };
         let mut out = String::new();
@@ -3710,75 +3789,6 @@ fn yaml_quote(s: &str) -> String {
 // Compiler & Content-Addressable Cache
 // ============================================================================
 
-fn discover_moon_toolchain(
-    explicit_bin: Option<&str>,
-    explicit_home: Option<&Path>,
-) -> (PathBuf, Option<PathBuf>) {
-    let mut home = explicit_home
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("MOON_HOME").map(PathBuf::from));
-
-    if let Some(bin) = explicit_bin.filter(|s| !s.trim().is_empty()) {
-        let bp = PathBuf::from(bin);
-        if home.is_none() {
-            if let Some(mh) = infer_moon_home_from_bin(&bp) {
-                home = Some(mh);
-            }
-        }
-        return (bp, home);
-    }
-
-    if let Some(ref mh) = home {
-        let candidate = mh.join("bin").join("moon");
-        if candidate.exists() {
-            return (candidate, Some(mh.clone()));
-        }
-    }
-
-    let mut roots = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(p) = exe.parent() {
-            roots.push(p.to_path_buf());
-        }
-    }
-    for root in roots {
-        let mut cur = Some(root.as_path());
-        for _ in 0..6 {
-            let Some(dir) = cur else { break };
-            let candidate = dir.join(".toolchains").join("moon").join("bin").join("moon");
-            if candidate.exists() {
-                let mh = dir.join(".toolchains").join("moon");
-                return (candidate, home.or(Some(mh)));
-            }
-            cur = dir.parent();
-        }
-    }
-
-    if let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let candidate = user_home.join(".moon").join("bin").join("moon");
-        if candidate.exists() {
-            let mh = user_home.join(".moon");
-            return (candidate, home.or(Some(mh)));
-        }
-    }
-
-    (PathBuf::from("moon"), home)
-}
-
-fn infer_moon_home_from_bin(bin: &Path) -> Option<PathBuf> {
-    let bin_dir = bin.parent()?;
-    if bin_dir.file_name().and_then(|s| s.to_str()) == Some("bin") {
-        let mh = bin_dir.parent()?;
-        if mh.join("lib").exists() {
-            return Some(mh.to_path_buf());
-        }
-    }
-    None
-}
-
 fn ensure_not_symlink(path: &Path) -> Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(SongBoxError::ProtocolError(format!(
@@ -4012,10 +4022,7 @@ pub fn build_env_wasm(spec: &EnvSpec, opts: &BuildEnvOptions) -> Result<BuiltEnv
                 if cleanup_ws {
                     let _ = fs::remove_dir_all(&ws_dir);
                 }
-                SongBoxError::ProtocolError(format!(
-                    "failed to invoke moon compiler `{}`: {e}",
-                    moon_bin.display()
-                ))
+                format_moon_invoke_error(&moon_bin, &e)
             })?;
         match outcome {
             SubprocessOutcome::TimedOut => {

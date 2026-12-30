@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -14,6 +18,66 @@ ATIF_SCHEMA_VERSION = "ATIF-v1.6"
 def _ensure_seq(val: Any, name: str) -> None:
     if isinstance(val, (str, bytes, bytearray, dict)):
         raise TypeError(f"{name} must be a sequence, not {type(val).__name__}")
+
+
+@dataclass(frozen=True)
+class BuiltinEnvAsset:
+    """Bundled precompiled Wasm environment shipped inside the SongBox Python wheel."""
+
+    name: str
+    wasm_path: Path
+    skill_dir: Path
+    skill_md_path: Path
+    version: str
+    wasm_sha256: str
+
+
+_BUILTIN_ASSETS_ROOT = Path(__file__).resolve().parent / "assets"
+
+
+def _default_user_cache_dir(env_name: str = "default") -> Path:
+    uid_fn = getattr(os, "getuid", None)
+    uid_tag = str(uid_fn()) if callable(uid_fn) else "default"
+    return Path(tempfile.gettempdir()) / f"songbox_cache_{uid_tag}" / env_name
+
+
+def _parse_skill_version(skill_md: Path) -> str:
+    try:
+        for line in skill_md.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("version:"):
+                val = stripped.split(":", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    except OSError:
+        pass
+    return "0.1.0"
+
+
+def resolve_builtin_env(name: str = "finrisk") -> BuiltinEnvAsset:
+    """Resolve a bundled precompiled environment asset without any source-tree dependency."""
+    normalized = name.strip().lower()
+    if normalized in ("finrisk", "finrisk-env", "finrisk_env"):
+        skill_dir = _BUILTIN_ASSETS_ROOT / "finrisk"
+        wasm_path = skill_dir / "finrisk_env.wasm"
+        skill_md_path = skill_dir / "SKILL.md"
+        if not wasm_path.is_file() or not skill_md_path.is_file():
+            raise FileNotFoundError(
+                f"Bundled built-in environment 'finrisk' is missing under {skill_dir}. "
+                "Reinstall the SongBox wheel built with bundled assets."
+            )
+        digest = hashlib.sha256(wasm_path.read_bytes()).hexdigest()
+        return BuiltinEnvAsset(
+            name="finrisk",
+            wasm_path=wasm_path,
+            skill_dir=skill_dir,
+            skill_md_path=skill_md_path,
+            version=_parse_skill_version(skill_md_path),
+            wasm_sha256=digest,
+        )
+    raise ValueError(
+        f"Unknown built-in precompiled environment '{name}'. Available built-ins: finrisk."
+    )
 
 
 class SandboxPool:
@@ -77,6 +141,30 @@ class SandboxPool:
             eager_state_hash=eager_state_hash,
         )
 
+    @classmethod
+    def from_builtin(
+        cls,
+        name: str = "finrisk",
+        *,
+        cache_dir: Optional[str | Path] = None,
+        skill_dir: Optional[str | Path] = None,
+        **kwargs: Any,
+    ) -> "SandboxPool":
+        """Open a `SandboxPool` directly from a bundled precompiled environment asset."""
+        asset = resolve_builtin_env(name)
+        eff_cache = (
+            Path(cache_dir)
+            if cache_dir is not None
+            else _default_user_cache_dir(f"{asset.name}_{asset.wasm_sha256[:12]}")
+        )
+        eff_skill = asset.skill_dir if skill_dir is None else skill_dir
+        return cls(
+            asset.wasm_path,
+            cache_dir=eff_cache,
+            skill_dir=eff_skill,
+            **kwargs,
+        )
+
     def create_envs(
         self,
         count: int,
@@ -111,7 +199,7 @@ class SandboxPool:
                     f"reset_batch seeds length ({len(seed_list)}) must match env_ids length ({len(id_list)})"
                 )
         else:
-            seed_list = list(range(len(id_list)))
+            seed_list = []
         if configs is not None:
             cfg_list = [self._encode_action(c) for c in configs]
             if len(cfg_list) != len(id_list):
@@ -119,7 +207,7 @@ class SandboxPool:
                     f"reset_batch config_jsons length ({len(cfg_list)}) must match env_ids length ({len(id_list)})"
                 )
         else:
-            cfg_list = ["{}" for _ in id_list]
+            cfg_list = []
         return self._inner.reset_batch(id_list, seed_list, cfg_list)
 
     @staticmethod
@@ -390,3 +478,16 @@ class SandboxPool:
         req_str = request if isinstance(request, str) else json.dumps(request)
         raw = self._inner.handle_mcp_rpc(str(skill_dir), int(env_id), req_str, fuel_budget)
         return json.loads(raw)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __enter__(self) -> "SandboxPool":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

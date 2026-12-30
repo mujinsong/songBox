@@ -7,7 +7,7 @@ use songbox_core::{
     SandboxPool, SkillPackage, StepOutcome, ToolContract,
 };
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 fn py_err(e: impl ToString) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -145,7 +145,19 @@ impl PyEvalOutcome {
 
 #[pyclass(name = "NativeSandboxPool")]
 pub struct PySandboxPool {
-    inner: SandboxPool,
+    inner: RwLock<Option<Arc<SandboxPool>>>,
+}
+
+impl PySandboxPool {
+    #[inline]
+    fn pool(&self) -> PyResult<Arc<SandboxPool>> {
+        self.inner
+            .read()
+            .map_err(|_| PyRuntimeError::new_err("SandboxPool lock poisoned"))?
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| PyRuntimeError::new_err("SandboxPool is closed"))
+    }
 }
 
 #[pymethods]
@@ -218,7 +230,21 @@ impl PySandboxPool {
         cfg.max_trajectory_records = max_trajectory_records;
         cfg.eager_state_hash = eager_state_hash;
         let pool = SandboxPool::new(cfg).map_err(py_err)?;
-        Ok(Self { inner: pool })
+        Ok(Self {
+            inner: RwLock::new(Some(Arc::new(pool))),
+        })
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.read().map(|g| g.is_none()).unwrap_or(true)
+    }
+
+    fn close(&self, py: Python<'_>) {
+        let taken = self.inner.write().ok().and_then(|mut g| g.take());
+        if let Some(arc) = taken {
+            py.allow_threads(move || drop(arc));
+        }
     }
 
     #[pyo3(signature = (count, base_seed = 42, init_config_json = "{}"))]
@@ -229,8 +255,9 @@ impl PySandboxPool {
         base_seed: u64,
         init_config_json: &str,
     ) -> PyResult<Vec<u64>> {
+        let pool = self.pool()?;
         let cfg = init_config_json.to_string();
-        py.allow_threads(|| self.inner.create_envs(count, base_seed, &cfg))
+        py.allow_threads(|| pool.create_envs(count, base_seed, &cfg))
             .map_err(py_err)
     }
 
@@ -241,8 +268,9 @@ impl PySandboxPool {
         seeds: Vec<u64>,
         config_jsons: Vec<String>,
     ) -> PyResult<Vec<PyStepOutcome>> {
+        let pool = self.pool()?;
         let res = py
-            .allow_threads(|| self.inner.reset_batch(&env_ids, &seeds, &config_jsons))
+            .allow_threads(|| pool.reset_batch(&env_ids, &seeds, &config_jsons))
             .map_err(py_err)?;
         Ok(res.into_iter().map(PyStepOutcome::from).collect())
     }
@@ -256,9 +284,10 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<PyStepOutcome> {
+        let pool = self.pool()?;
         let act = action_json.to_string();
         let res = py
-            .allow_threads(|| self.inner.step(env_id, &act, fuel_budget, epoch_deadline_ms))
+            .allow_threads(|| pool.step(env_id, &act, fuel_budget, epoch_deadline_ms))
             .map_err(py_err)?;
         Ok(PyStepOutcome::from(res))
     }
@@ -272,11 +301,11 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<PyStepOutcome> {
+        let pool = self.pool()?;
         let act = action_json.to_string();
         let res = py
             .allow_threads(|| {
-                self.inner
-                    .step_transactional(env_id, &act, fuel_budget, epoch_deadline_ms)
+                pool.step_transactional(env_id, &act, fuel_budget, epoch_deadline_ms)
             })
             .map_err(py_err)?;
         Ok(PyStepOutcome::from(res))
@@ -357,9 +386,10 @@ impl PySandboxPool {
                     .call((first,), Some(&kw))?
                     .extract()?
             };
+            let pool = self.pool()?;
             let res = py
                 .allow_threads(|| {
-                    self.inner.step_batch_same_action(
+                    pool.step_batch_same_action(
                         &env_ids,
                         &single_act,
                         transactional,
@@ -446,10 +476,11 @@ impl PySandboxPool {
             }
         }
 
+        let pool = self.pool()?;
         let act_refs: Vec<&str> = spans.iter().map(|&(s, e)| &arena[s..e]).collect();
         let res = py
             .allow_threads(|| {
-                self.inner.step_batch(
+                pool.step_batch(
                     &env_ids,
                     &act_refs,
                     transactional,
@@ -471,10 +502,11 @@ impl PySandboxPool {
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<Vec<PyStepOutcome>> {
+        let pool = self.pool()?;
         let act = action_json.to_string();
         let res = py
             .allow_threads(|| {
-                self.inner.step_batch_same_action(
+                pool.step_batch_same_action(
                     &env_ids,
                     &act,
                     transactional,
@@ -487,12 +519,12 @@ impl PySandboxPool {
     }
 
     fn snapshot(&self, env_id: u64) -> PyResult<u64> {
-        self.inner.snapshot(env_id).map_err(py_err)
+        self.pool()?.snapshot(env_id).map_err(py_err)
     }
 
     #[pyo3(signature = (snapshot_id, branch_seed_offset = None))]
     fn fork(&self, snapshot_id: u64, branch_seed_offset: Option<u64>) -> PyResult<u64> {
-        self.inner
+        self.pool()?
             .fork(snapshot_id, branch_seed_offset)
             .map_err(py_err)
     }
@@ -505,49 +537,61 @@ impl PySandboxPool {
         count: usize,
         branch_seed_offset: Option<u64>,
     ) -> PyResult<Vec<u64>> {
-        py.allow_threads(|| self.inner.fork_n(snapshot_id, count, branch_seed_offset))
+        let pool = self.pool()?;
+        py.allow_threads(|| pool.fork_n(snapshot_id, count, branch_seed_offset))
             .map_err(py_err)
     }
 
     fn rollback(&self, env_id: u64, snapshot_id: u64) -> PyResult<()> {
-        self.inner.rollback(env_id, snapshot_id).map_err(py_err)
+        self.pool()?.rollback(env_id, snapshot_id).map_err(py_err)
     }
 
     fn state_hash(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
-        if let Some(hex) = self.inner.try_cached_state_hash_hex(env_id).map_err(py_err)? {
+        let pool = self.pool()?;
+        if let Some(hex) = pool.try_cached_state_hash_hex(env_id).map_err(py_err)? {
             return Ok(hex);
         }
-        py.allow_threads(|| self.inner.state_hash_hex(env_id))
+        py.allow_threads(|| pool.state_hash_hex(env_id))
             .map_err(py_err)
     }
 
     fn state_hash_batch(&self, py: Python<'_>, env_ids: Vec<u64>) -> PyResult<Vec<String>> {
-        py.allow_threads(|| self.inner.state_hash_batch(&env_ids))
+        let pool = self.pool()?;
+        py.allow_threads(|| pool.state_hash_batch(&env_ids))
             .map_err(py_err)
     }
 
     fn memory_hash(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
-        py.allow_threads(|| self.inner.memory_hash_hex(env_id))
+        let pool = self.pool()?;
+        py.allow_threads(|| pool.memory_hash_hex(env_id))
             .map_err(py_err)
     }
 
     fn evaluate(&self, py: Python<'_>, env_id: u64) -> PyResult<PyEvalOutcome> {
+        let pool = self.pool()?;
         let out = py
-            .allow_threads(|| self.inner.evaluate(env_id))
+            .allow_threads(|| pool.evaluate(env_id))
             .map_err(py_err)?;
         Ok(PyEvalOutcome::from(out))
     }
 
     fn evaluate_batch(&self, py: Python<'_>, env_ids: Vec<u64>) -> PyResult<Vec<PyEvalOutcome>> {
+        let pool = self.pool()?;
         let out = py
-            .allow_threads(|| self.inner.evaluate_batch(&env_ids))
+            .allow_threads(|| pool.evaluate_batch(&env_ids))
             .map_err(py_err)?;
         Ok(out.into_iter().map(PyEvalOutcome::from).collect())
     }
 
-    fn register_http_stub(&self, endpoint: &str, query_json: &str, response_json: &str) {
-        self.inner
+    fn register_http_stub(
+        &self,
+        endpoint: &str,
+        query_json: &str,
+        response_json: &str,
+    ) -> PyResult<()> {
+        self.pool()?
             .register_http_stub(endpoint, query_json, response_json);
+        Ok(())
     }
 
     fn read_memfs<'py>(
@@ -556,42 +600,44 @@ impl PySandboxPool {
         env_id: u64,
         path: &str,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let opt = self.inner.read_memfs(env_id, path).map_err(py_err)?;
+        let opt = self.pool()?.read_memfs(env_id, path).map_err(py_err)?;
         Ok(opt.map(|bytes| PyBytes::new(py, &bytes)))
     }
 
     fn write_memfs(&self, py: Python<'_>, env_id: u64, path: &str, data: &[u8]) -> PyResult<bool> {
+        let pool = self.pool()?;
         let p = path.to_string();
         let buf = data.to_vec();
-        py.allow_threads(|| self.inner.write_memfs(env_id, &p, &buf))
+        py.allow_threads(|| pool.write_memfs(env_id, &p, &buf))
             .map_err(py_err)
     }
 
     fn drain_outbox(&self, py: Python<'_>, env_id: u64) -> PyResult<String> {
+        let pool = self.pool()?;
         let events = py
-            .allow_threads(|| self.inner.drain_outbox(env_id))
+            .allow_threads(|| pool.drain_outbox(env_id))
             .map_err(py_err)?;
         serde_json::to_string(&events).map_err(py_err)
     }
 
     fn snapshot_stats(&self, snapshot_id: u64) -> PyResult<(usize, usize, usize, bool)> {
-        self.inner.snapshot_stats(snapshot_id).map_err(py_err)
+        self.pool()?.snapshot_stats(snapshot_id).map_err(py_err)
     }
 
     fn pool_metrics(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.pool_metrics()).map_err(py_err)
+        serde_json::to_string(&self.pool()?.pool_metrics()).map_err(py_err)
     }
 
     fn telemetry_snapshot(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.telemetry_snapshot()).map_err(py_err)
+        serde_json::to_string(&self.pool()?.telemetry_snapshot()).map_err(py_err)
     }
 
     fn drain_trajectories(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.drain_trajectories()).map_err(py_err)
+        serde_json::to_string(&self.pool()?.drain_trajectories()).map_err(py_err)
     }
 
     fn export_trajectories_jsonl(&self, path: &str) -> PyResult<usize> {
-        self.inner.export_trajectories_jsonl(path).map_err(py_err)
+        self.pool()?.export_trajectories_jsonl(path).map_err(py_err)
     }
 
     #[pyo3(signature = (env_id, agent_name = None, agent_version = None, model_name = None, session_id_prefix = None, notes = None))]
@@ -606,6 +652,7 @@ impl PySandboxPool {
         session_id_prefix: Option<String>,
         notes: Option<String>,
     ) -> PyResult<String> {
+        let pool = self.pool()?;
         let opts = AtifExportOptions {
             agent_name,
             agent_version,
@@ -613,7 +660,7 @@ impl PySandboxPool {
             session_id_prefix,
             notes,
         };
-        py.allow_threads(|| self.inner.export_atif_json(env_id, &opts))
+        py.allow_threads(|| pool.export_atif_json(env_id, &opts))
             .map_err(py_err)
     }
 
@@ -629,6 +676,7 @@ impl PySandboxPool {
         session_id_prefix: Option<String>,
         notes: Option<String>,
     ) -> PyResult<String> {
+        let pool = self.pool()?;
         let opts = AtifExportOptions {
             agent_name,
             agent_version,
@@ -637,7 +685,7 @@ impl PySandboxPool {
             notes,
         };
         py.allow_threads(|| {
-            let trajs = self.inner.export_atif_batch(&env_ids, &opts)?;
+            let trajs = pool.export_atif_batch(&env_ids, &opts)?;
             serde_json::to_string(&trajs)
                 .map_err(|e| songbox_core::SongBoxError::ProtocolError(e.to_string()))
         })
@@ -657,6 +705,7 @@ impl PySandboxPool {
         session_id_prefix: Option<String>,
         notes: Option<String>,
     ) -> PyResult<usize> {
+        let pool = self.pool()?;
         let p = path.to_string();
         let opts = AtifExportOptions {
             agent_name,
@@ -665,7 +714,7 @@ impl PySandboxPool {
             session_id_prefix,
             notes,
         };
-        py.allow_threads(|| self.inner.write_atif_file(env_id, &p, &opts))
+        py.allow_threads(|| pool.write_atif_file(env_id, &p, &opts))
             .map_err(py_err)
     }
 
@@ -682,6 +731,7 @@ impl PySandboxPool {
         session_id_prefix: Option<String>,
         notes: Option<String>,
     ) -> PyResult<usize> {
+        let pool = self.pool()?;
         let p = path.to_string();
         let opts = AtifExportOptions {
             agent_name,
@@ -690,31 +740,34 @@ impl PySandboxPool {
             session_id_prefix,
             notes,
         };
-        py.allow_threads(|| self.inner.export_atif_jsonl(&env_ids, &p, &opts))
+        py.allow_threads(|| pool.export_atif_jsonl(&env_ids, &p, &opts))
             .map_err(py_err)
     }
 
-    fn remove_env(&self, env_id: u64) -> bool {
-        self.inner.remove_env(env_id)
+    fn remove_env(&self, env_id: u64) -> PyResult<bool> {
+        Ok(self.pool()?.remove_env(env_id))
     }
 
-    fn remove_envs(&self, py: Python<'_>, env_ids: Vec<u64>) -> usize {
-        py.allow_threads(|| self.inner.remove_envs(&env_ids))
+    fn remove_envs(&self, py: Python<'_>, env_ids: Vec<u64>) -> PyResult<usize> {
+        let pool = self.pool()?;
+        Ok(py.allow_threads(|| pool.remove_envs(&env_ids)))
     }
 
-    fn remove_snapshot(&self, snapshot_id: u64) -> bool {
-        self.inner.remove_snapshot(snapshot_id)
+    fn remove_snapshot(&self, snapshot_id: u64) -> PyResult<bool> {
+        Ok(self.pool()?.remove_snapshot(snapshot_id))
     }
 
     fn export_snapshot<'py>(&self, py: Python<'py>, snapshot_id: u64) -> PyResult<Bound<'py, PyBytes>> {
+        let pool = self.pool()?;
         let bytes = py
-            .allow_threads(|| self.inner.export_snapshot(snapshot_id))
+            .allow_threads(|| pool.export_snapshot(snapshot_id))
             .map_err(py_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     fn import_snapshot(&self, py: Python<'_>, blob: &[u8]) -> PyResult<u64> {
-        py.allow_threads(|| self.inner.import_snapshot(blob))
+        let pool = self.pool()?;
+        py.allow_threads(|| pool.import_snapshot(blob))
             .map_err(py_err)
     }
 
@@ -727,16 +780,29 @@ impl PySandboxPool {
         request_json: &str,
         fuel_budget: Option<u64>,
     ) -> PyResult<String> {
+        let pool = self.pool()?;
         let dir = skill_dir.to_string();
         let req = request_json.to_string();
-        py.allow_threads(|| self.inner.handle_mcp_rpc(dir, env_id, &req, fuel_budget))
+        py.allow_threads(|| pool.handle_mcp_rpc(dir, env_id, &req, fuel_budget))
             .map_err(py_err)
     }
 }
 
 #[pyclass(name = "NativeCodeModeEngine")]
 pub struct PyCodeModeEngine {
-    inner: CodeModeEngine,
+    inner: RwLock<Option<Arc<CodeModeEngine>>>,
+}
+
+impl PyCodeModeEngine {
+    #[inline]
+    fn engine(&self) -> PyResult<Arc<CodeModeEngine>> {
+        self.inner
+            .read()
+            .map_err(|_| PyRuntimeError::new_err("CodeModeEngine lock poisoned"))?
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| PyRuntimeError::new_err("CodeModeEngine is closed"))
+    }
 }
 
 #[pymethods]
@@ -769,7 +835,21 @@ impl PyCodeModeEngine {
         engine
             .set_compile_timeout_ms(compile_timeout_ms)
             .map_err(py_err)?;
-        Ok(Self { inner: engine })
+        Ok(Self {
+            inner: RwLock::new(Some(Arc::new(engine))),
+        })
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.read().map(|g| g.is_none()).unwrap_or(true)
+    }
+
+    fn close(&self, py: Python<'_>) {
+        let taken = self.inner.write().ok().and_then(|mut g| g.take());
+        if let Some(arc) = taken {
+            py.allow_threads(move || drop(arc));
+        }
     }
 
     #[staticmethod]
@@ -779,14 +859,16 @@ impl PyCodeModeEngine {
         serde_json::to_string(&gen).map_err(py_err)
     }
 
-    fn register_symbols(&self, symbols: Vec<String>) {
-        self.inner.register_symbols(symbols);
+    fn register_symbols(&self, symbols: Vec<String>) -> PyResult<()> {
+        self.engine()?.register_symbols(symbols);
+        Ok(())
     }
 
     fn check_and_distill(&self, py: Python<'_>, script_src: &str) -> PyResult<String> {
+        let engine = self.engine()?;
         let src = script_src.to_string();
         let diag = py
-            .allow_threads(|| self.inner.check_and_distill(&src))
+            .allow_threads(|| engine.check_and_distill(&src))
             .map_err(py_err)?;
         serde_json::to_string(&diag).map_err(py_err)
     }
@@ -799,15 +881,16 @@ impl PyCodeModeEngine {
         param: i32,
         fuel_budget: u64,
     ) -> PyResult<String> {
+        let engine = self.engine()?;
         let src = script_src.to_string();
         let out = py
-            .allow_threads(|| self.inner.run_script_jit(&src, param, fuel_budget))
+            .allow_threads(|| engine.run_script_jit(&src, param, fuel_budget))
             .map_err(py_err)?;
         serde_json::to_string(&out).map_err(py_err)
     }
 
-    fn cached_skill_count(&self) -> usize {
-        self.inner.cached_skill_count()
+    fn cached_skill_count(&self) -> PyResult<usize> {
+        Ok(self.engine()?.cached_skill_count())
     }
 }
 

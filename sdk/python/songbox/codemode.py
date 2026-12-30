@@ -217,3 +217,16 @@ class CodeModeEngine:
             }
         finally:
             pool.remove_snapshot(pre_snap)
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __enter__(self) -> "CodeModeEngine":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

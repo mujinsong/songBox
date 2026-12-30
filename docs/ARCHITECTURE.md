@@ -10,12 +10,12 @@
 
 ### 1.1 一句话定义
 
-基于 **MoonBit（Guest 侧 `--target wasm` 连续线性内存）+ Rust / Wasmtime（Host 侧控制内核，暴露 Python PyO3 与 Go C-ABI SDK）** 构建的高密度、强类型 AI Agent Wasm 沙箱执行与 RLVR 评测底座。
+**SongBox** 是面向工具型 AI Agent 的**可分叉 Wasm 业务环境与 RLVR 评测引擎**（Guest 侧 MoonBit `--target wasm` 连续线性内存 + Host 侧 Rust / Wasmtime，向上暴露 Python `cp39-abi3` 与 Go C-ABI SDK）。演进顺序为：**自动化回归评测 → 快照后分支决策比较 → 强化学习（RLVR）**。
 
 ### 1.2 生态卡位
 
 - **与 MoonBit 官方工具链互补**：官方已提供 `.mbtx` 单文件脚本、`mooncakes.io/skills` 技能规范及 `moonx` 本地启动器；SongBox 不重复造单机轮子，而是聚焦服务端生产控制面与强化学习（RLVR）集群中间件——进程内常驻池化调度、微秒级三元组状态分叉、确定性虚拟总线与同内存双层判题。
-- **与 Docker / Firecracker 的边界**：明确不承接需要完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld）；专注吃掉“传统容器太重、动态 Python 太脆弱”的多轮业务状态机仿真、高并发 Rollout、受控 Code Mode 动态代码执行及多租户轻量 MCP 插件托管市场。
+- **与 Docker / Firecracker 的边界**：明确不承接需要完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld），也不自建训练集群或大型 Web 平台；专注多轮业务状态机仿真、可分叉决策对比、同内存合规/幻觉/附带误伤判题、受控业务编排脚本（`CodeMode`）与轻量 MCP 插件托管。
 
 ---
 

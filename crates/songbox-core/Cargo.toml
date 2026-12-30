@@ -1,5 +1,6 @@
 [package]
 name = "songbox-core"
+description = "Forkable Wasm business-workflow evaluation and RLVR environment engine for tool-using AI agents."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

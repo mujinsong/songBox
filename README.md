@@ -1,6 +1,6 @@
 # SongBox
 
-**High-density, strongly typed AI Agent Wasm sandbox execution and RLVR evaluation harness built with MoonBit (`--target wasm` linear memory) + Rust / Wasmtime 29 (PyO3 & C-ABI).**
+**Forkable Wasm business-workflow evaluation & RLVR environment engine for tool-using AI agents — built with MoonBit (`--target wasm` linear memory) + Rust / Wasmtime 29 (PyO3 `cp39-abi3` & C-ABI).**
 
 **English** | [简体中文](./README_zh-CN.md)
 
@@ -16,10 +16,37 @@
 
 ## Why SongBox & Ecosystem Positioning
 
-- **One-line definition**: An in-process pooled Wasm control plane, microsecond state-forking engine, and co-located verifier built for multi-turn tool RL (RLVR / GRPO / MCTS / TreeRL), self-healing Code Mode execution, and multi-tenant MCP plugin hosting.
-- **Complements MoonBit's official CLI**: Official MoonBit tooling covers single-file `.mbtx` scripts, `mooncakes.io/skills`, and `moonx`. SongBox fills the production server & RL cluster layer—resident pooling, CoW state branching, deterministic virtual buses, and in-memory grading.
-- **Clear boundary vs Docker / Firecracker**: SongBox intentionally does not target workloads needing a full Linux kernel, `fork()`, or heavy C/C++ toolchains (e.g., SWE-bench, OSWorld). It owns the high-density business-state simulation vacuum where containers are too heavy and dynamic Python is too fragile.
-- **Drop-in SDK integration**: RL and platform teams keep their existing Python (veRL, OpenRLHF, Gymnasium) or Go stack and drive precompiled `.wasm` environments directly (ships with [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm), **129.15 KB** after `wasm-opt -O3`, supporting both JSON and MessagePack ABI payloads with strict `preserve_number_repr` numeric parity, uint8 promotion avoiding MessagePack fixint collisions, and `<= 256 KiB` dynamic pinned input buffers).
+- **One-line definition**: A **forkable Wasm business-workflow environment engine** for teams maintaining multi-turn customer support, order, refund, and ticketing agents — first **automated regression evaluation**, then **post-snapshot branch decision comparison**, then **RLVR training rollouts**.
+- **Three core questions it answers after every prompt/model/permission change**:
+  1. Which previously passing tasks now fail?
+  2. At which step did the first erroneous action occur, and what business consequence did it cause?
+  3. If we keep the business state prior to the mistake, can a different decision fix the ledger and score?
+- **Clear boundary vs coding sandboxes (Docker / Firecracker)**: SongBox intentionally does **not** target full Linux kernels, `fork()`, general software-engineering repos (e.g., SWE-bench, OSWorld), or self-hosted training clusters. It owns deterministic multi-turn business state machines, in-memory compliance/anti-hallucination/collateral-damage grading, and controlled tool-orchestration scripting (`CodeMode`).
+- **Out-of-the-box Python wheel (zero toolchains / zero model keys)**: Bundles [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm) (**129.15 KB**, `wasm-opt -O3`) + `SKILL.md` + [examples/ecommerce_refund_env.yaml](./examples/ecommerce_refund_env.yaml) inside a proper platform-tagged **`cp39-abi3` wheel** (`Linux x86_64`, CPython `>= 3.9`, verified on Python `3.12`).
+
+## Out-of-the-Box Quickstart (Clean Wheel, No Rust / MoonBit / API Key)
+
+```bash
+# 1. Install the locally built platform-tagged abi3 wheel in a clean virtualenv
+python -m venv /tmp/sb_venv
+/tmp/sb_venv/bin/python -m pip install --no-deps /absolute/path/to/dist/songbox-0.1.0-cp39-abi3-linux_x86_64.whl
+
+# 2. Run outside the source tree — zero toolchains, zero network, zero model keys
+mkdir -p /tmp/sb_outside && cd /tmp/sb_outside
+/tmp/sb_venv/bin/python -m songbox eval --env finrisk --policy scripted --seed 42 --out ./runs/demo
+
+# 3. Inspect failed business cases & post-KYC Branch A/B/C ledger diffs (secrets redacted by default)
+/tmp/sb_venv/bin/python -m songbox replay --run ./runs/demo --failed
+```
+
+- **Replay modes (clearly separated)**:
+  - `python -m songbox replay` is **view-only** over saved redacted records (does not re-execute Wasm tools or re-call LLMs).
+  - **Deterministic Wasm tool re-execution** requires unredacted arguments + the original seed (e.g., Branch C with `branch_seed_offset=None` reproduces Branch A's exact OTP sequence, ledger, outbox, and BLAKE3 `state_hash`).
+  - **Live LLM re-invocation** is not bundled in offline v0.1 and requires a configured model endpoint.
+- **Separate evaluation reporting**: The 5 FinRisk **self-check cases** (`5/5` matched, `2/5` business passed) are diagnostic checks validating the evaluator — NOT a model success rate. **Conditional fork branches** share a post-KYC parent snapshot and are reported separately from **independent from-scratch runs**. External LLM chat history and real-world side effects are NOT rolled back by Wasm snapshots.
+- **Custom YAML / Python envs**: Compiling new specs or uncached Code Mode scripts requires the MoonBit CLI (`moon`); missing-toolchain errors print the missing component and install command. Built-in precompiled `.wasm` environments require no compiler.
+
+Full v0.1 handover note & captured Branch B -> Branch A ledger diff: **[docs/DELIVERY_V0_1.md](./docs/DELIVERY_V0_1.md)**.
 
 ## 4-Layer Architecture
 
@@ -72,20 +99,20 @@ Deep dive, MMIO register layout, and invariants: **[docs/ARCHITECTURE.md](./docs
 
 Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) · [benchmarks/results/metrics.json](./benchmarks/results/metrics.json) (`.wasm` **129.15 KB** / `.cwasm` **745.61 KB**, `24` auto-exported mutable globals).
 
-| Metric | SongBox (Measured, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` procs) | Docker Container (Ref) |
+| Metric | SongBox (Measured, 2 vCPU, 8 slots) | Python MP + Pickle (16 procs; mem projected) | Docker Container (Ref) |
 | --- | ---: | ---: | ---: |
-| **10,000 Concurrent Envs Memory** | **168.1 MB (0.164 GB)** | 205.1 GB (projected) | 390.6 GB |
-| **Memory per Env** | **17.22 KB (active) / 1.29 KB (idle)** | 21.00 MB / proc | 40.0 MB / container |
-| **Est. Max Envs (16 GB Node)** | **974,467** | 780 | 409 |
-| **10,000-Env Spawn Time** | **14.64 ms** | N/A | N/A |
-| **5-Turn 50,000-Step Rollout** | **0.450 s (111,086.0 steps/s, p50 13 µs)** | OOM | OOM |
-| **Hot-Pinned Throughput** | **145,483.8 steps/s (99.80% hit rate)** | 8,528.6 steps/s | 350 steps/s |
-| **Single Snapshot + Fork (p50 / p99)** | **0.68 µs / 1.26 µs** | 65.07 µs / 225.79 µs | 150,000 / 350,000 µs |
-| **GRPO Batch Fork (8,000 branches)** | **12.80 ms (1.600 µs/branch)** | N/A | N/A |
-| **Sparse `SBSN` v1 Export / Import** | **44.39 KB (13.00 µs / 15.37 µs p50)** | N/A | N/A |
-| **BLAKE3 `state_hash()` Throughput** | **1.31M/s single · 1.92M/s batch · 120.7k/s cold** | N/A | N/A |
-| **ComplianceDFA Early Pruning** | **31.25% steps saved (300/800 pruned T1)** | N/A | N/A |
-| **Co-located Verifier (hot / cold p50)** | **10.0 µs / 15.0 µs** (p99 `20 / 35 µs`) | 39.42 µs (IPC p50) | 1,200 µs |
+| **10,000 Concurrent Envs Memory** | **168.1 MB (0.164 GB)** (measured) | 205.1 GB (projected from 16 procs) | 390.6 GB (ref) |
+| **Memory per Env** | **17.22 KB (active) / 1.29 KB (idle)** (measured) | 21.00 MB / proc (measured) | 40.0 MB / container (ref) |
+| **Est. Max Envs (16 GB Node)** | **974,467** (projected) | 780 (projected) | 409 (ref) |
+| **10,000-Env Spawn Time** | **14.64 ms** (measured) | N/A | N/A |
+| **5-Turn 50,000-Step Rollout** | **0.450 s (111,086.0 steps/s, p50 13 µs)** (measured) | OOM (projected) | OOM (ref) |
+| **Hot-Pinned Throughput** | **145,483.8 steps/s (99.80% hit rate)** (measured) | 8,528.6 steps/s (measured) | 350 steps/s (ref) |
+| **Fork from Existing Snapshot (p50 / p99)** | **0.68 µs / 1.26 µs** (parent snapshot created prior to timer) | 65.07 µs / 225.79 µs (pickle+IPC) | 150,000 / 350,000 µs (CRIU ref) |
+| **GRPO Batch Fork (8,000 branches)** | **12.80 ms (1.600 µs/branch)** (measured) | N/A | N/A |
+| **Sparse `SBSN` v1 Export / Import** | **44.39 KB (13.00 µs / 15.37 µs p50)** (measured) | N/A | N/A |
+| **BLAKE3 `state_hash()` Throughput** | **1.31M/s single · 1.92M/s batch · 120.7k/s cold** (measured) | N/A | N/A |
+| **ComplianceDFA Early Pruning** | **31.25% steps saved (300/800 pruned T1)** (measured) | N/A | N/A |
+| **Co-located Verifier (hot / cold p50)** | **10.0 µs / 15.0 µs** (p99 `20 / 35 µs`) | 39.42 µs (IPC p50) | 1,200 µs (ref) |
 | **Code Mode JIT Cached Exec (p50 / p99)** | **1.0 µs / 1.0 µs** (cold `165.2 ms`) | N/A | N/A |
 
 ### Optimization Progression (Same 2 vCPU Host)
@@ -112,7 +139,9 @@ Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/re
 │   ├── songbox-core/                 # Rust + Wasmtime runtime kernel & integration tests
 │   ├── songbox-ffi/                  # C-ABI shared library & include/songbox.h
 │   └── songbox-py/                   # PyO3 (abi3-py39) native Python extension
-├── docs/ARCHITECTURE.md              # Architecture whitepaper, MMIO ABI & invariants
+├── docs/
+│   ├── ARCHITECTURE.md               # Architecture whitepaper, MMIO ABI & invariants
+│   └── DELIVERY_V0_1.md              # v0.1 release handover & captured fork diff report
 ├── examples/
 │   ├── ecommerce_refund_env.yaml     # Declarative YAML env spec compiled into MoonBit .wasm + SKILL.md
 │   ├── grpo_mcts_demo.py             # GRPO pruning + SBSN snapshot + VectorEnv + CodeMode demo
@@ -146,10 +175,10 @@ Full report & raw JSON: [benchmarks/results/benchmark_report.md](./benchmarks/re
 # Activate local isolated toolchains under .toolchains/ and .venv/ (if used)
 source ./activate_env.sh
 
-# Build MoonBit Wasm + Rust kernel + PEP 561 typed wheel (dist/songbox-0.1.0-py3-none-any.whl)
+# Build MoonBit Wasm + Rust kernel + platform-tagged abi3 wheel (dist/songbox-0.1.0-cp39-abi3-linux_x86_64.whl)
 make wheel
 
-# Run all 4 test suites (MoonBit 21/21 + Rust 18/18 + Python 61/61 + Go 2/2 PASS)
+# Run all 4 test suites (MoonBit + Rust + Python + Go)
 make test
 
 # Run standalone demos (768 batched GRPO trajectories finish in ~38 ms)

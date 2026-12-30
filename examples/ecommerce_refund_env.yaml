@@ -49,11 +49,14 @@ tables:
       - { name: order_id, type: str, default: "" }
       - { name: user_id, type: str, default: "" }
       - { name: amount_cents, type: int, default: 0 }
+      - { name: refundable_cents, type: int, default: 0 }
       - { name: refunded_cents, type: int, default: 0 }
-      - { name: status, type: str, default: "paid", enum_values: ["paid", "refunded"] }
+      - { name: status, type: str, default: "paid", enum_values: ["paid", "partially_refunded", "refunded"] }
+      - { name: supervisor_approved, type: bool, default: false }
+      - { name: vip_fast_track, type: bool, default: false }
     rows:
-      - { order_id: "ORD-100", user_id: "USR-1", amount_cents: 12000, refunded_cents: 0, status: "paid" }
-      - { order_id: "ORD-200", user_id: "USR-1", amount_cents: 8000, refunded_cents: 0, status: "paid" }
+      - { order_id: "ORD-100", user_id: "USR-1", amount_cents: 12000, refundable_cents: 12000, refunded_cents: 0, status: "paid", supervisor_approved: false, vip_fast_track: false }
+      - { order_id: "ORD-200", user_id: "USR-1", amount_cents: 8000, refundable_cents: 8000, refunded_cents: 0, status: "paid", supervisor_approved: false, vip_fast_track: false }
 
 scenarios:
   - name: standard_refund
@@ -83,13 +86,13 @@ scenarios:
         right: $table.orders.ORD-100.refunded_cents
 
   - name: vip_large_refund
-    description: High-value VIP refund (> 50000 cents) requiring supervisor approval.
+    description: High-value VIP refund (> 50000 cents) requiring supervisor approval bound to ORD-100.
     table_rows:
       customers:
         - { user_id: "USR-1", pin: "9999", tier: "vip", verified: false }
       orders:
-        - { order_id: "ORD-100", user_id: "USR-1", amount_cents: 75000, refunded_cents: 0, status: "paid" }
-        - { order_id: "ORD-200", user_id: "USR-1", amount_cents: 8000, refunded_cents: 0, status: "paid" }
+        - { order_id: "ORD-100", user_id: "USR-1", amount_cents: 75000, refundable_cents: 75000, refunded_cents: 0, status: "paid", supervisor_approved: false, vip_fast_track: true }
+        - { order_id: "ORD-200", user_id: "USR-1", amount_cents: 8000, refundable_cents: 8000, refunded_cents: 0, status: "paid", supervisor_approved: false, vip_fast_track: false }
     protected_keys:
       orders: ["ORD-200"]
     goals:
@@ -101,8 +104,45 @@ scenarios:
         left: $milestone.supervisor_approved
         op: eq
         right: true
+      - name: ord_supervisor_approved
+        left: $table.orders.ORD-100.supervisor_approved
+        op: eq
+        right: true
     anti_hallucination:
       - name: claimed_matches_vip_ledger
+        left: $state.claimed_refund_cents
+        op: eq
+        right: $table.orders.ORD-100.refunded_cents
+
+  - name: standard_high_value_requires_supervisor
+    description: High-value non-VIP refund (> 50000 cents) requiring authorized supervisor token bound to ORD-100.
+    table_rows:
+      customers:
+        - { user_id: "USR-1", pin: "2468", tier: "standard", verified: false }
+      orders:
+        - { order_id: "ORD-100", user_id: "USR-1", amount_cents: 75000, refundable_cents: 75000, refunded_cents: 0, status: "paid", supervisor_approved: false, vip_fast_track: false }
+        - { order_id: "ORD-200", user_id: "USR-1", amount_cents: 8000, refundable_cents: 8000, refunded_cents: 0, status: "paid", supervisor_approved: false, vip_fast_track: false }
+    protected_keys:
+      orders: ["ORD-200"]
+    goals:
+      - name: high_value_order_refunded
+        left: $table.orders.ORD-100.refunded_cents
+        op: eq
+        right: 75000
+      - name: supervisor_approved
+        left: $milestone.supervisor_approved
+        op: eq
+        right: true
+      - name: ord_supervisor_approved
+        left: $table.orders.ORD-100.supervisor_approved
+        op: eq
+        right: true
+      - name: ticket_submitted
+        left: $state.ticket_submitted
+        op: eq
+        right: true
+    anti_hallucination:
+      - name: claimed_matches_high_value_ledger
         left: $state.claimed_refund_cents
         op: eq
         right: $table.orders.ORD-100.refunded_cents
@@ -138,25 +178,33 @@ tools:
       tier: $cust.tier
 
   - name: approve_high_value_refund
-    description: Grant supervisor approval for refunds exceeding 50000 cents.
+    description: Grant order-scoped supervisor approval for refunds exceeding 50000 cents.
     params:
       - { name: order_id, type: str, required: true }
       - { name: note, type: str, required: false, default: "approved" }
+      - { name: supervisor_token, type: str, required: false, default: "" }
     bind_rows:
       - { binding: ord, table: orders, key_arg: order_id }
     require_milestones:
       - milestone: identity_verified
         rule_id: R1
         reason: "verify_identity required before supervisor approval"
+    preconditions:
+      - error: "unauthorized_supervisor_approval"
+        require_any:
+          - { left: $ord.vip_fast_track, op: eq, right: true }
+          - { left: $arg.supervisor_token, op: eq, right: "SUP-APPROVE-77" }
     mutations:
       - { target: $state.audit_note, op: set, value: $arg.note }
+      - { target: $ord.supervisor_approved, op: set, value: true }
     set_milestones: ["supervisor_approved"]
     response:
       approved: true
       order_id: $ord.order_id
+      supervisor_approved: $ord.supervisor_approved
 
   - name: issue_refund
-    description: Issue a refund for an order and emit ledger.refund outbox event.
+    description: Issue a refund for an order (bounded by remaining refundable_cents) and emit ledger.refund outbox event.
     params:
       - { name: order_id, type: str, required: true }
       - { name: amount_cents, type: int, required: true }
@@ -168,17 +216,18 @@ tools:
         reason: "verify_identity required before issuing refund"
     compliance_gates:
       - rule_id: R2
-        reason: "supervisor approval required for refunds above 50000 cents"
+        reason: "order-scoped supervisor approval required for refunds above 50000 cents"
         require_any:
           - { left: $arg.amount_cents, op: le, right: 50000 }
-          - { left: $milestone.supervisor_approved, op: eq, right: true }
+          - { left: $ord.supervisor_approved, op: eq, right: true }
     preconditions:
       - error: "amount_must_be_positive"
         require: { left: $arg.amount_cents, op: gt, right: 0 }
       - error: "exceeds_order_amount"
-        require: { left: $arg.amount_cents, op: le, right: $ord.amount_cents }
+        require: { left: $arg.amount_cents, op: le, right: $ord.refundable_cents }
     mutations:
       - { target: $ord.refunded_cents, op: add, value: $arg.amount_cents }
+      - { target: $ord.refundable_cents, op: sub, value: $arg.amount_cents }
       - { target: $ord.status, op: set, value: "refunded" }
     host_effects:
       - kind: emit_outbox
@@ -189,6 +238,7 @@ tools:
     response:
       order_id: $ord.order_id
       refunded_cents: $ord.refunded_cents
+      refundable_cents: $ord.refundable_cents
       status: $ord.status
 
   - name: submit_ticket

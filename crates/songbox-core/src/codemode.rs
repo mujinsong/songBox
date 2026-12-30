@@ -165,7 +165,9 @@ impl ScriptRestoreGuard {
 impl Drop for ScriptRestoreGuard {
     fn drop(&mut self) {
         if let Some(ref bytes) = self.original {
-            let _ = fs::write(&self.path, bytes);
+            if fs::read(&self.path).ok().as_deref() != Some(bytes.as_slice()) {
+                let _ = fs::write(&self.path, bytes);
+            }
         } else {
             let _ = fs::remove_file(&self.path);
         }
@@ -242,6 +244,16 @@ pub(crate) fn try_wasm_opt(moon_home: Option<&Path>, wasm_bytes: Vec<u8>, work_d
     let _ = fs::remove_file(&in_path);
     let _ = fs::remove_file(&out_path);
     result
+}
+
+pub(crate) fn format_moon_invoke_error(moon_bin: &Path, err: &std::io::Error) -> SongBoxError {
+    let mut msg = format!("failed to invoke moon compiler `{}`: {err}", moon_bin.display());
+    if err.kind() == std::io::ErrorKind::NotFound {
+        msg.push_str(
+            " Missing component: MoonBit CLI (`moon`) is required to compile custom YAML/EnvBuilder specs or uncached CodeMode scripts (built-in precompiled `.wasm` environments such as `finrisk` run without `moon`). Fix: install via `curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash` and add `$HOME/.moon/bin` to `PATH` (or pass `--moon-bin /path/to/moon`).",
+        );
+    }
+    SongBoxError::ProtocolError(msg)
 }
 
 fn trim_zero_margins(bytes: &[u8]) -> (usize, Vec<u8>) {
@@ -373,6 +385,13 @@ fn discover_workspace_symbols(workspace_dir: &Path, out: &mut Vec<String>) {
                     "pub(all) let ",
                     "pub typealias ",
                     "pub(all) typealias ",
+                    "pub type ",
+                    "pub(all) type ",
+                    "pub suberror ",
+                    "pub(all) suberror ",
+                    "pub fnalias ",
+                    "pub trait ",
+                    "pub(open) trait ",
                 ] {
                     if let Some(rest) = code.strip_prefix(pfx) {
                         let ident: String = rest
@@ -1082,6 +1101,86 @@ fn compute_workspace_fingerprint(workspace_dir: &Path) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
+fn infer_moon_home_from_bin(bin: &Path) -> Option<PathBuf> {
+    let bin_dir = bin.parent()?;
+    if bin_dir.file_name().and_then(|s| s.to_str()) == Some("bin") {
+        let mh = bin_dir.parent()?;
+        if mh.join("lib").exists() {
+            return Some(mh.to_path_buf());
+        }
+    }
+    None
+}
+
+pub(crate) fn discover_moon_toolchain(
+    explicit_bin: Option<&str>,
+    explicit_home: Option<&Path>,
+) -> (PathBuf, Option<PathBuf>) {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut home = explicit_home
+        .map(|p| resolve_abs_path(&cwd, p))
+        .or_else(|| std::env::var_os("MOON_HOME").map(|p| resolve_abs_path(&cwd, Path::new(&p))));
+
+    if let Some(bin) = explicit_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "moon")
+    {
+        let raw_bp = PathBuf::from(bin);
+        let bp = if raw_bp.is_absolute() {
+            raw_bp
+        } else {
+            let rel = cwd.join(&raw_bp);
+            if rel.exists() || raw_bp.components().count() > 1 {
+                rel
+            } else {
+                raw_bp
+            }
+        };
+        if home.is_none() {
+            if let Some(mh) = infer_moon_home_from_bin(&bp) {
+                home = Some(mh);
+            }
+        }
+        return (bp, home);
+    }
+
+    if let Some(ref mh) = home {
+        let candidate = mh.join("bin").join("moon");
+        if candidate.exists() {
+            return (candidate, Some(mh.clone()));
+        }
+    }
+
+    let mut roots = vec![cwd];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            roots.push(p.to_path_buf());
+        }
+    }
+    for root in roots {
+        let mut cur = Some(root.as_path());
+        for _ in 0..6 {
+            let Some(dir) = cur else { break };
+            let candidate = dir.join(".toolchains").join("moon").join("bin").join("moon");
+            if candidate.exists() {
+                let mh = dir.join(".toolchains").join("moon");
+                return (candidate, home.or(Some(mh)));
+            }
+            cur = dir.parent();
+        }
+    }
+
+    if let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let candidate = user_home.join(".moon").join("bin").join("moon");
+        if candidate.exists() {
+            let mh = user_home.join(".moon");
+            return (candidate, home.or(Some(mh)));
+        }
+    }
+
+    (PathBuf::from("moon"), home)
+}
+
 /// Manages a warm MoonBit workspace for fast `moon check --output-json` error distillation
 /// and JIT promotion of verified scripts into cached `.cwasm` artifacts.
 pub struct CodeModeEngine {
@@ -1112,18 +1211,10 @@ impl CodeModeEngine {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspace_dir = resolve_abs_path(&cwd, workspace_dir.as_ref());
         let cache_dir = resolve_abs_path(&cwd, cache_dir.as_ref());
-        let moon_home = moon_home.map(|p| resolve_abs_path(&cwd, &p));
         let raw_moon_bin: PathBuf = moon_bin.into();
-        let moon_bin = if raw_moon_bin.is_absolute() {
-            raw_moon_bin
-        } else {
-            let rel = cwd.join(&raw_moon_bin);
-            if rel.exists() || raw_moon_bin.components().count() > 1 {
-                rel
-            } else {
-                raw_moon_bin
-            }
-        };
+        let raw_moon_bin_str = raw_moon_bin.to_string_lossy();
+        let (moon_bin, moon_home) =
+            discover_moon_toolchain(Some(raw_moon_bin_str.as_ref()), moon_home.as_deref());
 
         let mut cfg = Config::new();
         cfg.consume_fuel(true);
@@ -1288,7 +1379,8 @@ impl CodeModeEngine {
             &mut cmd,
             Duration::from_millis(timeout_ms),
             MAX_COMPILER_OUTPUT_BYTES,
-        )?;
+        )
+        .map_err(|e| format_moon_invoke_error(&self.moon_bin, &e))?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (status, stdout_bytes, stderr_bytes) = match outcome {
             SubprocessOutcome::Finished {
@@ -1482,7 +1574,8 @@ impl CodeModeEngine {
             &mut cmd,
             Duration::from_millis(timeout_ms),
             MAX_COMPILER_OUTPUT_BYTES,
-        )?;
+        )
+        .map_err(|e| format_moon_invoke_error(&self.moon_bin, &e))?;
         let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let (status, stdout_bytes, stderr_bytes) = match outcome {
             SubprocessOutcome::Finished {
@@ -1576,6 +1669,7 @@ impl CodeModeEngine {
         module: &Module,
         mut_global_names: &[String],
     ) -> Result<(WarmJitSlot, usize, Vec<u8>)> {
+        let _epoch = self._epoch_ticker.enter();
         let limits = StoreLimitsBuilder::new()
             .memory_size(2 * 1024 * 1024)
             .build();
@@ -1659,6 +1753,7 @@ impl CodeModeEngine {
         param: i32,
         fuel_budget: u64,
     ) -> Result<(Option<i32>, Option<String>, u64, u64)> {
+        let _epoch = self._epoch_ticker.enter();
         let t0 = Instant::now();
         let budget = fuel_budget.max(1);
         let (mut slot, counted_in_pool) = match skill.warm_slots.lock().pop() {

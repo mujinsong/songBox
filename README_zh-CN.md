@@ -1,6 +1,6 @@
 # SongBox
 
-**基于 MoonBit（Guest 侧 `--target wasm` 连续线性内存）+ Rust / Wasmtime 29（Host 管控内核，PyO3 & C-ABI）构建的高并发 AI Agent Wasm 沙箱执行与 RLVR 评测底座。**
+**面向工具型 AI Agent 的可分叉 Wasm 业务环境与 RLVR 评测引擎 —— 基于 MoonBit（Guest 侧 `--target wasm` 连续线性内存）+ Rust / Wasmtime 29（Host 管控内核，PyO3 `cp39-abi3` & C-ABI）。**
 
 [English](./README.md) | **简体中文**
 
@@ -16,10 +16,37 @@
 
 ## 项目定位与生态卡位
 
-- **一句话定义**：为多轮工具强化学习（RLVR / GRPO / MCTS / TreeRL）、受控 Code Mode 动态代码执行以及多租户轻量 MCP 插件托管打造的**进程内常驻池化控制面、微秒级状态分叉引擎与同内存判题底座**。
-- **不重复造轮子**：MoonBit 官方已覆盖 `.mbtx` 单文件脚本、`mooncakes.io/skills` 技能包规范和 `moonx` 本地启动器；SongBox 聚焦服务端生产控制面与高并发强化学习集群中间件。
-- **清晰能力边界**：不碰依赖完整 Linux 内核、进程 Fork 或重型 C/C++ 编译链的任务（如 SWE-bench、OSWorld，交由 Docker / Firecracker）；专注“传统容器太重、动态 Python 太脆弱”的高密度业务状态机仿真与评测场景。
-- **无感接入体验**：AI 算法与平台团队无需重构现有 Python（veRL、OpenRLHF、Gymnasium）或 Go 主干架构，直接引入 Python / Go SDK 即可驱动预编译轻量 `.wasm` 环境（仓库内置 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)，经 `wasm-opt -O3` 优化为 **129.15 KB**，同时支持 JSON 与 MessagePack ABI 载荷，开启 `preserve_number_repr` 严格数值语义、将 1 字节正 fixint 提升为 `uint8` 根绝字符碰撞，并支持 `<= 256 KiB` 动态钉扎输入缓冲）。
+- **一句话定义**：为维护多轮客服、订单、退款、工单等工具型 Agent 的团队打造的**可分叉业务环境引擎**——先做**自动化回归评测**，再做**快照后分支决策比较**，最后接入**强化学习（RLVR）**。
+- **每次改提示词、换模型或调工具权限后回答三个核心问题**：
+  1. 哪些本来能通过的任务现在失败了？
+  2. 第一次错误操作发生在哪一步？造成了什么业务后果？
+  3. 如果保留出错前的业务状态，换一种决策能否修复账本与评分？
+- **清晰能力边界**：不扩展到完整 Linux 内核、通用代码托管（如 SWE-bench、OSWorld）、自建训练集群或大型 Web 平台；专注多轮业务状态机、同内存合规/幻觉/附带误伤判题，以及受控业务编排脚本（`CodeMode`）。
+- **开箱即用 Python Wheel（零工具链 / 零模型密钥）**：将 [artifacts/finrisk_env.wasm](./artifacts/finrisk_env.wasm)（**129.15 KB**，`wasm-opt -O3`）、`SKILL.md` 与 [examples/ecommerce_refund_env.yaml](./examples/ecommerce_refund_env.yaml) 直接打入带平台 ABI 标签的 **`cp39-abi3` wheel**（`Linux x86_64`，CPython `>= 3.9`，已在 Python `3.12` 验证）。
+
+## 开箱即用快速开始（干净虚拟环境，无需 Rust / MoonBit / API Key）
+
+```bash
+# 1. 在全新虚拟环境安装本地构建的平台 ABI wheel
+python -m venv /tmp/sb_venv
+/tmp/sb_venv/bin/python -m pip install --no-deps /absolute/path/to/dist/songbox-0.1.0-cp39-abi3-linux_x86_64.whl
+
+# 2. 离开源码目录直接运行 —— 无需工具链、无需网络、无需模型密钥
+mkdir -p /tmp/sb_outside && cd /tmp/sb_outside
+/tmp/sb_venv/bin/python -m songbox eval --env finrisk --policy scripted --seed 42 --out ./runs/demo
+
+# 3. 查看失败业务用例与身份核验后 A/B/C 分支账本差异（默认隐藏 PIN / OTP / Token）
+/tmp/sb_venv/bin/python -m songbox replay --run ./runs/demo --failed
+```
+
+- **严格区分三种回放模式**：
+  - `python -m songbox replay` 仅**查看已保存的脱敏离线记录**（不重新执行 Wasm 工具或调用大模型）；
+  - **确定性工具重执行**需要未脱敏的原始参数与原始种子（如分支 C 显式设置 `branch_seed_offset=None` 可完整复现分支 A 的 OTP 随机序列、账本、Outbox 与 BLAKE3 `state_hash`）；
+  - **重新调用大模型**不属于离线 v0.1 范畴，需配置可用模型端点与预算。
+- **分开报告自检/独立评测/分叉评测**：5 条 FinRisk 自检用例（`5/5` 匹配，`2/5` 业务通过）用于校验评测器准确性，**不是模型成功率**；同一父快照分叉出的条件分支与从头独立运行分开统计；外部对话历史与真实世界副作用不会随 Wasm 快照回滚。
+- **自定义 YAML / Python 环境**：编译新环境或未缓存 Code Mode 脚本需要 MoonBit CLI（`moon`）；缺失时错误信息会明确列出缺失组件和安装命令。内置预编译 `.wasm` 环境无需编译器。
+
+v0.1 负责人交付说明与真实失败分支对比记录详见 **[docs/DELIVERY_V0_1.md](./docs/DELIVERY_V0_1.md)**。
 
 ## 四层架构总览
 
@@ -72,20 +99,20 @@ flowchart TB
 
 完整数据与复现说明见 [benchmarks/results/benchmark_report.md](./benchmarks/results/benchmark_report.md) 与 [benchmarks/results/metrics.json](./benchmarks/results/metrics.json)（`.wasm` **129.15 KB** / `.cwasm` **745.61 KB**，`24` 个自动导出的可变 Globals）。
 
-| 指标 | SongBox (实测, 2 vCPU, 8 slots) | Python MP + Pickle (16 `spawn` 进程) | Docker 容器 (参考值) |
+| 指标 | SongBox (实测, 2 vCPU, 8 slots) | Python MP + Pickle (16 进程实测；内存线性外推) | Docker 容器 (行业参考值) |
 | --- | ---: | ---: | ---: |
-| **10,000 并发环境总内存** | **168.1 MB (0.164 GB)** | 205.1 GB (外推) | 390.6 GB |
-| **单环境物理内存** | **17.22 KB (活跃) / 1.29 KB (空闲)** | 21.00 MB / 进程 | 40.0 MB / 容器 |
-| **16 GB 节点预估并发上限** | **974,467** | 780 | 409 |
-| **10,000 环境创建耗时** | **14.64 ms** | N/A | N/A |
-| **5 轮 50,000 步全量 Rollout** | **0.450 s（111,086.0 steps/s，p50 13 µs）** | OOM | OOM |
-| **热常驻吞吐** | **145,483.8 steps/s（99.80% 命中率）** | 8,528.6 steps/s | 350 steps/s |
-| **单次快照分叉 (p50 / p99)** | **0.68 µs / 1.26 µs** | 65.07 µs / 225.79 µs | 150,000 / 350,000 µs |
-| **GRPO 批量分叉 (8,000 分支)** | **12.80 ms (1.600 µs/分支)** | N/A | N/A |
-| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.39 KB（`13.00 µs` / `15.37 µs` p50）** | N/A | N/A |
-| **BLAKE3 `state_hash()` 吞吐** | **1.31M/s 单查 · 1.92M/s 批量 · 120.7k/s 冷批量** | N/A | N/A |
-| **ComplianceDFA 早剪枝节省** | **31.25% 步数（300/800 Turn 1 剪枝）** | N/A | N/A |
-| **同内存判题耗时 (热 / 冷 p50)** | **10.0 µs / 15.0 µs**（p99 `20 / 35 µs`） | 39.42 µs (IPC p50) | 1,200 µs |
+| **10,000 并发环境总内存** | **168.1 MB (0.164 GB)**（实测） | 205.1 GB（由 16 进程外推） | 390.6 GB（参考值） |
+| **单环境物理内存** | **17.22 KB (活跃) / 1.29 KB (空闲)**（实测） | 21.00 MB / 进程（实测） | 40.0 MB / 容器（参考值） |
+| **16 GB 节点预估并发上限** | **974,467**（外推） | 780（外推） | 409（参考值） |
+| **10,000 环境创建耗时** | **14.64 ms**（实测） | N/A | N/A |
+| **5 轮 50,000 步全量 Rollout** | **0.450 s（111,086.0 steps/s，p50 13 µs）**（实测） | OOM（外推） | OOM（参考值） |
+| **热常驻吞吐** | **145,483.8 steps/s（99.80% 命中率）**（实测） | 8,528.6 steps/s（实测） | 350 steps/s（参考值） |
+| **已有快照上创建分支 (p50 / p99)** | **0.68 µs / 1.26 µs**（父快照在计时前已创建） | 65.07 µs / 225.79 µs（pickle+IPC） | 150,000 / 350,000 µs（CRIU 参考值） |
+| **GRPO 批量分叉 (8,000 分支)** | **12.80 ms (1.600 µs/分支)**（实测） | N/A | N/A |
+| **稀疏快照 `SBSN` v1 导出 / 导入** | **44.39 KB（`13.00 µs` / `15.37 µs` p50）**（实测） | N/A | N/A |
+| **BLAKE3 `state_hash()` 吞吐** | **1.31M/s 单查 · 1.92M/s 批量 · 120.7k/s 冷批量**（实测） | N/A | N/A |
+| **ComplianceDFA 早剪枝节省** | **31.25% 步数（300/800 Turn 1 剪枝）**（实测） | N/A | N/A |
+| **同内存判题耗时 (热 / 冷 p50)** | **10.0 µs / 15.0 µs**（p99 `20 / 35 µs`） | 39.42 µs (IPC p50) | 1,200 µs（参考值） |
 | **Code Mode JIT 缓存执行 (p50 / p99)** | **1.0 µs / 1.0 µs**（冷编译 `165.2 ms`） | N/A | N/A |
 
 ### 优化演进对比（同机 2 vCPU）
@@ -112,7 +139,9 @@ flowchart TB
 │   ├── songbox-core/                 # Rust + Wasmtime 运行时内核与集成测试
 │   ├── songbox-ffi/                  # C-ABI 动态库与 include/songbox.h
 │   └── songbox-py/                   # PyO3 (abi3-py39) 原生 Python 扩展
-├── docs/ARCHITECTURE.md              # 详细架构设计、ABI 规范与不变量说明
+├── docs/
+│   ├── ARCHITECTURE.md               # 详细架构设计、ABI 规范与不变量说明
+│   └── DELIVERY_V0_1.md              # v0.1 负责人交付说明与真实失败分支对比记录
 ├── examples/
 │   ├── ecommerce_refund_env.yaml     # 声明式 YAML 环境规范，一键编译为 MoonBit .wasm + SKILL.md
 │   ├── grpo_mcts_demo.py             # GRPO 早剪枝 + SBSN 快照 + VectorEnv + CodeMode 演示
@@ -146,10 +175,10 @@ flowchart TB
 # 若使用项目内 .toolchains/ 与 .venv/ 隔离工具链，先执行：
 source ./activate_env.sh
 
-# 构建 MoonBit Wasm、Rust 内核与带类型存根的 wheel（dist/songbox-0.1.0-py3-none-any.whl）
+# 构建 MoonBit Wasm、Rust 内核与带平台 ABI 标签的 wheel（dist/songbox-0.1.0-cp39-abi3-linux_x86_64.whl）
 make wheel
 
-# 运行全部四套测试（MoonBit 21/21 + Rust 18/18 + Python 61/61 + Go 2/2 PASS）
+# 运行全部四套测试（MoonBit + Rust + Python + Go）
 make test
 
 # 运行端到端 Demo（768 条批量 GRPO 轨迹总耗时约 38 ms）

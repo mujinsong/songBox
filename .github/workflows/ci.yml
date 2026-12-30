@@ -65,14 +65,25 @@ jobs:
 
       - name: Build Python wheel & run pytest
         run: |
+          mkdir -p sdk/python/songbox/assets/finrisk sdk/python/songbox/assets/ecommerce
+          cp moonbit/guest-sdk/target/wasm/release/build/finrisk_env/finrisk_env.wasm sdk/python/songbox/assets/finrisk/finrisk_env.wasm
+          cp moonbit/guest-sdk/src/finrisk_env/SKILL.md sdk/python/songbox/assets/finrisk/SKILL.md
+          cp examples/ecommerce_refund_env.yaml sdk/python/songbox/assets/ecommerce/ecommerce_refund_env.yaml
           cp target/release/lib_native.so sdk/python/songbox/_native.abi3.so
           python -m pip install --upgrade pip "setuptools>=77.0" build wheel pytest
           rm -rf dist
           python -m build --no-isolation --wheel --outdir dist sdk/python
+          ls -la dist/songbox-*-cp39-abi3-*.whl
           python -m pip install --force-reinstall dist/songbox-*.whl
           pytest -v sdk/python/tests
           python examples/grpo_mcts_demo.py
           python examples/verl_grpo_pipeline.py
+          python -m venv /tmp/songbox_clean_venv
+          /tmp/songbox_clean_venv/bin/python -m pip install --no-index --no-deps dist/songbox-*-cp39-abi3-*.whl
+          mkdir -p /tmp/songbox_outside_ci
+          cd /tmp/songbox_outside_ci
+          env -u MOON_HOME -u CARGO_HOME -u RUSTUP_HOME -u GOROOT -u GOPATH /tmp/songbox_clean_venv/bin/python -m songbox eval --env finrisk --policy scripted --seed 42 --out ./runs/demo
+          env -u MOON_HOME -u CARGO_HOME -u RUSTUP_HOME -u GOROOT -u GOPATH /tmp/songbox_clean_venv/bin/python -m songbox replay --run ./runs/demo --failed
 
       - name: Test Go SDK (CGO)
         working-directory: sdk/go
