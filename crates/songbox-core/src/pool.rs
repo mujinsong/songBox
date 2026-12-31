@@ -369,7 +369,9 @@ pub struct SandboxPool {
     envs: Box<[RwLock<HashMap<u64, Arc<Mutex<EnvRecord>>>>; ENV_SHARDS]>,
     snapshots: Box<[RwLock<HashMap<u64, SnapshotRecord>>; SNAP_SHARDS]>,
     empty_atif_turns: Arc<VecDeque<Arc<AtifTurnRecord>>>,
-    skill_cache: RwLock<HashMap<PathBuf, Arc<crate::mcp_bridge::SkillPackage>>>,
+    skill_cache: RwLock<
+        HashMap<PathBuf, (Option<std::time::SystemTime>, u64, Arc<crate::mcp_bridge::SkillPackage>)>,
+    >,
     http_stubs: RwLock<Arc<SemanticStubRegistry>>,
     stubs_version: AtomicU64,
     policy: Arc<CapabilityPolicy>,
@@ -882,6 +884,8 @@ impl SandboxPool {
         env.state = Arc::clone(&next_snap);
         env.generation = next_gen;
         env.step_idx = 0;
+        env.last_eval = None;
+        env.parent_snapshot_id = None;
         if self.telemetry.record_trajectories_enabled() {
             env.atif_init = Some(Arc::new(AtifInitRecord {
                 timestamp_ms: next_snap.host_ctx.logical_clock_ms,
@@ -890,8 +894,9 @@ impl SandboxPool {
                 init_response_json: Arc::from(exec.response_json.as_str()),
             }));
             env.atif_turns = Arc::clone(&self.empty_atif_turns);
-            env.last_eval = None;
-            env.parent_snapshot_id = None;
+        } else {
+            env.atif_init = None;
+            env.atif_turns = Arc::clone(&self.empty_atif_turns);
         }
         Ok(StepOutcome {
             env_id,
@@ -2298,12 +2303,19 @@ impl SandboxPool {
         skill_dir: impl AsRef<Path>,
     ) -> Result<Arc<crate::mcp_bridge::SkillPackage>> {
         let key = skill_dir.as_ref().to_path_buf();
-        if let Some(pkg) = self.skill_cache.read().get(&key).cloned() {
-            return Ok(pkg);
+        let meta = fs::metadata(key.join("SKILL.md"))?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if let Some((cached_mtime, cached_len, pkg)) = self.skill_cache.read().get(&key) {
+            if *cached_mtime == mtime && *cached_len == len {
+                return Ok(Arc::clone(pkg));
+            }
         }
         let loaded = Arc::new(crate::mcp_bridge::SkillPackage::load_from_dir(&key)?);
-        let mut guard = self.skill_cache.write();
-        Ok(Arc::clone(guard.entry(key).or_insert(loaded)))
+        self.skill_cache
+            .write()
+            .insert(key, (mtime, len, Arc::clone(&loaded)));
+        Ok(loaded)
     }
 
     pub fn handle_mcp_rpc(
@@ -2313,8 +2325,25 @@ impl SandboxPool {
         request_json: &str,
         fuel_budget: Option<u64>,
     ) -> Result<String> {
+        self.handle_mcp_rpc_with_options(skill_dir, env_id, request_json, fuel_budget, None)
+    }
+
+    pub fn handle_mcp_rpc_with_options(
+        &self,
+        skill_dir: impl AsRef<Path>,
+        env_id: u64,
+        request_json: &str,
+        fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
+    ) -> Result<String> {
         let pkg = self.load_skill_package(skill_dir)?;
-        Ok(pkg.handle_mcp_rpc(self, env_id, request_json, fuel_budget))
+        Ok(pkg.handle_mcp_rpc_with_options(
+            self,
+            env_id,
+            request_json,
+            fuel_budget,
+            epoch_deadline_ms,
+        ))
     }
 
     pub fn remove_env(&self, env_id: u64) -> bool {

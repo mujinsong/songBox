@@ -141,18 +141,26 @@ class EnvBuilder:
         parsed = json.loads(_native.parse_yaml_to_json(raw))
         if not isinstance(parsed, dict):
             raise ValueError("YAML/JSON EnvSpec root must be a mapping")
+        raw_name = parsed.get("name")
+        raw_ver = parsed.get("version")
+        raw_desc = parsed.get("description")
+        raw_pages = parsed.get("memory_max_pages")
         inst = cls(
-            name=str(parsed.get("name", "")),
-            version=str(parsed.get("version", "0.1.0")),
-            description=str(parsed.get("description", "")),
+            name="" if raw_name is None else str(raw_name),
+            version="0.1.0" if raw_ver is None else str(raw_ver),
+            description="" if raw_desc is None else str(raw_desc),
             capabilities=parsed.get("capabilities"),
-            memory_max_pages=int(parsed.get("memory_max_pages", 16)),
+            memory_max_pages=16 if raw_pages is None else int(raw_pages),
         )
         inst._spec["compliance_rules"] = list(parsed.get("compliance_rules") or [])
         inst._spec["state"] = list(parsed.get("state") or [])
         inst._spec["tables"] = list(parsed.get("tables") or [])
         inst._spec["scenarios"] = list(parsed.get("scenarios") or [])
         inst._spec["tools"] = list(parsed.get("tools") or [])
+        if isinstance(parsed.get("eval_cases"), list):
+            inst._spec["eval_cases"] = list(parsed["eval_cases"])
+        if isinstance(parsed.get("fork_experiment"), dict):
+            inst._spec["fork_experiment"] = dict(parsed["fork_experiment"])
         return inst
 
     def add_state(
@@ -254,6 +262,68 @@ class EnvBuilder:
                 "anti_hallucination": [dict(h) for h in (anti_hallucination or [])],
             }
         )
+        return self
+
+    def add_eval_case(
+        self,
+        case_id: str,
+        scenario: str,
+        steps: Sequence[Dict[str, Any]],
+        *,
+        description: str = "",
+        seed: Optional[int] = None,
+        max_turns: Optional[int] = None,
+        expected_business_pass: Optional[bool] = None,
+        expected_failure_category: Optional[str] = None,
+        expected_rule_id: Optional[str] = None,
+        expected_first_violation_step: Optional[int] = None,
+        expected_goal_passed: Optional[bool] = None,
+        expected_failed_assertion: Optional[str] = None,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> "EnvBuilder":
+        case: Dict[str, Any] = {
+            "case_id": case_id,
+            "scenario": scenario,
+            "steps": [dict(s) for s in steps],
+        }
+        if description:
+            case["description"] = description
+        for k, v in (
+            ("seed", seed),
+            ("max_turns", max_turns),
+            ("expected_business_pass", expected_business_pass),
+            ("expected_failure_category", expected_failure_category),
+            ("expected_rule_id", expected_rule_id),
+            ("expected_first_violation_step", expected_first_violation_step),
+            ("expected_goal_passed", expected_goal_passed),
+            ("expected_failed_assertion", expected_failed_assertion),
+            ("fuel_budget", fuel_budget),
+            ("epoch_deadline_ms", epoch_deadline_ms),
+        ):
+            if v is not None:
+                case[k] = v
+        self._spec.setdefault("eval_cases", []).append(case)
+        return self
+
+    def set_fork_experiment(
+        self,
+        scenario: str,
+        common_prefix: Sequence[Dict[str, Any]],
+        branch_a: Sequence[Dict[str, Any]],
+        branch_b: Sequence[Dict[str, Any]],
+        *,
+        branch_b_expected_rule_id: Optional[str] = None,
+    ) -> "EnvBuilder":
+        exp: Dict[str, Any] = {
+            "scenario": scenario,
+            "common_prefix": [dict(s) for s in common_prefix],
+            "branch_a": [dict(s) for s in branch_a],
+            "branch_b": [dict(s) for s in branch_b],
+        }
+        if branch_b_expected_rule_id is not None:
+            exp["branch_b_expected_rule_id"] = branch_b_expected_rule_id
+        self._spec["fork_experiment"] = exp
         return self
 
     def to_dict(self) -> Dict[str, Any]:

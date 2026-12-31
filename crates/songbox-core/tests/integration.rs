@@ -3789,3 +3789,265 @@ fn test_round19_http_stub_memo_eviction_after_512_nonces() {
     let parsed: serde_json::Value = serde_json::from_str(early_req).unwrap();
     assert_eq!(reg.lookup("/v1/aml", &parsed), Some(r#"{"risk_score":12}"#));
 }
+
+#[test]
+fn test_round20_reset_clears_parent_snap_zero_traj_dedup_ok_key_and_skill_cache_reload() {
+    use songbox_core::{build_env_wasm_from_str, AtifExportOptions, BuildEnvOptions};
+
+    let cache_dir = std::env::temp_dir().join(format!(
+        "songbox_r20_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. reset_batch unconditionally clears stale parent_snapshot_id when max_trajectory_records == 0.
+    let mut cfg = PoolConfig::new(finrisk_wasm_path());
+    cfg.cache_dir = cache_dir.join("pcache");
+    cfg.num_workers = 1;
+    cfg.max_trajectory_records = 0;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    let e0 = pool.create_envs(1, 20, "{}").unwrap()[0];
+    let snap = pool.snapshot(e0).unwrap();
+    let forked = pool.fork(snap, None).unwrap();
+    let pre_atif: serde_json::Value = serde_json::from_str(
+        &pool
+            .export_atif_json(forked, &AtifExportOptions::default())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pre_atif["extra"]["parent_snapshot_id"], snap);
+    let _ = pool.reset_batch(&[forked], &[21], &["{}".to_string()]).unwrap();
+    let post_atif: serde_json::Value = serde_json::from_str(
+        &pool
+            .export_atif_json(forked, &AtifExportOptions::default())
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        post_atif.get("extra").is_none() || post_atif["extra"].get("parent_snapshot_id").is_none(),
+        "stale parent_snapshot_id must be cleared after reset_batch even with max_trajectory_records=0: {post_atif}"
+    );
+
+    // 2. SandboxPool::load_skill_package reloads SKILL.md when mtime/len changes on disk.
+    let skill_dir = cache_dir.join("skill_reload");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let skill_md = skill_dir.join("SKILL.md");
+    std::fs::write(
+        &skill_md,
+        "---\nname: reload-test\nversion: 0.1.0\ncapabilities: [clock]\n---\n\n## Tools\n\n- `tool_a`: `{\"type\":\"object\",\"properties\":{}}` — Tool A\n",
+    )
+    .unwrap();
+    let pkg1 = pool.load_skill_package(&skill_dir).unwrap();
+    assert_eq!(pkg1.tools.len(), 1);
+    assert_eq!(pkg1.tools[0].name, "tool_a");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(
+        &skill_md,
+        "---\nname: reload-test\nversion: 0.2.0\ncapabilities: [clock]\n---\n\n## Tools\n\n- `tool_a`: `{\"type\":\"object\",\"properties\":{}}` — Tool A\n- `tool_b`: `{\"type\":\"object\",\"properties\":{}}` — Tool B updated\n",
+    )
+    .unwrap();
+    let pkg2 = pool.load_skill_package(&skill_dir).unwrap();
+    assert_eq!(pkg2.tools.len(), 2, "expected SKILL.md reload on updated file");
+    assert_eq!(pkg2.tools[1].name, "tool_b");
+
+    // 3. EnvBuilder deduplicates custom `"ok"` response key & rejects reserved `"tool"`/`"prune_branch"`/`"scenario"`.
+    let custom_ok_yaml = r#"name: dedup-ok
+version: 0.1.0
+scenarios:
+  - name: s1
+    init_response:
+      ok: false
+tools:
+  - name: check_ok
+    response:
+      ok: false
+"#;
+    let out_wasm = cache_dir.join("dedup_ok.wasm");
+    let mut bopts = BuildEnvOptions::new(&out_wasm);
+    bopts.cache_dir = Some(cache_dir.join("bcache"));
+    bopts.skill_dir = Some(cache_dir.join("dskill"));
+    build_env_wasm_from_str(custom_ok_yaml, &bopts).expect("build dedup_ok");
+    let mut dcfg = PoolConfig::new(&out_wasm);
+    dcfg.cache_dir = cache_dir.join("dpcache");
+    dcfg.num_workers = 1;
+    let dpool = SandboxPool::new(dcfg).expect("dpool init");
+    let de = dpool.create_envs(1, 1, r#"{"scenario":"s1"}"#).unwrap()[0];
+    let init_res = dpool
+        .reset_batch(&[de], &[2], &[r#"{"scenario":"s1"}"#.to_string()])
+        .unwrap();
+    assert_eq!(
+        init_res[0].response_json.matches("\"ok\":").count(),
+        1,
+        "init_response must not duplicate 'ok' key: {}",
+        init_res[0].response_json
+    );
+    let step_res = dpool
+        .step_transactional(de, r#"{"action":"check_ok","args":{}}"#, None, None)
+        .unwrap();
+    assert_eq!(
+        step_res.response_json.matches("\"ok\":").count(),
+        1,
+        "tool response must not duplicate 'ok' key: {}",
+        step_res.response_json
+    );
+    let v: serde_json::Value = serde_json::from_str(&step_res.response_json).unwrap();
+    assert_eq!(v["ok"], false);
+
+    let reserved_err = build_env_wasm_from_str(
+        r#"name: bad-reserved
+scenarios: [{name: s1}]
+tools: [{name: t1, response: {prune_branch: true}}]"#,
+        &bopts,
+    )
+    .unwrap_err();
+    assert!(
+        reserved_err.to_string().contains("reserved key `prune_branch`"),
+        "unexpected err: {reserved_err}"
+    );
+    let reserved_init_err = build_env_wasm_from_str(
+        r#"name: bad-init-reserved
+scenarios: [{name: s1, init_response: {scenario: "other"}}]
+tools: [{name: t1}]"#,
+        &bopts,
+    )
+    .unwrap_err();
+    assert!(
+        reserved_init_err.to_string().contains("reserved key `scenario`"),
+        "unexpected err: {reserved_init_err}"
+    );
+    let dup_http_key_err = build_env_wasm_from_str(
+        r#"name: bad-dup-http-key
+scenarios: [{name: s1}]
+tools:
+  - name: t1
+    host_effects:
+      - {kind: http_stub, endpoint: /a, query: {}, response_key: quote}
+    response:
+      quote: "hello""#,
+        &bopts,
+    )
+    .unwrap_err();
+    assert!(
+        dup_http_key_err.to_string().contains("duplicate response key `quote`"),
+        "unexpected err: {dup_http_key_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_round21_reseed_branch_zero_seed_multiline_flow_yaml_and_codemode_epoch_timeout() {
+    use songbox_core::host_bus::{CapabilityPolicy, HostCtx, SemanticStubRegistry};
+    use songbox_core::{parse_yaml_or_json, CodeModeEngine, EnvSpec};
+    use std::sync::Arc;
+
+    // 1. HostCtx::reseed_branch(0) avoids zero-seed fixed point & mixes word_pos/clock.
+    let stubs = Arc::new(SemanticStubRegistry::new());
+    let policy = Arc::new(CapabilityPolicy::default());
+    let mut c0 = HostCtx::new(0, 1_000, 100, Arc::clone(&stubs), Arc::clone(&policy));
+    let parent_first = c0.clone().next_random_u64();
+    c0.reseed_branch(0);
+    assert_ne!(
+        c0.rng_seed, 0,
+        "reseed_branch(0) from seed 0 must not collapse to fixed point 0"
+    );
+    assert_ne!(
+        c0.next_random_u64(),
+        parent_first,
+        "reseed_branch(0) must not replay parent's turn-1 RNG output"
+    );
+
+    let mut d1 = HostCtx::new(42, 1_000, 100, Arc::clone(&stubs), Arc::clone(&policy));
+    let mut d2 = HostCtx::new(42, 1_000, 100, Arc::clone(&stubs), Arc::clone(&policy));
+    let _ = d2.next_random_u64();
+    d2.advance_clock();
+    d1.reseed_branch(7);
+    d2.reseed_branch(7);
+    assert_ne!(
+        d1.rng_seed, d2.rng_seed,
+        "branches forked at different depths/clocks with same offset must get distinct seeds"
+    );
+
+    // Determinism check for identical parent state + branch offset.
+    let mut e1 = HostCtx::new(42, 2_000, 100, Arc::clone(&stubs), Arc::clone(&policy));
+    let mut e2 = HostCtx::new(42, 2_000, 100, Arc::clone(&stubs), Arc::clone(&policy));
+    e1.reseed_branch(7);
+    e2.reseed_branch(7);
+    assert_eq!(e1.next_random_u64(), e2.next_random_u64());
+
+    // 2. Multi-line flow sequences and mappings with inline comments & trailing commas.
+    let ml_yaml = r#"
+name: multiline-flow-env
+capabilities: [
+  clock, # inline comment
+  rng,
+]
+scenarios: [
+  {
+    name: s1,
+    description: "line with [brackets] and # hash",
+  },
+]
+tools:
+  - name: noop
+    params: [
+      {
+        name: note,
+        type: str,
+        default: 'it''s [ok]',
+      },
+    ]
+    response: {
+      echo: $arg.note, # keep comment stripped
+    }
+"#;
+    let parsed = parse_yaml_or_json(ml_yaml).expect("parse multi-line flow YAML");
+    assert_eq!(parsed["capabilities"], serde_json::json!(["clock", "rng"]));
+    assert_eq!(
+        parsed["tools"][0]["params"][0]["default"],
+        serde_json::json!("it's [ok]")
+    );
+    let _spec = EnvSpec::from_yaml_or_json(ml_yaml).expect("validate multi-line flow EnvSpec");
+
+    let unterm_err = parse_yaml_or_json("capabilities: [\n  clock,\n").unwrap_err();
+    assert!(
+        unterm_err.to_string().contains("unterminated flow collection"),
+        "unexpected unterminated flow error: {unterm_err}"
+    );
+
+    // 3. CodeModeEngine::run_script_jit_with_options enforces per-call epoch_deadline_ms.
+    let cache_dir = temp_cache_dir("round21_cm");
+    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("moonbit")
+        .join("codemode-workspace");
+    let cm = CodeModeEngine::new(&ws, &cache_dir, "moon", None).expect("codemode init");
+    let zero_err = cm
+        .run_script_jit_with_options("pub fn skill_run(x : Int) -> Int { x }", 1, 1000, Some(0))
+        .unwrap_err();
+    assert!(zero_err.to_string().contains("epoch_deadline_ms"));
+
+    let loop_src = r#"
+///|
+#export_name("skill_run")
+pub fn skill_run(x : Int32) -> Int32 {
+  let mut v = x
+  while (v & 1) == (v & 1) {
+    v = v + 1
+  }
+  v
+}
+"#;
+    let res = cm
+        .run_script_jit_with_options(loop_src, 0, 5_000_000_000, Some(20))
+        .expect("run infinite loop jit");
+    assert!(!res.ok, "infinite loop must trap");
+    assert_eq!(res.trap_kind.as_deref(), Some("EpochTimeout"));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

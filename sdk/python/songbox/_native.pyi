@@ -172,6 +172,7 @@ class NativeSandboxPool:
         env_id: int,
         request_json: str,
         fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> str: ...
     @property
     def closed(self) -> bool: ...
@@ -192,7 +193,11 @@ class NativeCodeModeEngine:
     def register_symbols(self, symbols: List[str]) -> None: ...
     def check_and_distill(self, script_src: str) -> str: ...
     def run_script_jit(
-        self, script_src: str, param: int = 0, fuel_budget: int = 2000000
+        self,
+        script_src: str,
+        param: int = 0,
+        fuel_budget: int = 2000000,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> str: ...
     def cached_skill_count(self) -> int: ...
     @property

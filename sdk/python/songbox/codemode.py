@@ -92,12 +92,26 @@ class CodeModeEngine:
         return DistilledDiagnostics.from_dict(json.loads(self._inner.check_and_distill(script_src)))
 
     def run_script_jit(
-        self, script_src: str, *, param: int = 0, fuel_budget: int = 2_000_000
+        self,
+        script_src: str,
+        *,
+        param: int = 0,
+        fuel_budget: int = 2_000_000,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> CodeModeExecResult:
         if int(fuel_budget) <= 0:
             raise ValueError("fuel_budget must be positive")
+        if epoch_deadline_ms is not None and int(epoch_deadline_ms) <= 0:
+            raise ValueError("epoch_deadline_ms must be positive")
         return CodeModeExecResult.from_dict(
-            json.loads(self._inner.run_script_jit(script_src, int(param), int(fuel_budget)))
+            json.loads(
+                self._inner.run_script_jit(
+                    script_src,
+                    int(param),
+                    int(fuel_budget),
+                    int(epoch_deadline_ms) if epoch_deadline_ms is not None else None,
+                )
+            )
         )
 
     def self_heal_loop(
@@ -108,11 +122,14 @@ class CodeModeEngine:
         param: int = 0,
         max_rounds: int = 3,
         fuel_budget: int = 2_000_000,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> Tuple[CodeModeExecResult, List[DistilledDiagnostics]]:
         if max_rounds <= 0:
             raise ValueError("max_rounds must be positive")
         if int(fuel_budget) <= 0:
             raise ValueError("fuel_budget must be positive")
+        if epoch_deadline_ms is not None and int(epoch_deadline_ms) <= 0:
+            raise ValueError("epoch_deadline_ms must be positive")
         history: List[DistilledDiagnostics] = []
         src = initial_src
         last_checked_src: Optional[str] = None
@@ -122,7 +139,12 @@ class CodeModeEngine:
             history.append(diag)
             if diag.ok:
                 return (
-                    self.run_script_jit(src, param=param, fuel_budget=fuel_budget),
+                    self.run_script_jit(
+                        src,
+                        param=param,
+                        fuel_budget=fuel_budget,
+                        epoch_deadline_ms=epoch_deadline_ms,
+                    ),
                     history,
                 )
             src = fix_fn(src, diag)
@@ -142,7 +164,12 @@ class CodeModeEngine:
                 history,
             )
         return (
-            self.run_script_jit(src, param=param, fuel_budget=fuel_budget),
+            self.run_script_jit(
+                src,
+                param=param,
+                fuel_budget=fuel_budget,
+                epoch_deadline_ms=epoch_deadline_ms,
+            ),
             history,
         )
 
@@ -158,10 +185,13 @@ class CodeModeEngine:
         *,
         param: int = 0,
         fuel_budget: int = 2_000_000,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Step 3 of Code Mode: static check -> snapshot -> execute -> atomic rollback on fault."""
         if int(fuel_budget) <= 0:
             raise ValueError("fuel_budget must be positive")
+        if epoch_deadline_ms is not None and int(epoch_deadline_ms) <= 0:
+            raise ValueError("epoch_deadline_ms must be positive")
         diag = self.check_and_distill(script_src)
         if not diag.ok:
             return {
@@ -175,7 +205,12 @@ class CodeModeEngine:
             }
         pre_snap = pool.snapshot(env_id)
         try:
-            exec_res = self.run_script_jit(script_src, param=param, fuel_budget=fuel_budget)
+            exec_res = self.run_script_jit(
+                script_src,
+                param=param,
+                fuel_budget=fuel_budget,
+                epoch_deadline_ms=epoch_deadline_ms,
+            )
             if not exec_res.ok:
                 pool.rollback(env_id, pre_snap)
                 return {
@@ -190,7 +225,12 @@ class CodeModeEngine:
             steps = []
             try:
                 for action in actions_builder(exec_res):
-                    out = pool.step_transactional(env_id, action, fuel_budget=fuel_budget)
+                    out = pool.step_transactional(
+                        env_id,
+                        action,
+                        fuel_budget=fuel_budget,
+                        epoch_deadline_ms=epoch_deadline_ms,
+                    )
                     steps.append(out)
                     if out.status != 0 or out.trap_kind is not None:
                         pool.rollback(env_id, pre_snap)

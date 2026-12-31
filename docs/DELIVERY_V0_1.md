@@ -55,12 +55,12 @@ env -u MOON_HOME -u CARGO_HOME -u RUSTUP_HOME -u GOROOT -u GOPATH \
 
 ---
 
-## 3. 测试与验收结果（最新至 Round 19）
+## 3. 测试与验收结果（最新至 Round 21）
 
 - **MoonBit Guest SDK**：`21/21` PASS（`moon test --target wasm`）
-- **Rust Workspace**：`21/21` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 18 原子 mutation / 不可变主键 / `''` 单引号 YAML 转义 / `rollback` 清理 `last_eval`，以及 Round 19 `SemanticStubRegistry` 512 nonce 分代淘汰防缓存冻结）
-- **Python SDK**：`70/70` PASS（`pytest -v sdk/python/tests`，含 6 用例 `--env ecommerce` 自检与跨单审批 `R2` 分叉对比、PyO3 原生零 `json.dumps` 序列化、`create_envs`/`reset_batch` 共享字典指针记忆、转义引号/反斜杠秘密脱敏、`--cases` 与内嵌 `eval_cases`/`fork_experiment` 声明式评测、`GRPOGroupRunner`/`VectorSandboxEnv` `epoch_deadline_ms` 透传与干净 venv 脱离源码目录验收测试）
-- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 18 `StepWithOptions` 与 Round 19 `StepBatchWithOptions` / `StepBatchSameActionWithOptions`）
+- **Rust Workspace**：`23/23` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 20 `reset_batch` 无条件清理 `parent_snapshot_id` / `SKILL.md` 变更热重载 / `EnvBuilder` `"ok"` 去重与保留键校验，以及 Round 21 `reseed_branch(0)` SplitMix64 防零种子不动点与深度混洗 / 多行 YAML flow 集合解析 / `CodeModeEngine::run_script_jit_with_options` 墙钟超时熔断）
+- **Python SDK**：`72/72` PASS（`pytest -v sdk/python/tests`，含 Round 20 `setup.py` 自动同步原生扩展 / `EnvBuilder.from_yaml` 空标量 / 流式 `add_eval_case` / MCP `epoch_deadline_ms` 与 `meta.trap_kind`，以及 Round 21 声明式 `$last.<path>` 动态链式传参、`run_eval_to_dir(env=builder)` 直传、`CodeModeEngine` `epoch_deadline_ms` 透传）
+- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 18 `StepWithOptions`、Round 19 `StepBatchWithOptions` / `StepBatchSameActionWithOptions`、Round 20 `HandleMCPRPCWithOptions` 与 Round 21 `RunScriptJITWithOptions`）
 - **端到端 Demo**：`examples/grpo_mcts_demo.py` 与 `examples/verl_grpo_pipeline.py` 通过
 
 ---

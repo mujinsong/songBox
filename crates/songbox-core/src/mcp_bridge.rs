@@ -236,6 +236,18 @@ impl SkillPackage {
         request_json: &str,
         fuel_budget: Option<u64>,
     ) -> String {
+        self.handle_mcp_rpc_with_options(pool, env_id, request_json, fuel_budget, None)
+    }
+
+    /// Handles MCP JSON-RPC 2.0 requests with explicit per-call Fuel and wall-clock epoch fuses.
+    pub fn handle_mcp_rpc_with_options(
+        &self,
+        pool: &SandboxPool,
+        env_id: u64,
+        request_json: &str,
+        fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
+    ) -> String {
         let req: Value = match serde_json::from_str(request_json) {
             Ok(v) => v,
             Err(e) => {
@@ -259,12 +271,19 @@ impl SkillPackage {
             let out: Vec<Value> = items
                 .iter()
                 .filter_map(|item| {
-                    self.handle_single_rpc_value(pool, env_id, item, fuel_budget, true)
+                    self.handle_single_rpc_value(
+                        pool,
+                        env_id,
+                        item,
+                        fuel_budget,
+                        epoch_deadline_ms,
+                        true,
+                    )
                 })
                 .collect();
             return Value::Array(out).to_string();
         }
-        self.handle_single_rpc_value(pool, env_id, &req, fuel_budget, false)
+        self.handle_single_rpc_value(pool, env_id, &req, fuel_budget, epoch_deadline_ms, false)
             .unwrap_or_else(|| json!({ "jsonrpc": "2.0", "result": { "ack": true } }))
             .to_string()
     }
@@ -275,6 +294,7 @@ impl SkillPackage {
         env_id: u64,
         req: &Value,
         fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
         is_batch: bool,
     ) -> Option<Value> {
         if !req.is_object() {
@@ -415,7 +435,7 @@ impl SkillPackage {
                     "args": args,
                 })
                 .to_string();
-                match pool.step_transactional(env_id, &action_json, fuel_budget, None) {
+                match pool.step_transactional(env_id, &action_json, fuel_budget, epoch_deadline_ms) {
                     Ok(out) => {
                         let state_hash = if out.state_hash_hex.is_empty() {
                             pool.state_hash_hex(env_id).unwrap_or_default()
@@ -434,6 +454,7 @@ impl SkillPackage {
                                     "latency_us": out.latency_us,
                                     "rolled_back": out.rolled_back,
                                     "prune_branch": out.prune_branch,
+                                    "trap_kind": out.trap_kind,
                                     "state_hash": state_hash,
                                 }
                             }

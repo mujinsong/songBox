@@ -1088,12 +1088,45 @@ def _extract_ecommerce_ledger_view(rec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _resolve_dynamic_arg(val: Any, last_resp: Any) -> Any:
+    if isinstance(val, str):
+        if val.startswith("$$"):
+            return val[1:]
+        if val == "$last":
+            return last_resp
+        if val.startswith("$last."):
+            cur: Any = last_resp
+            for seg in val[6:].split("."):
+                if isinstance(cur, dict) and seg in cur:
+                    cur = cur[seg]
+                elif isinstance(cur, list) and seg.isdigit():
+                    idx = int(seg)
+                    if 0 <= idx < len(cur):
+                        cur = cur[idx]
+                    else:
+                        return ""
+                else:
+                    return ""
+            return cur
+        return val
+    if isinstance(val, dict):
+        return {k: _resolve_dynamic_arg(v, last_resp) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_resolve_dynamic_arg(item, last_resp) for item in val]
+    return val
+
+
 def _make_seq_policy(actions: Sequence[Dict[str, Any]]) -> PolicyStepFn:
     seq = list(actions)
 
-    def policy(turn: int, _last: Optional[StepOutcome]) -> Optional[Dict[str, Any]]:
+    def policy(turn: int, last: Optional[StepOutcome]) -> Optional[Dict[str, Any]]:
         if 1 <= turn <= len(seq):
-            return seq[turn - 1]
+            step = seq[turn - 1]
+            last_resp = last.response if last is not None else None
+            return {
+                "action": step["action"],
+                "args": _resolve_dynamic_arg(step.get("args", {}), last_resp),
+            }
         return None
 
     return policy
@@ -1890,7 +1923,7 @@ def run_declarative_fork_comparison(
 def run_eval_to_dir(
     out_dir: str | Path,
     *,
-    env: str = "finrisk",
+    env: Any = "finrisk",
     cases_path: Optional[str | Path] = None,
     policy: str = "scripted",
     seed: int = 42,
@@ -1906,10 +1939,28 @@ def run_eval_to_dir(
     if suite not in ("all", "selfcheck", "fork"):
         raise ValueError(f"Unsupported suite '{suite}'. Expected one of: all, selfcheck, fork.")
 
+    eff_cache = (
+        Path(cache_dir)
+        if cache_dir is not None
+        else Path(tempfile.gettempdir()) / f"songbox_eval_cache_{os.getuid() if hasattr(os, 'getuid') else 'default'}"
+    )
+    from .builder import EnvBuilder
+
+    if isinstance(env, EnvBuilder):
+        eff_cache.mkdir(parents=True, exist_ok=True)
+        spec_dict = env.to_dict()
+        raw_name = str(spec_dict.get("name", "custom_env"))
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_name) or "custom_env"
+        spec_file = eff_cache / f"{safe_name}_spec.json"
+        spec_file.write_text(json.dumps(spec_dict, indent=2), encoding="utf-8")
+        env_target = str(spec_file)
+    else:
+        env_target = str(env)
+
     decl_cases: Optional[List[Dict[str, Any]]] = None
     decl_fork: Optional[Dict[str, Any]] = None
-    env_lower = env.strip().lower()
-    env_path = Path(env)
+    env_lower = env_target.strip().lower()
+    env_path = Path(env_target)
     is_builtin_finrisk = env_lower in ("finrisk", "finrisk-env", "finrisk_env")
     is_builtin_ecommerce = env_lower in ("ecommerce", "ecommerce-refund", "ecommerce_refund_env")
 
@@ -1928,7 +1979,7 @@ def run_eval_to_dir(
                 decl_fork = dict(raw_fork) if isinstance(raw_fork, dict) else None
         if decl_cases is None and decl_fork is None:
             raise ValueError(
-                f"Custom environment '{env}' has no built-in scripted suite. "
+                f"Custom environment '{env_target}' has no built-in scripted suite. "
                 "Pass '--cases <cases.yaml|json>' or embed top-level 'eval_cases:' "
                 "(and optional 'fork_experiment:') inside the environment YAML/JSON."
             )
@@ -1941,13 +1992,8 @@ def run_eval_to_dir(
 
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
-    eff_cache = (
-        Path(cache_dir)
-        if cache_dir is not None
-        else Path(tempfile.gettempdir()) / f"songbox_eval_cache_{os.getuid() if hasattr(os, 'getuid') else 'default'}"
-    )
     pool, env_name, env_version, asset = _open_pool_for_env_target(
-        env, cache_root=eff_cache, num_workers=2
+        env_target, cache_root=eff_cache, num_workers=2
     )
 
     all_atif: List[Dict[str, Any]] = []

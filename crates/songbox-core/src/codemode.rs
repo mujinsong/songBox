@@ -21,6 +21,7 @@ use wasmtime::{
 
 pub const DEFAULT_MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const DEFAULT_COMPILE_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_JIT_EPOCH_DEADLINE_MS: u64 = 1_000;
 const WASM_OPT_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const MAX_COMPILER_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_WARM_JIT_SLOTS: usize = 16;
@@ -1428,11 +1429,27 @@ impl CodeModeEngine {
         param: i32,
         fuel_budget: u64,
     ) -> Result<CodeModeExecResult> {
+        self.run_script_jit_with_options(script_src, param, fuel_budget, None)
+    }
+
+    pub fn run_script_jit_with_options(
+        &self,
+        script_src: &str,
+        param: i32,
+        fuel_budget: u64,
+        epoch_deadline_ms: Option<u64>,
+    ) -> Result<CodeModeExecResult> {
         if fuel_budget == 0 {
             return Err(SongBoxError::InvalidArgument(
                 "fuel_budget must be at least 1".into(),
             ));
         }
+        if epoch_deadline_ms == Some(0) {
+            return Err(SongBoxError::InvalidArgument(
+                "epoch_deadline_ms must be at least 1".into(),
+            ));
+        }
+        let deadline_ms = epoch_deadline_ms.unwrap_or(DEFAULT_JIT_EPOCH_DEADLINE_MS);
         let max_bytes = self.max_script_bytes.load(Ordering::Relaxed);
         if script_src.len() > max_bytes {
             return Ok(CodeModeExecResult {
@@ -1456,7 +1473,7 @@ impl CodeModeEngine {
 
         if let Some(skill) = self.skill_cache.lock().get(&skill_hash).cloned() {
             let (ret, trap_kind, fuel_used, exec_us) =
-                self.exec_cached_skill(&skill, param, fuel_budget)?;
+                self.exec_cached_skill(&skill, param, fuel_budget, deadline_ms)?;
             let ok = trap_kind.is_none();
             return Ok(CodeModeExecResult {
                 ok,
@@ -1488,7 +1505,7 @@ impl CodeModeEngine {
                         artifact.can_fast_reset,
                     )?;
                     let (ret, trap_kind, fuel_used, exec_us) =
-                        self.exec_cached_skill(&skill, param, fuel_budget)?;
+                        self.exec_cached_skill(&skill, param, fuel_budget, deadline_ms)?;
                     let ok = trap_kind.is_none();
                     return Ok(CodeModeExecResult {
                         ok,
@@ -1509,7 +1526,7 @@ impl CodeModeEngine {
         if let Some(skill) = self.skill_cache.lock().get(&skill_hash).cloned() {
             drop(_guard);
             let (ret, trap_kind, fuel_used, exec_us) =
-                self.exec_cached_skill(&skill, param, fuel_budget)?;
+                self.exec_cached_skill(&skill, param, fuel_budget, deadline_ms)?;
             let ok = trap_kind.is_none();
             return Ok(CodeModeExecResult {
                 ok,
@@ -1538,7 +1555,7 @@ impl CodeModeEngine {
                         artifact.can_fast_reset,
                     )?;
                     let (ret, trap_kind, fuel_used, exec_us) =
-                        self.exec_cached_skill(&skill, param, fuel_budget)?;
+                        self.exec_cached_skill(&skill, param, fuel_budget, deadline_ms)?;
                     let ok = trap_kind.is_none();
                     return Ok(CodeModeExecResult {
                         ok,
@@ -1649,7 +1666,7 @@ impl CodeModeEngine {
             }
         }
         let (ret, trap_kind, fuel_used, exec_us) =
-            self.exec_cached_skill(&skill, param, fuel_budget)?;
+            self.exec_cached_skill(&skill, param, fuel_budget, deadline_ms)?;
         let ok = trap_kind.is_none();
         Ok(CodeModeExecResult {
             ok,
@@ -1752,6 +1769,7 @@ impl CodeModeEngine {
         skill: &CachedJitSkill,
         param: i32,
         fuel_budget: u64,
+        epoch_deadline_ms: u64,
     ) -> Result<(Option<i32>, Option<String>, u64, u64)> {
         let _epoch = self._epoch_ticker.enter();
         let t0 = Instant::now();
@@ -1766,7 +1784,7 @@ impl CodeModeEngine {
         };
 
         slot.store.set_fuel(budget)?;
-        slot.store.set_epoch_deadline(1_000);
+        slot.store.set_epoch_deadline(epoch_deadline_ms.max(1));
         let start_fuel = slot.store.get_fuel().unwrap_or(budget);
         let call_res = slot.func.call(&mut slot.store, param);
         let remaining_fuel = slot.store.get_fuel().unwrap_or(0);

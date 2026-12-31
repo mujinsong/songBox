@@ -51,6 +51,19 @@ def _sync_repo_assets() -> None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
+    native_candidates = [
+        (REPO_ROOT / "target" / "release" / "lib_native.so", HERE / "songbox" / "_native.abi3.so"),
+        (REPO_ROOT / "target" / "release" / "lib_native.dylib", HERE / "songbox" / "_native.abi3.so"),
+        (REPO_ROOT / "target" / "release" / "native.dll", HERE / "songbox" / "_native.pyd"),
+    ]
+    for src, dst in native_candidates:
+        if src.is_file():
+            if dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime >= src.stat().st_mtime:
+                break
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            break
+
 
 class BinaryDistribution(Distribution):
     """Force setuptools to emit a platform-specific wheel for the prebuilt abi3 extension."""

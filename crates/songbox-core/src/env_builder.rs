@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v4";
+const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v5";
 const ALLOWED_CAPABILITIES: &[&str] = &["clock", "rng", "memfs", "http_stub", "http", "outbox"];
 static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -655,8 +655,81 @@ fn parse_yaml_block(lines: &[YamlLine], pos: &mut usize, expected_indent: usize)
         parse_yaml_map(lines, pos, line.indent)
     } else {
         *pos += 1;
-        parse_yaml_scalar_or_flow(stripped, line.line_no)
+        let flow_cow = collect_flow_lines_if_needed(stripped, lines, pos, line.line_no)?;
+        parse_yaml_scalar_or_flow(&flow_cow, line.line_no)
     }
+}
+
+fn scan_flow_state(
+    s: &str,
+    quote: &mut Option<char>,
+    escaped: &mut bool,
+    depth: &mut usize,
+) {
+    let mut it = s.chars().peekable();
+    while let Some(ch) = it.next() {
+        if let Some(q) = *quote {
+            if q == '"' {
+                if *escaped {
+                    *escaped = false;
+                } else if ch == '\\' {
+                    *escaped = true;
+                } else if ch == '"' {
+                    *quote = None;
+                }
+            } else if ch == '\'' {
+                if matches!(it.peek(), Some(&'\'')) {
+                    it.next();
+                } else {
+                    *quote = None;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => *quote = Some(ch),
+            '[' | '{' => *depth = depth.saturating_add(1),
+            ']' | '}' => *depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+}
+
+fn collect_flow_lines_if_needed<'a>(
+    first: &'a str,
+    lines: &[YamlLine],
+    pos: &mut usize,
+    start_line_no: usize,
+) -> Result<std::borrow::Cow<'a, str>> {
+    let trimmed = first.trim_start();
+    if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
+        return Ok(std::borrow::Cow::Borrowed(first));
+    }
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    scan_flow_state(first, &mut quote, &mut escaped, &mut depth);
+    if quote.is_none() && depth == 0 {
+        return Ok(std::borrow::Cow::Borrowed(first));
+    }
+    let mut buf = String::from(first);
+    while *pos < lines.len() {
+        skip_blank_lines(lines, pos);
+        if *pos >= lines.len() {
+            break;
+        }
+        let next_s = strip_inline_comment(&lines[*pos].content);
+        *pos += 1;
+        buf.push(' ');
+        buf.push_str(next_s);
+        scan_flow_state(next_s, &mut quote, &mut escaped, &mut depth);
+        if quote.is_none() && depth == 0 {
+            return Ok(std::borrow::Cow::Owned(buf));
+        }
+    }
+    Err(SongBoxError::InvalidArgument(format!(
+        "YAML line {start_line_no}: unterminated flow collection"
+    )))
 }
 
 fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Result<Value> {
@@ -719,7 +792,8 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
             } else if let Some(style) = parse_block_scalar_indicator(raw_v) {
                 Value::String(collect_block_scalar(lines, pos, item_indent, style)?)
             } else {
-                parse_yaml_scalar_or_flow(raw_v, line_no)?
+                let flow_cow = collect_flow_lines_if_needed(raw_v, lines, pos, line_no)?;
+                parse_yaml_scalar_or_flow(&flow_cow, line_no)?
             };
             map.insert(k, v);
             // Parse any sibling keys at `item_indent`.
@@ -762,14 +836,16 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
                 } else if let Some(style) = parse_block_scalar_indicator(nv_raw) {
                     Value::String(collect_block_scalar(lines, pos, item_indent, style)?)
                 } else {
-                    parse_yaml_scalar_or_flow(nv_raw, next_line_no)?
+                    let flow_cow = collect_flow_lines_if_needed(nv_raw, lines, pos, next_line_no)?;
+                    parse_yaml_scalar_or_flow(&flow_cow, next_line_no)?
                 };
                 map.insert(nk, nv);
             }
             arr.push(Value::Object(map));
         } else {
             *pos += 1;
-            arr.push(parse_yaml_scalar_or_flow(after_dash, line_no)?);
+            let flow_cow = collect_flow_lines_if_needed(after_dash, lines, pos, line_no)?;
+            arr.push(parse_yaml_scalar_or_flow(&flow_cow, line_no)?);
         }
     }
     Ok(Value::Array(arr))
@@ -817,7 +893,8 @@ fn parse_yaml_map(lines: &[YamlLine], pos: &mut usize, map_indent: usize) -> Res
         } else if let Some(style) = parse_block_scalar_indicator(raw_v) {
             Value::String(collect_block_scalar(lines, pos, map_indent, style)?)
         } else {
-            parse_yaml_scalar_or_flow(raw_v, line_no)?
+            let flow_cow = collect_flow_lines_if_needed(raw_v, lines, pos, line_no)?;
+            parse_yaml_scalar_or_flow(&flow_cow, line_no)?
         };
         map.insert(key, val);
     }
@@ -1767,6 +1844,12 @@ impl EnvSpec {
                 }
             }
             for (k, v) in &sc.init_response {
+                if k == "scenario" {
+                    return Err(SongBoxError::InvalidArgument(format!(
+                        "scenario `{}` init_response cannot use reserved key `scenario`",
+                        sc.name
+                    )));
+                }
                 idx.resolve_operand(
                     v,
                     None,
@@ -2035,13 +2118,45 @@ impl EnvSpec {
                     }
                 }
             }
+            let mut resp_keys: HashSet<&str> = tool.response.keys().map(String::as_str).collect();
             for (k, v) in &tool.response {
+                if k == "tool" || k == "prune_branch" {
+                    return Err(SongBoxError::InvalidArgument(format!(
+                        "tool `{}` response cannot use reserved key `{k}`",
+                        tool.name
+                    )));
+                }
                 idx.resolve_operand(
                     v,
                     Some(&param_map),
                     Some(&binding_map),
                     &format!("tool `{}` response.{k}", tool.name),
                 )?;
+            }
+            for (i, eff) in tool.host_effects.iter().enumerate() {
+                if let HostEffectSpec::HttpStub {
+                    response_key: Some(ref rkey),
+                    ..
+                } = eff
+                {
+                    let ctx = format!("tool `{}` host_effects[{i}]", tool.name);
+                    if rkey.is_empty() {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "{ctx}: http_stub response_key must not be empty"
+                        )));
+                    }
+                    if rkey == "tool" || rkey == "prune_branch" {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "{ctx}: http_stub response_key cannot use reserved key `{rkey}`"
+                        )));
+                    }
+                    if !resp_keys.insert(rkey.as_str()) {
+                        return Err(SongBoxError::InvalidArgument(format!(
+                            "{ctx}: duplicate response key `{rkey}` in tool `{}`",
+                            tool.name
+                        )));
+                    }
+                }
             }
         }
         Ok(())
@@ -2499,10 +2614,17 @@ pub fn guest_canonical_state() -> Int32 {
             writeln!(out, "      }}").unwrap();
             writeln!(out, "      ignore(state)").unwrap();
             writeln!(out, "      let ibuf = Buffer(capacity=160)").unwrap();
-            out.push_str(
-                r#"      @sdk.write_raw_ascii(ibuf, b"{\"ok\":true,\"scenario\":")
+            if sc.init_response.contains_key("ok") {
+                out.push_str(
+                    r#"      @sdk.write_raw_ascii(ibuf, b"{\"scenario\":")
 "#,
-            );
+                );
+            } else {
+                out.push_str(
+                    r#"      @sdk.write_raw_ascii(ibuf, b"{\"ok\":true,\"scenario\":")
+"#,
+                );
+            }
             writeln!(
                 out,
                 "      @sdk.write_json_str_utf8(ibuf, {})",
@@ -3026,11 +3148,28 @@ pub fn guest_canonical_state() -> Int32 {
             }
 
             // 10. Serialize JSON response.
+            let has_custom_ok = tool.response.contains_key("ok")
+                || tool.host_effects.iter().any(|e| {
+                    matches!(
+                        e,
+                        HostEffectSpec::HttpStub {
+                            response_key: Some(rk),
+                            ..
+                        } if rk == "ok"
+                    )
+                });
             writeln!(out, "      let rbuf = Buffer(capacity=160)").unwrap();
-            out.push_str(
-                r#"      @sdk.write_raw_ascii(rbuf, b"{\"ok\":true,\"tool\":")
+            if has_custom_ok {
+                out.push_str(
+                    r#"      @sdk.write_raw_ascii(rbuf, b"{\"tool\":")
 "#,
-            );
+                );
+            } else {
+                out.push_str(
+                    r#"      @sdk.write_raw_ascii(rbuf, b"{\"ok\":true,\"tool\":")
+"#,
+                );
+            }
             writeln!(
                 out,
                 "      @sdk.write_json_str_utf8(rbuf, {})",

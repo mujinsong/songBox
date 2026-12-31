@@ -474,9 +474,12 @@ class SandboxPool:
         request: str | Dict[str, Any] | List[Dict[str, Any]],
         *,
         fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> Any:
         req_str = request if isinstance(request, str) else json.dumps(request)
-        raw = self._inner.handle_mcp_rpc(str(skill_dir), int(env_id), req_str, fuel_budget)
+        raw = self._inner.handle_mcp_rpc(
+            str(skill_dir), int(env_id), req_str, fuel_budget, epoch_deadline_ms
+        )
         return json.loads(raw)
 
     @property

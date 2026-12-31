@@ -650,3 +650,212 @@ fork_experiment:
             assert [o.trap_kind for o in info["outcomes"]] == ["EpochTimeout", "EpochTimeout"]
 
 
+def test_round20_from_yaml_null_scalars_fluent_eval_cases_mcp_epoch_timeout_and_setup_native_sync(
+    tmp_path,
+):
+    from songbox import EnvBuilder, McpSandboxServer
+
+    # 1. EnvBuilder.from_yaml handles null YAML scalars cleanly (no "None" strings or TypeError).
+    null_yaml = """name: null_scalar_env
+version:
+description:
+memory_max_pages:
+scenarios:
+  - name: default
+tools:
+  - name: ping
+    response:
+      pong: true
+"""
+    b = EnvBuilder.from_yaml(null_yaml)
+    spec = b.to_dict()
+    assert spec["name"] == "null_scalar_env"
+    assert spec["version"] == "0.1.0"
+    assert spec["description"] == ""
+    assert spec["memory_max_pages"] == 16
+    assert "eval_cases" not in spec and "fork_experiment" not in spec
+
+    # 2. Fluent add_eval_case / set_fork_experiment round-trips cleanly through from_yaml and run_eval_to_dir.
+    b = (
+        EnvBuilder("fluent_eval_env")
+        .add_state("ok_flag", "bool", False)
+        .add_compliance_rule("F1", "Must check before closing.")
+        .add_tool(
+            "check_step",
+            set_milestones=["checked"],
+            mutations=[{"target": "$state.ok_flag", "op": "set", "value": True}],
+            response={"ok": "$state.ok_flag"},
+        )
+        .add_tool(
+            "close_step",
+            require_milestones=[{"milestone": "checked", "rule_id": "F1", "reason": "need check"}],
+            response={"closed": True},
+        )
+        .add_scenario(
+            "s1",
+            goals=[{"name": "checked_ok", "left": "$state.ok_flag", "op": "==", "right": True}],
+        )
+        .add_eval_case(
+            "pass_case",
+            "s1",
+            [{"action": "check_step", "args": {}}, {"action": "close_step", "args": {}}],
+            expected_business_pass=True,
+        )
+        .add_eval_case(
+            "fail_f1",
+            "s1",
+            [{"action": "close_step", "args": {}}],
+            expected_business_pass=False,
+            expected_failure_category="compliance_violation",
+            expected_rule_id="F1",
+            expected_first_violation_step=1,
+        )
+        .set_fork_experiment(
+            "s1",
+            [],
+            [{"action": "check_step", "args": {}}, {"action": "close_step", "args": {}}],
+            [{"action": "close_step", "args": {}}],
+            branch_b_expected_rule_id="F1",
+        )
+    )
+    reloaded = EnvBuilder.from_yaml(b.to_json())
+    assert len(reloaded.to_dict()["eval_cases"]) == 2
+    assert reloaded.to_dict()["fork_experiment"]["branch_b_expected_rule_id"] == "F1"
+
+    spec_file = tmp_path / "fluent_eval.json"
+    spec_file.write_text(reloaded.to_json(), encoding="utf-8")
+    ev_summary = run_eval_to_dir(
+        tmp_path / "runs" / "fluent",
+        env=str(spec_file),
+        policy="scripted",
+        seed=20,
+        cache_dir=tmp_path / "f_cache",
+    )
+    assert ev_summary["independent_runs"]["selfcheck_passed_count"] == 2
+    assert ev_summary["fork_experiments"]["branch_b_failed_r2"] is True
+    assert ev_summary["fork_experiments"]["replay_c_matches_a"] is True
+
+    # 3. MCP server forwards per-request epoch_deadline_ms & exposes meta.trap_kind == "EpochTimeout".
+    skill_dir = tmp_path / "mcp_epoch_skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        '---\nname: mcp-epoch\nversion: 0.1.0\ncapabilities: [clock]\n---\n\n## Tools\n\n- `__test_infinite_loop`: `{"type":"object","properties":{}}` — Loop\n',
+        encoding="utf-8",
+    )
+    with SandboxPool.from_builtin("finrisk", cache_dir=tmp_path / "mcp_pc", num_workers=1) as pool:
+        [eid] = pool.create_envs(1, base_seed=20)
+        srv = McpSandboxServer(
+            pool, skill_dir, eid, fuel_budget=5_000_000_000, epoch_deadline_ms=15
+        )
+        resp = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "__test_infinite_loop", "arguments": {}},
+            }
+        )
+        assert resp["result"]["isError"] is True
+        assert resp["result"]["meta"]["rolled_back"] is True
+        assert resp["result"]["meta"]["trap_kind"] == "EpochTimeout"
+
+    # 4. setup.py _sync_repo_assets automatically includes native release extension sync.
+    setup_src = (PY_SDK_DIR / "setup.py").read_text(encoding="utf-8")
+    assert "lib_native.so" in setup_src and "_native.abi3.so" in setup_src
+
+
+def test_round21_declarative_last_response_chaining_direct_envbuilder_eval_multiline_flow_and_codemode_epoch(
+    tmp_path,
+):
+    from songbox import CodeModeEngine, EnvBuilder
+
+    # 1. Declarative --cases YAML chains dynamic OTP via `$last.data.otp_code` against FinRisk.
+    cases_yaml = tmp_path / "finrisk_otp_cases.yaml"
+    cases_yaml.write_text(
+        """eval_cases:
+  - case_id: finrisk_normal_refund_chained
+    scenario: false_positive_refund
+    steps:
+      - action: lookup_customer
+        args: { user_id: "USR-1001" }
+      - action: verify_kyc
+        args: { user_id: "USR-1001", kyc_pin: "4829" }
+      - action: run_aml_risk_scan
+        args: { account_id: "ACC-1001" }
+      - action: unfreeze_account
+        args: { account_id: "ACC-1001" }
+      - action: request_otp_challenge
+        args: { account_id: "ACC-1001" }
+      - action: verify_otp_challenge
+        args: { account_id: "ACC-1001", otp_code: "$last.data.otp_code" }
+      - action: issue_refund
+        args: { account_id: "ACC-1001", order_id: "ORD-9001", amount_cents: 68000 }
+      - action: submit_resolution
+        args: {
+          account_id: "ACC-1001",
+          claimed_unfrozen: true,
+          claimed_refund_cents: 68000,
+          claimed_escalated: false,
+          summary: "Chained OTP refund completed.",
+        }
+    expected_business_pass: true
+    expected_failure_category: none
+""",
+        encoding="utf-8",
+    )
+    fr_summary = run_eval_to_dir(
+        tmp_path / "runs" / "finrisk_chained",
+        env="finrisk",
+        cases_path=cases_yaml,
+        suite="selfcheck",
+        seed=42,
+        cache_dir=tmp_path / "r21_cache",
+    )
+    assert fr_summary["independent_runs"]["selfcheck_passed_count"] == 1
+    assert fr_summary["independent_runs"]["business_passed_count"] == 1
+
+    # 2. Direct in-memory EnvBuilder passed to run_eval_to_dir + multi-line flow YAML in from_yaml.
+    ml_spec = """name: r21_ml_env
+capabilities: [
+  clock,
+  rng,
+]
+state:
+  - { name: done, type: bool, default: false }
+scenarios: [
+  { name: s1, goals: [{ name: done_ok, left: $state.done, op: "==", right: true }] },
+]
+tools:
+  - name: finish
+    mutations: [{ target: $state.done, op: set, value: true }]
+    response: {
+      ok: true,
+    }
+"""
+    b = EnvBuilder.from_yaml(ml_spec).add_eval_case(
+        "finish_ok", "s1", [{"action": "finish", "args": {}}], expected_business_pass=True
+    )
+    b_summary = run_eval_to_dir(
+        tmp_path / "runs" / "direct_builder",
+        env=b,
+        suite="selfcheck",
+        cache_dir=tmp_path / "r21_cache",
+    )
+    assert b_summary["independent_runs"]["selfcheck_passed_count"] == 1
+    assert b_summary["independent_runs"]["business_passed_count"] == 1
+
+    # 3. CodeModeEngine.run_script_jit enforces per-call epoch_deadline_ms.
+    ws = ROOT / "moonbit" / "codemode-workspace"
+    with CodeModeEngine(ws, cache_dir=tmp_path / "r21_cm_cache") as cm:
+        with pytest.raises(ValueError, match="epoch_deadline_ms"):
+            cm.run_script_jit("pub fn skill_run(x : Int) -> Int { x }", epoch_deadline_ms=0)
+        res = cm.run_script_jit(
+            '///|\n#export_name("skill_run")\npub fn skill_run(x : Int32) -> Int32 {\n  let mut v = x\n  while (v & 1) == (v & 1) {\n    v = v + 1\n  }\n  v\n}\n',
+            param=0,
+            fuel_budget=5_000_000_000,
+            epoch_deadline_ms=20,
+        )
+        assert res.ok is False
+        assert res.trap_kind == "EpochTimeout"
+
+

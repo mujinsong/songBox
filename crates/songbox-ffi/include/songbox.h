@@ -158,11 +158,17 @@ char* songbox_codemode_check_and_distill(SongBoxCodeMode* engine, const char* sc
 /* Compiles/promotes script_src to .cwasm and executes skill_run(param); returns CodeModeExecResult JSON. */
 char* songbox_codemode_run_jit(SongBoxCodeMode* engine, const char* script_src, int32_t param, uint64_t fuel_budget);
 
+/* Compiles/promotes script_src and executes skill_run(param) with explicit wall-clock epoch deadline in ms (0 = default). */
+char* songbox_codemode_run_jit_with_options(SongBoxCodeMode* engine, const char* script_src, int32_t param, uint64_t fuel_budget, uint64_t epoch_deadline_ms);
+
 /* Returns number of cached JIT skills held in memory. */
 uint64_t songbox_codemode_cached_count(SongBoxCodeMode* engine);
 
 /* Handles an MCP JSON-RPC 2.0 request against a sandboxed env. */
 char* songbox_handle_mcp_rpc(SongBoxPool* pool, const char* skill_dir, uint64_t env_id, const char* request_json, uint64_t fuel_budget);
+
+/* Handles an MCP JSON-RPC 2.0 request with explicit Fuel and wall-clock epoch deadline in ms (0 = default). */
+char* songbox_handle_mcp_rpc_with_options(SongBoxPool* pool, const char* skill_dir, uint64_t env_id, const char* request_json, uint64_t fuel_budget, uint64_t epoch_deadline_ms);
 
 /* Returns pool and OpenTelemetry metrics JSON snapshot. */
 char* songbox_pool_metrics(SongBoxPool* pool);

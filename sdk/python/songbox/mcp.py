@@ -47,16 +47,30 @@ class McpSandboxServer:
         env_id: int,
         *,
         fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
     ) -> None:
         self.pool = pool
         self.skill_dir = Path(skill_dir)
         self.env_id = env_id
         self.fuel_budget = fuel_budget
+        self.epoch_deadline_ms = epoch_deadline_ms
         self.package = SkillPackage.from_dir(self.skill_dir)
 
-    def handle_request(self, request: str | Dict[str, Any] | List[Dict[str, Any]]) -> Any:
+    def handle_request(
+        self,
+        request: str | Dict[str, Any] | List[Dict[str, Any]],
+        *,
+        fuel_budget: Optional[int] = None,
+        epoch_deadline_ms: Optional[int] = None,
+    ) -> Any:
         return self.pool.handle_mcp_rpc(
-            self.skill_dir, self.env_id, request, fuel_budget=self.fuel_budget
+            self.skill_dir,
+            self.env_id,
+            request,
+            fuel_budget=self.fuel_budget if fuel_budget is None else fuel_budget,
+            epoch_deadline_ms=(
+                self.epoch_deadline_ms if epoch_deadline_ms is None else epoch_deadline_ms
+            ),
         )
 
     def serve_stdio(self) -> None:

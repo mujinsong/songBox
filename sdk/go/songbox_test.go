@@ -1079,6 +1079,59 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 			t.Fatalf("StepBatchSameActionWithOptions[%d] expected EpochTimeout + RolledBack, got %+v", i, o)
 		}
 	}
+
+	// Round 20: HandleMCPRPCWithOptions enforces wall-clock EpochDeadlineMs and reports meta.trap_kind.
+	r20SkillDir := t.TempDir()
+	r20SkillMD := "---\nname: r20-loop\nversion: 0.1.0\ncapabilities: [clock]\n---\n\n## Tools\n\n- `__test_infinite_loop`: `{\"type\":\"object\",\"properties\":{}}` — Infinite loop test\n"
+	if err := os.WriteFile(filepath.Join(r20SkillDir, "SKILL.md"), []byte(r20SkillMD), 0o600); err != nil {
+		t.Fatalf("write r20 SKILL.md failed: %v", err)
+	}
+	mcpRespRaw, err := snapCfgPool.HandleMCPRPCWithOptions(
+		r20SkillDir,
+		r19Envs[0],
+		`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"__test_infinite_loop","arguments":{}}}`,
+		batchOpts,
+	)
+	if err != nil {
+		t.Fatalf("HandleMCPRPCWithOptions failed: %v", err)
+	}
+	var mcpResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Meta    struct {
+				RolledBack bool    `json:"rolled_back"`
+				TrapKind   *string `json:"trap_kind"`
+			} `json:"meta"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(mcpRespRaw), &mcpResp); err != nil {
+		t.Fatalf("unmarshal mcp response failed: %v raw=%s", err, mcpRespRaw)
+	}
+	if !mcpResp.Result.IsError || !mcpResp.Result.Meta.RolledBack || mcpResp.Result.Meta.TrapKind == nil || *mcpResp.Result.Meta.TrapKind != "EpochTimeout" {
+		t.Fatalf("expected MCP EpochTimeout + rolled_back, got %s", mcpRespRaw)
+	}
+
+	// Round 21: CodeModeEngine.RunScriptJITWithOptions enforces per-call EpochDeadlineMs.
+	cmR21, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir: wsCopy,
+		CacheDir:     t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine r21 failed: %v", err)
+	}
+	defer cmR21.Close()
+	loopRes, err = cmR21.RunScriptJITWithOptions(
+		"///|\n#export_name(\"skill_run\")\npub fn skill_run(x : Int32) -> Int32 {\n  let mut v = x\n  while (v & 1) == (v & 1) {\n    v = v + 1\n  }\n  v\n}\n",
+		0,
+		5_000_000_000,
+		20,
+	)
+	if err != nil {
+		t.Fatalf("RunScriptJITWithOptions failed: %v", err)
+	}
+	if loopRes.OK || loopRes.TrapKind == nil || *loopRes.TrapKind != "EpochTimeout" {
+		t.Fatalf("expected CodeMode EpochTimeout, got %+v", loopRes)
+	}
 }
 
 func fmtString(v any) string {

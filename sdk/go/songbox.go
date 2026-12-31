@@ -1373,6 +1373,11 @@ func (c *CodeModeEngine) CheckAndDistill(scriptSrc string) (DistilledDiagnostics
 
 // RunScriptJIT compiles/promotes scriptSrc to .cwasm and executes skill_run(param).
 func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget uint64) (CodeModeExecResult, error) {
+	return c.RunScriptJITWithOptions(scriptSrc, param, fuelBudget, 0)
+}
+
+// RunScriptJITWithOptions compiles/promotes scriptSrc and executes skill_run(param) with explicit Fuel and EpochDeadlineMs limits.
+func (c *CodeModeEngine) RunScriptJITWithOptions(scriptSrc string, param int32, fuelBudget uint64, epochDeadlineMs uint64) (CodeModeExecResult, error) {
 	if err := c.checkOpen(); err != nil {
 		return CodeModeExecResult{}, err
 	}
@@ -1380,7 +1385,13 @@ func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget 
 	defer C.free(unsafe.Pointer(cs))
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	raw := C.songbox_codemode_run_jit(c.ptr, cs, C.int32_t(param), C.uint64_t(fuelBudget))
+	raw := C.songbox_codemode_run_jit_with_options(
+		c.ptr,
+		cs,
+		C.int32_t(param),
+		C.uint64_t(fuelBudget),
+		C.uint64_t(epochDeadlineMs),
+	)
 	if raw == nil {
 		return CodeModeExecResult{}, lastError()
 	}
@@ -1411,6 +1422,31 @@ func (p *Pool) HandleMCPRPC(skillDir string, envID uint64, requestJSON string, f
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_handle_mcp_rpc(p.ptr, cDir, C.uint64_t(envID), cReq, C.uint64_t(fuelBudget))
+	if raw == nil {
+		return "", lastError()
+	}
+	return takeCString(raw), nil
+}
+
+// HandleMCPRPCWithOptions serves one MCP JSON-RPC 2.0 request with explicit Fuel and EpochDeadlineMs limits.
+func (p *Pool) HandleMCPRPCWithOptions(skillDir string, envID uint64, requestJSON string, opts StepOptions) (string, error) {
+	if err := p.checkOpen(); err != nil {
+		return "", err
+	}
+	cDir := C.CString(skillDir)
+	cReq := C.CString(requestJSON)
+	defer C.free(unsafe.Pointer(cDir))
+	defer C.free(unsafe.Pointer(cReq))
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	raw := C.songbox_handle_mcp_rpc_with_options(
+		p.ptr,
+		cDir,
+		C.uint64_t(envID),
+		cReq,
+		C.uint64_t(opts.FuelBudget),
+		C.uint64_t(opts.EpochDeadlineMs),
+	)
 	if raw == nil {
 		return "", lastError()
 	}

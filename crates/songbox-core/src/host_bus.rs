@@ -244,10 +244,15 @@ impl HostCtx {
     }
 
     pub fn reseed_branch(&mut self, branch_idx: u64) {
-        let derived = self
+        let mut z = self
             .rng_seed
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(branch_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            .wrapping_add(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(branch_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            .wrapping_add((self.rng.get_word_pos() as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+            .wrapping_add(self.logical_clock_ms.rotate_left(17));
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let derived = z ^ (z >> 31);
         self.rng_seed = derived;
         self.rng = ChaCha8Rng::seed_from_u64(derived);
     }

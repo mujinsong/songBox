@@ -977,7 +977,7 @@ impl PySandboxPool {
             .map_err(py_err)
     }
 
-    #[pyo3(signature = (skill_dir, env_id, request_json, fuel_budget = None))]
+    #[pyo3(signature = (skill_dir, env_id, request_json, fuel_budget = None, epoch_deadline_ms = None))]
     fn handle_mcp_rpc(
         &self,
         py: Python<'_>,
@@ -985,12 +985,15 @@ impl PySandboxPool {
         env_id: u64,
         request_json: &str,
         fuel_budget: Option<u64>,
+        epoch_deadline_ms: Option<u64>,
     ) -> PyResult<String> {
         let pool = self.pool()?;
         let dir = skill_dir.to_string();
         let req = request_json.to_string();
-        py.allow_threads(|| pool.handle_mcp_rpc(dir, env_id, &req, fuel_budget))
-            .map_err(py_err)
+        py.allow_threads(|| {
+            pool.handle_mcp_rpc_with_options(dir, env_id, &req, fuel_budget, epoch_deadline_ms)
+        })
+        .map_err(py_err)
     }
 }
 
@@ -1079,18 +1082,21 @@ impl PyCodeModeEngine {
         serde_json::to_string(&diag).map_err(py_err)
     }
 
-    #[pyo3(signature = (script_src, param = 0, fuel_budget = 2000000))]
+    #[pyo3(signature = (script_src, param = 0, fuel_budget = 2000000, epoch_deadline_ms = None))]
     fn run_script_jit(
         &self,
         py: Python<'_>,
         script_src: &str,
         param: i32,
         fuel_budget: u64,
+        epoch_deadline_ms: Option<u64>,
     ) -> PyResult<String> {
         let engine = self.engine()?;
         let src = script_src.to_string();
         let out = py
-            .allow_threads(|| engine.run_script_jit(&src, param, fuel_budget))
+            .allow_threads(|| {
+                engine.run_script_jit_with_options(&src, param, fuel_budget, epoch_deadline_ms)
+            })
             .map_err(py_err)?;
         serde_json::to_string(&out).map_err(py_err)
     }

@@ -1704,6 +1704,17 @@ pub unsafe extern "C" fn songbox_codemode_run_jit(
     param: i32,
     fuel_budget: u64,
 ) -> *mut c_char {
+    songbox_codemode_run_jit_with_options(engine, script_src, param, fuel_budget, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_codemode_run_jit_with_options(
+    engine: *mut SongBoxCodeMode,
+    script_src: *const c_char,
+    param: i32,
+    fuel_budget: u64,
+    epoch_deadline_ms: u64,
+) -> *mut c_char {
     clear_last_error();
     let res = catch_unwind(AssertUnwindSafe(|| {
         if engine.is_null() {
@@ -1715,9 +1726,14 @@ pub unsafe extern "C" fn songbox_codemode_run_jit(
         } else {
             fuel_budget
         };
+        let deadline = if epoch_deadline_ms == 0 {
+            None
+        } else {
+            Some(epoch_deadline_ms)
+        };
         let out = (*engine)
             .0
-            .run_script_jit(src, param, fuel)
+            .run_script_jit_with_options(src, param, fuel, deadline)
             .map_err(|e| e.to_string())?;
         serde_json::to_string(&out).map_err(|e| e.to_string())
     }));
@@ -1728,7 +1744,7 @@ pub unsafe extern "C" fn songbox_codemode_run_jit(
             std::ptr::null_mut()
         }
         Err(_) => {
-            set_last_error("panic in songbox_codemode_run_jit");
+            set_last_error("panic in songbox_codemode_run_jit_with_options");
             std::ptr::null_mut()
         }
     }
@@ -1775,6 +1791,50 @@ pub unsafe extern "C" fn songbox_handle_mcp_rpc(
         }
         Err(_) => {
             set_last_error("panic in songbox_handle_mcp_rpc");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn songbox_handle_mcp_rpc_with_options(
+    pool: *mut SongBoxPool,
+    skill_dir: *const c_char,
+    env_id: u64,
+    request_json: *const c_char,
+    fuel_budget: u64,
+    epoch_deadline_ms: u64,
+) -> *mut c_char {
+    clear_last_error();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pool.is_null() {
+            return Err("null pool".to_string());
+        }
+        let dir = read_c_str(skill_dir, "skill_dir")?;
+        let req = read_c_str(request_json, "request_json")?;
+        let fuel = if fuel_budget == 0 {
+            None
+        } else {
+            Some(fuel_budget)
+        };
+        let deadline = if epoch_deadline_ms == 0 {
+            None
+        } else {
+            Some(epoch_deadline_ms)
+        };
+        (*pool)
+            .0
+            .handle_mcp_rpc_with_options(dir, env_id, req, fuel, deadline)
+            .map_err(|e| e.to_string())
+    }));
+    match res {
+        Ok(Ok(s)) => to_c_string(s),
+        Ok(Err(e)) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            set_last_error("panic in songbox_handle_mcp_rpc_with_options");
             std::ptr::null_mut()
         }
     }
