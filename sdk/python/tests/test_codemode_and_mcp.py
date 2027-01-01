@@ -221,6 +221,28 @@ pub fn skill_run(seed : Int32) -> Int32 {
     assert reloaded.cache_hit is True
     assert reloaded.return_value == 120017
 
+    # Round 23: check_and_distill, self_heal_loop, and run_atomic_workflow all succeed offline.
+    diag = cm2.check_and_distill(script)
+    assert diag.ok is True
+    assert diag.check_latency_ms == 0.0
+    heal_res, heal_hist = cm2.self_heal_loop(script, lambda s, _d: s, param=11)
+    assert heal_res.ok is True and heal_res.return_value == 120011 and len(heal_hist) == 1
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r23_cm_pool", num_workers=1)
+    try:
+        [env_id] = pool.create_envs(1, base_seed=33)
+        wf = cm2.run_atomic_workflow(
+            pool,
+            env_id,
+            script,
+            lambda ex: [{"action": "lookup_customer", "args": {"user_id": "USR-1001"}}],
+            param=7,
+        )
+        assert wf["ok"] is True
+        assert wf["stage"] == "committed"
+        assert wf["exec"].return_value == 120007
+    finally:
+        pool.close()
+
 
 def test_skill_least_privilege_policy_mbti_and_mcp_lifecycle(tmp_path):
     pkg = SkillPackage.from_dir(SKILL_DIR)

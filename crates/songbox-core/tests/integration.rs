@@ -4051,3 +4051,207 @@ pub fn skill_run(x : Int32) -> Int32 {
     assert_eq!(res.trap_kind.as_deref(), Some("EpochTimeout"));
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round22_checked_i64_overflow_atomic_rollback_and_yaml_block_scalar_tabs() {
+    use songbox_core::{build_env_wasm_from_str, parse_yaml_or_json, BuildEnvOptions, EnvSpec};
+
+    // 1. YAML block scalars preserve literal tabs, blank/comment tabs are allowed,
+    //    and structural / block-indent tabs are still rejected.
+    let tab_yaml = concat!(
+        "name: r22-overflow-tabs\n",
+        "\t# tab-indented comment is valid\n",
+        "\t\t\n",
+        "description: |-\n",
+        "  col1\tcol2\n",
+        "  \tleading_tab_content\n",
+        "  \n",
+        "\t\n",
+        "  row2\tval2\n",
+        "capabilities: [clock, outbox]\n",
+        "state:\n",
+        "  - { name: balance, type: i64, default: 1000 }\n",
+        "  - { name: tx_count, type: i64, default: 0 }\n",
+        "scenarios:\n",
+        "  - name: ledger_check\n",
+        "    goals:\n",
+        "      - { name: ok_bal, left: $state.balance, op: eq, right: 1500 }\n",
+        "tools:\n",
+        "  - name: credit_account\n",
+        "    params:\n",
+        "      - { name: amount, type: i64 }\n",
+        "    mutations:\n",
+        "      - { target: $state.tx_count, op: add, value: 1 }\n",
+        "      - { target: $state.balance, op: add, value: $arg.amount }\n",
+        "    set_milestones: [mutated]\n",
+        "    host_effects:\n",
+        "      - kind: emit_outbox\n",
+        "        topic: ledger.credit\n",
+        "        fields:\n",
+        "          amount: $arg.amount\n",
+        "    response: { ok: true, balance: $state.balance, tx_count: $state.tx_count }\n",
+        "  - name: debit_account\n",
+        "    params:\n",
+        "      - { name: amount, type: i64 }\n",
+        "    mutations:\n",
+        "      - { target: $state.tx_count, op: add, value: 1 }\n",
+        "      - { target: $state.balance, op: sub, value: $arg.amount }\n",
+        "    set_milestones: [debited]\n",
+        "    host_effects:\n",
+        "      - kind: emit_outbox\n",
+        "        topic: ledger.debit\n",
+        "        fields:\n",
+        "          amount: $arg.amount\n",
+        "    response: { ok: true, balance: $state.balance, tx_count: $state.tx_count }\n",
+    );
+
+    let parsed = parse_yaml_or_json(tab_yaml).expect("parse YAML with block scalar literal tabs");
+    assert_eq!(
+        parsed["description"],
+        "col1\tcol2\n\tleading_tab_content\n\n\nrow2\tval2"
+    );
+    let _spec = EnvSpec::from_yaml_or_json(tab_yaml).expect("validate r22 EnvSpec");
+
+    let bad_struct_tab = "\tname: bad\n";
+    let err1 = parse_yaml_or_json(bad_struct_tab).unwrap_err();
+    assert!(
+        err1.to_string()
+            .contains("tab indentation is not supported; use spaces"),
+        "unexpected structural tab error: {err1}"
+    );
+    let bad_block_tab = "description: |-\n  ok\n\tbad\n";
+    let err2 = parse_yaml_or_json(bad_block_tab).unwrap_err();
+    assert!(
+        err2.to_string()
+            .contains("tab indentation is not supported; use spaces"),
+        "unexpected block tab error: {err2}"
+    );
+
+    // 2. Compile generated MoonBit env and verify checked Int64 add/sub atomic rollback.
+    let cache_dir = temp_cache_dir("round22_overflow");
+    let out_wasm = cache_dir.join("r22_overflow.wasm");
+    let mut opts = BuildEnvOptions::new(&out_wasm);
+    opts.cache_dir = Some(cache_dir.join("builder_cache"));
+    opts.optimize = true;
+    build_env_wasm_from_str(tab_yaml, &opts).expect("compile r22 overflow env");
+
+    let mut cfg = PoolConfig::new(&out_wasm);
+    cfg.cache_dir = cache_dir.join("pool_cache");
+    cfg.num_workers = 1;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    let env_id = pool
+        .create_envs(1, 22, r#"{"scenario":"ledger_check"}"#)
+        .unwrap()[0];
+
+    let ok_step = pool
+        .step_transactional(
+            env_id,
+            r#"{"action":"credit_account","args":{"amount":500}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ok_step.status, 0, "resp={}", ok_step.response_json);
+    let ok_json: serde_json::Value = serde_json::from_str(&ok_step.response_json).unwrap();
+    assert_eq!(ok_json["balance"], 1500);
+    assert_eq!(ok_json["tx_count"], 1);
+    assert_eq!(pool.drain_outbox(env_id).unwrap().len(), 1);
+
+    let hash_before_ovf = pool.state_hash(env_id).unwrap();
+    let ovf = pool
+        .step_transactional(
+            env_id,
+            r#"{"action":"credit_account","args":{"amount":9223372036854775800}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ovf.status, 1, "expected STATUS_DOMAIN_ERR, got {ovf:?}");
+    assert!(
+        ovf.response_json.contains("ARITHMETIC_OVERFLOW"),
+        "expected ARITHMETIC_OVERFLOW, got {}",
+        ovf.response_json
+    );
+    assert_eq!(
+        pool.state_hash(env_id).unwrap(),
+        hash_before_ovf,
+        "prior tx_count mutation and milestones must roll back atomically on Add overflow"
+    );
+    assert_eq!(
+        pool.drain_outbox(env_id).unwrap().len(),
+        0,
+        "overflow must not emit outbox event"
+    );
+
+    // Move balance negative cleanly, then trigger Int64::MIN underflow on Sub.
+    let neg_step = pool
+        .step_transactional(
+            env_id,
+            r#"{"action":"debit_account","args":{"amount":9223372036854775807}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(neg_step.status, 0, "resp={}", neg_step.response_json);
+    assert_eq!(pool.drain_outbox(env_id).unwrap().len(), 1);
+
+    let hash_before_udf = pool.state_hash(env_id).unwrap();
+    let udf = pool
+        .step_transactional(
+            env_id,
+            r#"{"action":"debit_account","args":{"amount":9223372036854775807}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(udf.status, 1, "expected STATUS_DOMAIN_ERR, got {udf:?}");
+    assert!(
+        udf.response_json.contains("ARITHMETIC_OVERFLOW"),
+        "expected ARITHMETIC_OVERFLOW on Sub underflow, got {}",
+        udf.response_json
+    );
+    assert_eq!(
+        pool.state_hash(env_id).unwrap(),
+        hash_before_udf,
+        "prior tx_count mutation and milestones must roll back atomically on Sub underflow"
+    );
+    assert_eq!(pool.drain_outbox(env_id).unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_round23_codemode_check_and_distill_offline_skill_cache_hit() {
+    let cache_dir = temp_cache_dir("round23_cm_offline");
+    let ws = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("moonbit")
+        .join("codemode-workspace");
+    let cm1 = CodeModeEngine::new(&ws, &cache_dir, "moon", None).expect("cm1 init");
+    let script = r#"
+///|
+#export_name("skill_run")
+pub fn skill_run(x : Int32) -> Int32 {
+  x + 41
+}
+"#;
+    let first = cm1
+        .run_script_jit(script, 1, 100_000)
+        .expect("cm1 cold compile");
+    assert!(first.ok);
+    assert_eq!(first.return_value, 42);
+
+    // A brand-new engine without a moon binary serves check_and_distill from disk cache.
+    let cm2 =
+        CodeModeEngine::new(&ws, &cache_dir, "/nonexistent/moon_binary", None).expect("cm2 init");
+    let diag = cm2
+        .check_and_distill(script)
+        .expect("offline check_and_distill cache hit");
+    assert!(diag.ok);
+    assert_eq!(diag.error_count, 0);
+    assert_eq!(diag.check_latency_ms, 0.0);
+    assert_eq!(diag.compact_prompt, "OK");
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}

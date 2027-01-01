@@ -28,9 +28,11 @@ type PoolConfig struct {
 	MaxTrajectoryRecords   *uint64 `json:"max_trajectory_records,omitempty"`
 	DefaultFuelBudget      uint64  `json:"default_fuel_budget,omitempty"`
 	DefaultEpochDeadlineMs uint64 `json:"default_epoch_deadline_ms,omitempty"`
-	BaseClockMs            uint64 `json:"base_clock_ms,omitempty"`
-	ClockStepDeltaMs       uint64 `json:"clock_step_delta_ms,omitempty"`
-	EagerStateHash         bool   `json:"eager_state_hash,omitempty"`
+	BaseClockMs            uint64  `json:"base_clock_ms,omitempty"`
+	ClockStepDeltaMs       uint64  `json:"clock_step_delta_ms,omitempty"`
+	BaseClockMsPtr         *uint64 `json:"-"`
+	ClockStepDeltaMsPtr    *uint64 `json:"-"`
+	EagerStateHash         bool    `json:"eager_state_hash,omitempty"`
 	Codec                  string `json:"codec,omitempty"`
 	SkillDir               string `json:"skill_dir,omitempty"`
 	AllowClock             *bool  `json:"allow_clock,omitempty"`
@@ -38,6 +40,44 @@ type PoolConfig struct {
 	AllowMemFS             *bool  `json:"allow_memfs,omitempty"`
 	AllowHTTP              *bool  `json:"allow_http,omitempty"`
 	AllowOutbox            *bool  `json:"allow_outbox,omitempty"`
+}
+
+// Uint64Ptr returns a pointer to v for optional zero-capable SDK config fields.
+func Uint64Ptr(v uint64) *uint64 {
+	return &v
+}
+
+// BoolPtr returns a pointer to v for optional boolean SDK config fields.
+func BoolPtr(v bool) *bool {
+	return &v
+}
+
+// MarshalJSON preserves explicit zero values supplied via BaseClockMsPtr / ClockStepDeltaMsPtr.
+func (cfg PoolConfig) MarshalJSON() ([]byte, error) {
+	type poolConfigAlias PoolConfig
+	type poolConfigWire struct {
+		poolConfigAlias
+		BaseClockMs      *uint64 `json:"base_clock_ms,omitempty"`
+		ClockStepDeltaMs *uint64 `json:"clock_step_delta_ms,omitempty"`
+	}
+	wire := poolConfigWire{
+		poolConfigAlias: poolConfigAlias(cfg),
+	}
+	if cfg.BaseClockMsPtr != nil {
+		v := *cfg.BaseClockMsPtr
+		wire.BaseClockMs = &v
+	} else if cfg.BaseClockMs != 0 {
+		v := cfg.BaseClockMs
+		wire.BaseClockMs = &v
+	}
+	if cfg.ClockStepDeltaMsPtr != nil {
+		v := *cfg.ClockStepDeltaMsPtr
+		wire.ClockStepDeltaMs = &v
+	} else if cfg.ClockStepDeltaMs != 0 {
+		v := cfg.ClockStepDeltaMs
+		wire.ClockStepDeltaMs = &v
+	}
+	return json.Marshal(wire)
 }
 
 // StepOutcome captures the result, telemetry, and state hashes of one Wasm transition.

@@ -596,31 +596,54 @@ impl PySandboxPool {
 
         // Pack all distinct action strings into one contiguous arena buffer to eliminate
         // per-element `Arc<str>` allocations and atomic refcount traffic on large batches.
-        // Hold a strong `Bound<'_, PyString>` reference to the last cached string so lazy
-        // generators cannot trigger CPython pymalloc pointer-reuse ABA corruption.
+        // Hold strong `Py<PyAny>` references in a 4-slot ring buffer so alternating
+        // shared strings/dicts skip redundant serialization without pymalloc pointer ABA.
         let mut arena = String::with_capacity(env_ids.len().min(64) * 64);
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(env_ids.len());
-        let mut last_str: Option<Py<PyString>> = None;
-        let mut last_span: (usize, usize) = (0, 0);
+        let mut memo: [Option<(Py<PyAny>, (usize, usize))>; 4] = [None, None, None, None];
+        let mut memo_cursor = 0usize;
         let mut json_dumps: Option<Bound<'_, PyAny>> = None;
         let mut dumps_kw: Option<Bound<'_, PyDict>> = None;
 
-        let mut push_item = |item: Bound<'_, PyAny>| -> PyResult<()> {
-            if let Some(ref prev) = last_str {
-                if item.as_ptr() == prev.as_ptr() {
-                    spans.push(last_span);
-                    return Ok(());
+        let mut push_item = |item: Bound<'_, PyAny>, allow_dict_memo: bool| -> PyResult<()> {
+            let is_exact_str = item.is_exact_instance_of::<PyString>();
+            let is_memo_dict = allow_dict_memo && item.is_exact_instance_of::<PyDict>();
+            if is_exact_str || is_memo_dict {
+                let ptr = item.as_ptr();
+                for entry in memo.iter().flatten() {
+                    if entry.0.as_ptr() == ptr {
+                        spans.push(entry.1);
+                        return Ok(());
+                    }
                 }
             }
-            if item.is_exact_instance_of::<PyString>() {
+            if is_exact_str {
                 let py_str = item.downcast::<PyString>()?;
                 let s = py_str.to_cow()?;
                 let start = arena.len();
                 arena.push_str(s.as_ref());
                 let span = (start, arena.len());
-                last_str = Some(py_str.clone().unbind());
-                last_span = span;
+                memo[memo_cursor] = Some((item.unbind(), span));
+                memo_cursor = (memo_cursor + 1) & 3;
                 spans.push(span);
+            } else if is_memo_dict {
+                let start = arena.len();
+                if write_py_json_to_buf(&item, &mut arena, 0)? {
+                    let span = (start, arena.len());
+                    memo[memo_cursor] = Some((item.unbind(), span));
+                    memo_cursor = (memo_cursor + 1) & 3;
+                    spans.push(span);
+                } else {
+                    arena.truncate(start);
+                    let span = encode_py_action_into(
+                        py,
+                        &item,
+                        &mut arena,
+                        &mut json_dumps,
+                        &mut dumps_kw,
+                    )?;
+                    spans.push(span);
+                }
             } else {
                 let span = encode_py_action_into(
                     py,
@@ -630,7 +653,6 @@ impl PySandboxPool {
                     &mut dumps_kw,
                 )?;
                 spans.push(span);
-                last_str = None;
             }
             Ok(())
         };
@@ -640,14 +662,14 @@ impl PySandboxPool {
                 return Err(py_err("env_ids and actions lengths must match"));
             }
             for item in py_list.iter() {
-                push_item(item)?;
+                push_item(item, true)?;
             }
         } else if let Ok(py_tuple) = actions.downcast::<PyTuple>() {
             if py_tuple.len() != env_ids.len() {
                 return Err(py_err("env_ids and actions lengths must match"));
             }
             for item in py_tuple.iter() {
-                push_item(item)?;
+                push_item(item, true)?;
             }
         } else {
             let mut seen = 0usize;
@@ -655,7 +677,7 @@ impl PySandboxPool {
                 if seen >= env_ids.len() {
                     return Err(py_err("env_ids and actions lengths must match"));
                 }
-                push_item(item?)?;
+                push_item(item?, false)?;
                 seen += 1;
             }
             if seen != env_ids.len() {

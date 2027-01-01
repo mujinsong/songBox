@@ -1362,10 +1362,38 @@ impl CodeModeEngine {
         Ok(())
     }
 
+    fn compute_skill_hash(&self, script_src: &str) -> String {
+        let mut skill_hasher = blake3::Hasher::new();
+        skill_hasher.update(b"songbox:jit:v2:");
+        skill_hasher.update(self.workspace_fingerprint.as_bytes());
+        skill_hasher.update(b":");
+        skill_hasher.update(script_src.as_bytes());
+        skill_hasher.finalize().to_hex().to_string()
+    }
+
+    fn has_cached_skill(&self, skill_hash: &str) -> bool {
+        if self.skill_cache.lock().contains_key(skill_hash) {
+            return true;
+        }
+        let disk_wasm_path = self.skills_dir.join(format!("{skill_hash}.wasm"));
+        is_safe_cached_file(&disk_wasm_path)
+    }
+
     pub fn check_and_distill(&self, script_src: &str) -> Result<DistilledDiagnostics> {
         let max_bytes = self.max_script_bytes.load(Ordering::Relaxed);
         if script_src.len() > max_bytes {
             return Ok(self.script_too_large_diag(script_src.len()));
+        }
+        let skill_hash = self.compute_skill_hash(script_src);
+        if self.has_cached_skill(&skill_hash) {
+            return Ok(DistilledDiagnostics {
+                ok: true,
+                check_latency_ms: 0.0,
+                error_count: 0,
+                compact_prompt: "OK".to_string(),
+                estimated_tokens: 1,
+                items: Vec::new(),
+            });
         }
         let _guard = self.workspace_lock.lock();
         let script_path = self.script_path();
@@ -1464,12 +1492,7 @@ impl CodeModeEngine {
                 diagnostics: Some(self.script_too_large_diag(script_src.len())),
             });
         }
-        let mut skill_hasher = blake3::Hasher::new();
-        skill_hasher.update(b"songbox:jit:v2:");
-        skill_hasher.update(self.workspace_fingerprint.as_bytes());
-        skill_hasher.update(b":");
-        skill_hasher.update(script_src.as_bytes());
-        let skill_hash = skill_hasher.finalize().to_hex().to_string();
+        let skill_hash = self.compute_skill_hash(script_src);
 
         if let Some(skill) = self.skill_cache.lock().get(&skill_hash).cloned() {
             let (ret, trap_kind, fuel_used, exec_us) =

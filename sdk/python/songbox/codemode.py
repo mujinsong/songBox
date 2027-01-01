@@ -187,41 +187,52 @@ class CodeModeEngine:
         fuel_budget: int = 2_000_000,
         epoch_deadline_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Step 3 of Code Mode: static check -> snapshot -> execute -> atomic rollback on fault."""
+        """Step 3 of Code Mode: JIT cache/compile check -> snapshot -> execute -> atomic rollback on fault."""
         if int(fuel_budget) <= 0:
             raise ValueError("fuel_budget must be positive")
         if epoch_deadline_ms is not None and int(epoch_deadline_ms) <= 0:
             raise ValueError("epoch_deadline_ms must be positive")
-        diag = self.check_and_distill(script_src)
-        if not diag.ok:
-            return {
-                "ok": False,
-                "stage": "static_check",
-                "rolled_back": False,
-                "trap_kind": None,
-                "diagnostics": diag,
-                "exec": None,
-                "steps": [],
-            }
-        pre_snap = pool.snapshot(env_id)
-        try:
-            exec_res = self.run_script_jit(
-                script_src,
-                param=param,
-                fuel_budget=fuel_budget,
-                epoch_deadline_ms=epoch_deadline_ms,
-            )
-            if not exec_res.ok:
-                pool.rollback(env_id, pre_snap)
+        exec_res = self.run_script_jit(
+            script_src,
+            param=param,
+            fuel_budget=fuel_budget,
+            epoch_deadline_ms=epoch_deadline_ms,
+        )
+        if not exec_res.ok:
+            if exec_res.diagnostics is not None:
                 return {
                     "ok": False,
-                    "stage": "jit_exec",
-                    "rolled_back": True,
-                    "trap_kind": exec_res.trap_kind,
+                    "stage": "static_check",
+                    "rolled_back": False,
+                    "trap_kind": None,
                     "diagnostics": exec_res.diagnostics,
-                    "exec": exec_res,
+                    "exec": None,
                     "steps": [],
                 }
+            pre_snap = pool.snapshot(env_id)
+            try:
+                pool.rollback(env_id, pre_snap)
+            finally:
+                pool.remove_snapshot(pre_snap)
+            return {
+                "ok": False,
+                "stage": "jit_exec",
+                "rolled_back": True,
+                "trap_kind": exec_res.trap_kind,
+                "diagnostics": None,
+                "exec": exec_res,
+                "steps": [],
+            }
+        diag = DistilledDiagnostics(
+            ok=True,
+            check_latency_ms=exec_res.compile_ms,
+            error_count=0,
+            compact_prompt="OK",
+            estimated_tokens=1,
+            items=[],
+        )
+        pre_snap = pool.snapshot(env_id)
+        try:
             steps = []
             try:
                 for action in actions_builder(exec_res):

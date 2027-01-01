@@ -300,6 +300,7 @@ def run_scripted_episode(
     parent_snapshot_id: Optional[int] = None,
     seed_offset: Optional[int] = None,
     start_step_idx: int = 1,
+    initial_last_outcome: Optional[StepOutcome] = None,
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], set[str]]:
     """Run one deterministic episode on a real Wasm env with guaranteed cleanup and ATIF capture."""
     owns_env = existing_env_id is None
@@ -311,7 +312,7 @@ def run_scripted_episode(
     t0 = time.perf_counter()
     secret_bag: set[str] = set()
     steps: List[Dict[str, Any]] = []
-    last_outcome: Optional[StepOutcome] = None
+    last_outcome: Optional[StepOutcome] = initial_last_outcome
     last_trap: Optional[str] = None
     any_prune = False
     tool_error: Optional[str] = None
@@ -1747,11 +1748,23 @@ def run_declarative_fork_comparison(
         [parent_env] = pool.create_envs(
             1, base_seed=seed, init_config={"scenario": scenario}
         )
-        for step_idx, act in enumerate(prefix_actions, start=1):
-            out = pool.step_transactional(parent_env, act)
+        last_prefix_out: Optional[StepOutcome] = None
+        for step_idx, raw_act in enumerate(prefix_actions, start=1):
+            last_resp = last_prefix_out.response if last_prefix_out is not None else None
+            resolved_act = {
+                "action": raw_act["action"],
+                "args": _resolve_dynamic_arg(raw_act.get("args", {}), last_resp),
+            }
+            out = pool.step_transactional(parent_env, resolved_act)
             common_prefix.append(
-                _record_step(step_idx, act, out, redact=redact, secret_bag=secret_bag)
+                _record_step(step_idx, resolved_act, out, redact=redact, secret_bag=secret_bag)
             )
+            if out.trap_kind is not None or out.status != 0:
+                raise ValueError(
+                    f"fork_experiment.common_prefix[{step_idx - 1}] ('{resolved_act['action']}') "
+                    f"failed before snapshot (status={out.status}, trap_kind={out.trap_kind})."
+                )
+            last_prefix_out = out
         parent_snap = pool.snapshot(parent_env)
         parent_hash_before = pool.state_hash(parent_env)
 
@@ -1778,6 +1791,7 @@ def run_declarative_fork_comparison(
             parent_snapshot_id=parent_snap,
             seed_offset=seed_off,
             start_step_idx=prefix_len + 1,
+            initial_last_outcome=last_prefix_out,
         )
         secret_bag.update(sec_a)
         rec_b, atif_b, sec_b = run_scripted_episode(
@@ -1797,6 +1811,7 @@ def run_declarative_fork_comparison(
             parent_snapshot_id=parent_snap,
             seed_offset=seed_off,
             start_step_idx=prefix_len + 1,
+            initial_last_outcome=last_prefix_out,
         )
         secret_bag.update(sec_b)
         rec_c, atif_c, sec_c = run_scripted_episode(
@@ -1816,6 +1831,7 @@ def run_declarative_fork_comparison(
             parent_snapshot_id=parent_snap,
             seed_offset=seed_off,
             start_step_idx=prefix_len + 1,
+            initial_last_outcome=last_prefix_out,
         )
         secret_bag.update(sec_c)
 

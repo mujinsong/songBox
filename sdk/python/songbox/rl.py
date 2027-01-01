@@ -112,6 +112,7 @@ class GRPOGroupRunner:
         record_atif: bool = False,
         agent_name: Optional[str] = None,
         model_name: Optional[str] = None,
+        initial_last_outcome: Optional[StepOutcome] = None,
     ) -> GRPOGroupResult:
         """Fork `group_size` branches from `env_id`, step active survivors in parallel,
         prune compliance-violating/trapped branches immediately, score survivors in-memory,
@@ -124,7 +125,7 @@ class GRPOGroupRunner:
         completed = False
         try:
             active: List[int] = list(range(group_size))
-            last_outcomes: List[Optional[StepOutcome]] = [None] * group_size
+            last_outcomes: List[Optional[StepOutcome]] = [initial_last_outcome] * group_size
             pruned_mask: List[bool] = [False] * group_size
             trap_kinds: List[Optional[str]] = [None] * group_size
             steps_executed = 0
@@ -265,16 +266,19 @@ class GRPOGroupRunner:
                             f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
                         )
 
+            last_prefix_per_prompt: List[Optional[StepOutcome]] = [None] * num_prompts
             if prefix_actions_fn is not None:
                 per_prompt_prefixes = [
                     list(prefix_actions_fn(p_idx, cfg)) for p_idx, cfg in enumerate(init_configs)
                 ]
                 max_prefix = max((len(px) for px in per_prompt_prefixes), default=0)
                 for t in range(max_prefix):
+                    p_indices: List[int] = []
                     p_env_ids: List[int] = []
                     p_acts: List[str | Dict[str, Any]] = []
                     for p_idx, px in enumerate(per_prompt_prefixes):
                         if t < len(px):
+                            p_indices.append(p_idx)
                             p_env_ids.append(root_ids[p_idx])
                             p_acts.append(px[t])
                     if p_env_ids:
@@ -285,12 +289,13 @@ class GRPOGroupRunner:
                             fuel_budget=fuel_budget,
                             epoch_deadline_ms=epoch_deadline_ms,
                         )
-                        for o in prefix_outs:
+                        for p_idx, o in zip(p_indices, prefix_outs):
                             if o.status != 0 or o.trap_kind is not None:
                                 raise RuntimeError(
                                     f"prefix step failed for env {o.env_id} "
                                     f"(status={o.status}, trap={o.trap_kind}): {o.response_json}"
                                 )
+                            last_prefix_per_prompt[p_idx] = o
 
             branch_matrix: List[List[int]] = []
             for p_idx, root_id in enumerate(root_ids):
@@ -313,7 +318,9 @@ class GRPOGroupRunner:
 
             total_branches = num_prompts * group_size
             active: List[int] = list(range(total_branches))
-            last_outcomes: List[Optional[StepOutcome]] = [None] * total_branches
+            last_outcomes: List[Optional[StepOutcome]] = [
+                last_prefix_per_prompt[flat // group_size] for flat in range(total_branches)
+            ]
             pruned_mask: List[bool] = [False] * total_branches
             trap_kinds: List[Optional[str]] = [None] * total_branches
             steps_executed_per_group: List[int] = [0] * num_prompts

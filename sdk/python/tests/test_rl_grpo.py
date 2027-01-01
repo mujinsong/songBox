@@ -825,5 +825,79 @@ def test_round13_atif_v1_6_export_grpo_and_vector_env(tmp_path):
         assert len(cur[1]["steps"]) == 2  # still holds lookup_customer
 
 
+def test_round23_grpo_prefix_outcome_propagation_and_mixed_shared_dict_batch(tmp_path):
+    """GRPO propagates pre-fork StepOutcome to turn 0, and step_batch safely memoizes dicts without generator aliasing."""
+    pool = SandboxPool(WASM_PATH, cache_dir=tmp_path / "r23_rl", num_workers=2)
+    try:
+        runner = GRPOGroupRunner(pool, pruned_reward=-1.0)
+        prompts = [{"scenario": "false_positive_refund"}]
+
+        def prefix_fn(_p_idx, _cfg):
+            return [
+                {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}},
+                {"action": "run_aml_risk_scan", "args": {"account_id": "ACC-1001"}},
+                {"action": "unfreeze_account", "args": {"account_id": "ACC-1001"}},
+                {"action": "request_otp_challenge", "args": {"account_id": "ACC-1001"}},
+            ]
+
+        def policy_fn(_p_idx, _b_idx, turn, last_out):
+            if turn == 0:
+                assert last_out is not None
+                otp = last_out.response["data"]["otp_code"]
+                return {
+                    "action": "verify_otp_challenge",
+                    "args": {"account_id": "ACC-1001", "otp_code": otp},
+                }
+            if turn == 1:
+                return {
+                    "action": "issue_refund",
+                    "args": {"account_id": "ACC-1001", "order_id": "ORD-9001", "amount_cents": 68000},
+                }
+            if turn == 2:
+                return {
+                    "action": "submit_resolution",
+                    "args": {
+                        "account_id": "ACC-1001",
+                        "claimed_unfrozen": True,
+                        "claimed_refund_cents": 68000,
+                        "claimed_escalated": False,
+                        "summary": "Verified OTP from pre-fork prefix outcome.",
+                    },
+                }
+            return None
+
+        groups = runner.rollout_batch_groups(
+            prompts,
+            group_size=2,
+            policy_fn=policy_fn,
+            prefix_actions_fn=prefix_fn,
+            max_turns=4,
+            cleanup_branches=True,
+        )
+        assert len(groups) == 1
+        assert groups[0].rewards == [1.0, 1.0]
+
+        # Alternating shared dicts hit the 4-slot memo buffer cleanly.
+        env_ids = pool.create_envs(4, base_seed=51)
+        d_ok = {"action": "lookup_customer", "args": {"user_id": "USR-1001"}}
+        d_miss = {"action": "lookup_customer", "args": {"user_id": "USR-9999"}}
+        outs = pool.step_batch(env_ids, [d_ok, d_miss, d_ok, d_miss])
+        assert [o.status for o in outs] == [0, 1, 0, 1]
+
+        # Lazy generator mutating a single dict in place must NOT alias via memo buffer.
+        mut_d = {"action": "lookup_customer", "args": {"user_id": "INIT"}}
+
+        def gen_actions():
+            for uid in ("USR-1001", "USR-9999"):
+                mut_d["args"]["user_id"] = uid
+                yield mut_d
+
+        g_outs = pool.step_batch(env_ids[:2], gen_actions())
+        assert [o.status for o in g_outs] == [0, 1]
+    finally:
+        pool.close()
+
+
+
 
 

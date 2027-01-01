@@ -55,12 +55,12 @@ env -u MOON_HOME -u CARGO_HOME -u RUSTUP_HOME -u GOROOT -u GOPATH \
 
 ---
 
-## 3. 测试与验收结果（最新至 Round 21）
+## 3. 测试与验收结果（最新至 Round 23）
 
 - **MoonBit Guest SDK**：`21/21` PASS（`moon test --target wasm`）
-- **Rust Workspace**：`23/23` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 20 `reset_batch` 无条件清理 `parent_snapshot_id` / `SKILL.md` 变更热重载 / `EnvBuilder` `"ok"` 去重与保留键校验，以及 Round 21 `reseed_branch(0)` SplitMix64 防零种子不动点与深度混洗 / 多行 YAML flow 集合解析 / `CodeModeEngine::run_script_jit_with_options` 墙钟超时熔断）
-- **Python SDK**：`72/72` PASS（`pytest -v sdk/python/tests`，含 Round 20 `setup.py` 自动同步原生扩展 / `EnvBuilder.from_yaml` 空标量 / 流式 `add_eval_case` / MCP `epoch_deadline_ms` 与 `meta.trap_kind`，以及 Round 21 声明式 `$last.<path>` 动态链式传参、`run_eval_to_dir(env=builder)` 直传、`CodeModeEngine` `epoch_deadline_ms` 透传）
-- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 18 `StepWithOptions`、Round 19 `StepBatchWithOptions` / `StepBatchSameActionWithOptions`、Round 20 `HandleMCPRPCWithOptions` 与 Round 21 `RunScriptJITWithOptions`）
+- **Rust Workspace**：`25/25` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 22 `EnvBuilder` `songbox-env-builder-v6` `Int64` `Add`/`Sub` 溢出原子回滚 `ARITHMETIC_OVERFLOW` 与 YAML 块标量字面 `\t` 保留，以及 Round 23 `CodeModeEngine::check_and_distill` 离线技能缓存快速路径）
+- **Python SDK**：`74/74` PASS（`pytest -v sdk/python/tests`，含 Round 22 声明式 `fork_experiment.common_prefix` `$last.<path>` 跨快照边界传递与前缀失败熔断，以及 Round 23 `run_atomic_workflow` 单遍免 `moon` 离线推理、`GRPOGroupRunner` 前缀 `StepOutcome` 跨分叉透传与 `step_batch` 4 槽位指针记忆化防生成器别名）
+- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 22 `BaseClockMsPtr` / `ClockStepDeltaMsPtr` 显式零时钟配置与 `Uint64Ptr`/`BoolPtr` 辅助函数，以及 Round 23 `CheckAndDistill` 无 `moon` 离线缓存命中）
 - **端到端 Demo**：`examples/grpo_mcts_demo.py` 与 `examples/verl_grpo_pipeline.py` 通过
 
 ---

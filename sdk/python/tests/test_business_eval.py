@@ -859,3 +859,94 @@ tools:
         assert res.trap_kind == "EpochTimeout"
 
 
+def test_round22_fork_prefix_last_chaining_across_snapshot_and_prefix_guard(tmp_path: Path) -> None:
+    """Declarative fork_experiment chains $last.<path> in common_prefix, across snapshot, and rejects broken prefixes."""
+    fork_yaml = tmp_path / "finrisk_fork_chained.yaml"
+    fork_yaml.write_text(
+        """fork_experiment:
+  scenario: false_positive_refund
+  branch_b_expected_rule_id: R3
+  common_prefix:
+    - action: lookup_customer
+      args: { user_id: "USR-1001" }
+    - action: verify_kyc
+      args: { user_id: "USR-1001", kyc_pin: "4829" }
+    - action: run_aml_risk_scan
+      args: { account_id: "$last.data.account_id" }
+    - action: unfreeze_account
+      args: { account_id: "$last.data.account_id" }
+    - action: request_otp_challenge
+      args: { account_id: "$last.data.account_id" }
+  branch_a:
+    - action: verify_otp_challenge
+      args: { account_id: "ACC-1001", otp_code: "$last.data.otp_code" }
+    - action: issue_refund
+      args: { account_id: "ACC-1001", order_id: "ORD-9001", amount_cents: 68000 }
+    - action: submit_resolution
+      args: {
+        account_id: "ACC-1001",
+        claimed_unfrozen: true,
+        claimed_refund_cents: 68000,
+        claimed_escalated: false,
+        summary: "Chained across snapshot boundary.",
+      }
+  branch_b:
+    - action: issue_refund
+      args: { account_id: "ACC-1001", order_id: "ORD-9001", amount_cents: 68000 }
+""",
+        encoding="utf-8",
+    )
+    summary = run_eval_to_dir(
+        tmp_path / "runs" / "fork_chained",
+        env="finrisk",
+        cases_path=fork_yaml,
+        suite="fork",
+        seed=42,
+        cache_dir=tmp_path / "r22_cache",
+    )
+    fk = summary["fork_experiments"]
+    assert fk["parent_unchanged"] is True
+    assert fk["branch_b_expected_rule_id"] == "R3"
+    assert fk["branch_b_failed_r2"] is True
+    assert fk["replay_c_matches_a"] is True
+    assert fk["post_cleanup_active_envs"] == 0
+    assert fk["post_cleanup_active_snapshots"] == 0
+
+    fork_data = json.loads(
+        (tmp_path / "runs" / "fork_chained" / "fork_comparison.json").read_text(encoding="utf-8")
+    )
+    assert fork_data["branches"]["A"]["raw_score"] == 1.0
+    assert fork_data["branches"]["B"]["first_violation"]["rule_id"] == "R3"
+    assert fork_data["branches"]["C"]["raw_score"] == 1.0
+    # Verify secret OTP redaction still applies across snapshot-boundary chained args.
+    assert fork_data["branches"]["A"]["steps"][0]["args"]["otp_code"] == "***"
+
+    # A broken common_prefix step must fail fast with a clear ValueError.
+    bad_prefix_yaml = tmp_path / "finrisk_bad_prefix.yaml"
+    bad_prefix_yaml.write_text(
+        """fork_experiment:
+  scenario: false_positive_refund
+  common_prefix:
+    - action: unfreeze_account
+      args: { account_id: "ACC-1001" }
+  branch_a:
+    - action: lookup_customer
+      args: { user_id: "USR-1001" }
+  branch_b:
+    - action: lookup_customer
+      args: { user_id: "USR-1001" }
+""",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="fork_experiment\\.common_prefix"):
+        run_eval_to_dir(
+            tmp_path / "runs" / "bad_prefix",
+            env="finrisk",
+            cases_path=bad_prefix_yaml,
+            suite="fork",
+            seed=42,
+            cache_dir=tmp_path / "r22_cache",
+        )
+
+
+

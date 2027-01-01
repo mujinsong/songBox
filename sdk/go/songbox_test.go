@@ -1132,6 +1132,80 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if loopRes.OK || loopRes.TrapKind == nil || *loopRes.TrapKind != "EpochTimeout" {
 		t.Fatalf("expected CodeMode EpochTimeout, got %+v", loopRes)
 	}
+
+	// Round 22: BaseClockMsPtr / ClockStepDeltaMsPtr preserve explicit zero values across JSON marshaling.
+	zeroPool, err := NewPool(PoolConfig{
+		WasmPath:            wasmPath,
+		CacheDir:            t.TempDir(),
+		NumWorkers:          1,
+		BaseClockMsPtr:      Uint64Ptr(0),
+		ClockStepDeltaMsPtr: Uint64Ptr(0),
+		AllowClock:          BoolPtr(true),
+		AllowOutbox:         BoolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("NewPool zero clock failed: %v", err)
+	}
+	defer zeroPool.Close()
+	zClockEnvs, err := zeroPool.CreateEnvs(1, 220, "{}")
+	if err != nil || len(zClockEnvs) != 1 {
+		t.Fatalf("zero clock CreateEnvs failed: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		so, err := zeroPool.StepTransactional(zClockEnvs[0], `{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`, 0)
+		if err != nil || so.Status != 0 {
+			t.Fatalf("zero clock step %d failed: %v %+v", i, err, so)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal([]byte(so.ResponseJSON), &resp); err != nil {
+			t.Fatalf("unmarshal zero clock resp failed: %v", err)
+		}
+		if cm, ok := resp["clock_ms"].(float64); !ok || cm != 0 {
+			t.Fatalf("expected frozen clock_ms=0 on step %d, got %v (%s)", i, resp["clock_ms"], so.ResponseJSON)
+		}
+	}
+	if _, err := zeroPool.StepTransactional(zClockEnvs[0], `{"action":"verify_kyc","args":{"user_id":"USR-1001","kyc_pin":"4829"}}`, 0); err != nil {
+		t.Fatalf("zero clock verify_kyc failed: %v", err)
+	}
+	if _, err := zeroPool.StepTransactional(zClockEnvs[0], `{"action":"run_aml_risk_scan","args":{"account_id":"ACC-1001"}}`, 0); err != nil {
+		t.Fatalf("zero clock run_aml_risk_scan failed: %v", err)
+	}
+	if _, err := zeroPool.StepTransactional(zClockEnvs[0], `{"action":"unfreeze_account","args":{"account_id":"ACC-1001"}}`, 0); err != nil {
+		t.Fatalf("zero clock unfreeze_account failed: %v", err)
+	}
+	zEvs, err := zeroPool.DrainOutbox(zClockEnvs[0])
+	if err != nil || len(zEvs) != 1 || zEvs[0].LogicalTsMs != 0 {
+		t.Fatalf("expected outbox LogicalTsMs=0, got %+v err=%v", zEvs, err)
+	}
+
+	// Round 23: CheckAndDistill succeeds offline on a cached skill without a moon binary.
+	r23Cache := t.TempDir()
+	r23Src := "///|\n#export_name(\"skill_run\")\npub fn skill_run(x : Int32) -> Int32 {\n  x + 7\n}\n"
+	cmR23Build, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir: wsCopy,
+		CacheDir:     r23Cache,
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine r23 build failed: %v", err)
+	}
+	resR23, err := cmR23Build.RunScriptJIT(r23Src, 5, 100_000)
+	cmR23Build.Close()
+	if err != nil || !resR23.OK || resR23.ReturnValue != 12 {
+		t.Fatalf("r23 compile failed: %+v err=%v", resR23, err)
+	}
+	cmR23Offline, err := NewCodeModeEngine(CodeModeConfig{
+		WorkspaceDir: wsCopy,
+		CacheDir:     r23Cache,
+		MoonBin:      "/nonexistent/moon_binary",
+	})
+	if err != nil {
+		t.Fatalf("NewCodeModeEngine r23 offline failed: %v", err)
+	}
+	defer cmR23Offline.Close()
+	diagR23, err := cmR23Offline.CheckAndDistill(r23Src)
+	if err != nil || !diagR23.OK || diagR23.CheckLatencyMs != 0 {
+		t.Fatalf("expected offline CheckAndDistill cache hit, got %+v err=%v", diagR23, err)
+	}
 }
 
 func fmtString(v any) string {

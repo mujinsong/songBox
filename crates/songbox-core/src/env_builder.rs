@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v5";
+const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v6";
 const ALLOWED_CAPABILITIES: &[&str] = &["clock", "rng", "memfs", "http_stub", "http", "outbox"];
 static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -442,6 +442,7 @@ struct YamlLine {
     indent: usize,
     content: String,
     is_comment: bool,
+    has_leading_tab: bool,
 }
 
 /// Parses either JSON (when starting with `{`) or a clean YAML 1.2 core subset
@@ -467,27 +468,32 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
     let mut lines: Vec<YamlLine> = Vec::new();
     for (idx, raw) in normalized.split('\n').enumerate() {
         let line_no = idx + 1;
-        let indent = count_indent(raw, line_no)?;
+        let indent = raw.bytes().take_while(|&b| b == b' ').count();
         let rest = &raw[indent..];
-        let trimmed_rest = rest.trim_end();
-        if trimmed_rest.is_empty() {
+        if rest.is_empty() {
             lines.push(YamlLine {
                 line_no,
                 indent,
                 content: String::new(),
                 is_comment: false,
+                has_leading_tab: false,
             });
             continue;
         }
-        let doc_marker = strip_inline_comment(rest);
-        if indent == 0 && (doc_marker == "---" || doc_marker == "...") {
-            continue;
+        let has_leading_tab = rest.starts_with('\t');
+        let is_comment = rest.trim_start_matches('\t').starts_with('#');
+        if !is_comment && indent == 0 && !has_leading_tab {
+            let doc_marker = strip_inline_comment(rest);
+            if doc_marker == "---" || doc_marker == "..." {
+                continue;
+            }
         }
         lines.push(YamlLine {
             line_no,
             indent,
             content: rest.to_string(),
-            is_comment: trimmed_rest.starts_with('#'),
+            is_comment,
+            has_leading_tab,
         });
     }
 
@@ -497,6 +503,12 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
         return Err(match json_err {
             Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
             None => SongBoxError::InvalidArgument("YAML spec contains no data".into()),
+        });
+    }
+    if let Err(tab_err) = ensure_no_tab_indent(&lines[pos]) {
+        return Err(match json_err {
+            Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
+            None => tab_err,
         });
     }
     let min_indent = lines[pos].indent;
@@ -511,6 +523,12 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
     };
     skip_blank_lines(&lines, &mut pos);
     if pos < lines.len() {
+        if let Err(tab_err) = ensure_no_tab_indent(&lines[pos]) {
+            return Err(match json_err {
+                Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
+                None => tab_err,
+            });
+        }
         return Err(match json_err {
             Some(e) => SongBoxError::InvalidArgument(format!("invalid JSON spec: {e}")),
             None => SongBoxError::InvalidArgument(format!(
@@ -523,20 +541,14 @@ pub fn parse_yaml_or_json(src: &str) -> Result<Value> {
     Ok(val)
 }
 
-fn count_indent(line: &str, line_no: usize) -> Result<usize> {
-    let mut count = 0usize;
-    for b in line.bytes() {
-        match b {
-            b' ' => count += 1,
-            b'\t' => {
-                return Err(SongBoxError::InvalidArgument(format!(
-                    "YAML line {line_no}: tab indentation is not supported; use spaces"
-                )));
-            }
-            _ => break,
-        }
+fn ensure_no_tab_indent(line: &YamlLine) -> Result<()> {
+    if line.has_leading_tab {
+        return Err(SongBoxError::InvalidArgument(format!(
+            "YAML line {}: tab indentation is not supported; use spaces",
+            line.line_no
+        )));
     }
-    Ok(count)
+    Ok(())
 }
 
 fn skip_blank_lines(lines: &[YamlLine], pos: &mut usize) {
@@ -645,6 +657,7 @@ fn parse_yaml_block(lines: &[YamlLine], pos: &mut usize, expected_indent: usize)
         return Ok(Value::Null);
     }
     let line = &lines[*pos];
+    ensure_no_tab_indent(line)?;
     if line.indent < expected_indent {
         return Ok(Value::Null);
     }
@@ -718,6 +731,7 @@ fn collect_flow_lines_if_needed<'a>(
         if *pos >= lines.len() {
             break;
         }
+        ensure_no_tab_indent(&lines[*pos])?;
         let next_s = strip_inline_comment(&lines[*pos].content);
         *pos += 1;
         buf.push(' ');
@@ -736,7 +750,11 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
     let mut arr: Vec<Value> = Vec::new();
     while *pos < lines.len() {
         skip_blank_lines(lines, pos);
-        if *pos >= lines.len() || lines[*pos].indent < seq_indent {
+        if *pos >= lines.len() {
+            break;
+        }
+        ensure_no_tab_indent(&lines[*pos])?;
+        if lines[*pos].indent < seq_indent {
             break;
         }
         if lines[*pos].indent > seq_indent {
@@ -754,11 +772,16 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
         if content == "-" {
             *pos += 1;
             skip_blank_lines(lines, pos);
-            if *pos >= lines.len() || lines[*pos].indent <= seq_indent {
+            if *pos >= lines.len() {
                 arr.push(Value::Null);
             } else {
-                let child_indent = lines[*pos].indent;
-                arr.push(parse_yaml_block(lines, pos, child_indent)?);
+                ensure_no_tab_indent(&lines[*pos])?;
+                if lines[*pos].indent <= seq_indent {
+                    arr.push(Value::Null);
+                } else {
+                    let child_indent = lines[*pos].indent;
+                    arr.push(parse_yaml_block(lines, pos, child_indent)?);
+                }
             }
             continue;
         }
@@ -778,6 +801,9 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
             *pos += 1;
             let v = if raw_v.is_empty() {
                 skip_blank_lines(lines, pos);
+                if *pos < lines.len() {
+                    ensure_no_tab_indent(&lines[*pos])?;
+                }
                 if *pos < lines.len() && lines[*pos].indent > item_indent {
                     let ci = lines[*pos].indent;
                     parse_yaml_block(lines, pos, ci)?
@@ -799,7 +825,11 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
             // Parse any sibling keys at `item_indent`.
             loop {
                 skip_blank_lines(lines, pos);
-                if *pos >= lines.len() || lines[*pos].indent < item_indent {
+                if *pos >= lines.len() {
+                    break;
+                }
+                ensure_no_tab_indent(&lines[*pos])?;
+                if lines[*pos].indent < item_indent {
                     break;
                 }
                 if lines[*pos].indent > item_indent {
@@ -822,6 +852,9 @@ fn parse_yaml_seq(lines: &[YamlLine], pos: &mut usize, seq_indent: usize) -> Res
                 *pos += 1;
                 let nv = if nv_raw.is_empty() {
                     skip_blank_lines(lines, pos);
+                    if *pos < lines.len() {
+                        ensure_no_tab_indent(&lines[*pos])?;
+                    }
                     if *pos < lines.len() && lines[*pos].indent > item_indent {
                         let ci = lines[*pos].indent;
                         parse_yaml_block(lines, pos, ci)?
@@ -855,7 +888,11 @@ fn parse_yaml_map(lines: &[YamlLine], pos: &mut usize, map_indent: usize) -> Res
     let mut map = Map::new();
     while *pos < lines.len() {
         skip_blank_lines(lines, pos);
-        if *pos >= lines.len() || lines[*pos].indent < map_indent {
+        if *pos >= lines.len() {
+            break;
+        }
+        ensure_no_tab_indent(&lines[*pos])?;
+        if lines[*pos].indent < map_indent {
             break;
         }
         if lines[*pos].indent > map_indent {
@@ -878,6 +915,9 @@ fn parse_yaml_map(lines: &[YamlLine], pos: &mut usize, map_indent: usize) -> Res
         *pos += 1;
         let val = if raw_v.is_empty() {
             skip_blank_lines(lines, pos);
+            if *pos < lines.len() {
+                ensure_no_tab_indent(&lines[*pos])?;
+            }
             if *pos < lines.len() && lines[*pos].indent > map_indent {
                 let child_indent = lines[*pos].indent;
                 parse_yaml_block(lines, pos, child_indent)?
@@ -930,16 +970,37 @@ fn collect_block_scalar(
     style: BlockScalarStyle,
 ) -> Result<String> {
     let mut collected: Vec<(usize, String)> = Vec::new();
+    let mut first_content_indent: Option<usize> = None;
     let mut min_content_indent: Option<usize> = None;
     while *pos < lines.len() {
         let l = &lines[*pos];
-        if l.content.trim().is_empty() {
+        if l.content.is_empty() {
             collected.push((0, String::new()));
             *pos += 1;
             continue;
         }
         if l.indent <= parent_indent {
+            if l.content.trim().is_empty() {
+                collected.push((0, String::new()));
+                *pos += 1;
+                continue;
+            }
+            if l.has_leading_tab {
+                ensure_no_tab_indent(l)?;
+            }
             break;
+        }
+        if let Some(fci) = first_content_indent {
+            if l.indent < fci && l.has_leading_tab {
+                if l.content.trim().is_empty() {
+                    collected.push((0, String::new()));
+                    *pos += 1;
+                    continue;
+                }
+                ensure_no_tab_indent(l)?;
+            }
+        } else {
+            first_content_indent = Some(l.indent);
         }
         min_content_indent = Some(min_content_indent.map_or(l.indent, |m| m.min(l.indent)));
         collected.push((l.indent, l.content.clone()));
@@ -3026,16 +3087,19 @@ pub fn guest_canonical_state() -> Int32 {
                     .unwrap();
                 }
             }
-            // Phase 6b: Apply writes with rollback backups only if a later deferred enum check exists.
-            let last_deferred_enum = resolved_muts
+            // Phase 6b: Apply writes with rollback backups if a later fallible mutation exists
+            // (deferred enum check or checked Int64 Add/Sub overflow).
+            let last_fallible_mut = resolved_muts
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, rm)| rm.deferred_enum)
+                .find(|(_, rm)| {
+                    rm.deferred_enum || matches!(rm.op, MutationOp::Add | MutationOp::Sub)
+                })
                 .map(|(mi, _)| mi);
             for (mi, rm) in resolved_muts.iter().enumerate() {
                 let lval = mutation_lvalue(mi, &rm.target);
-                if last_deferred_enum.is_some_and(|last| mi < last) {
+                if last_fallible_mut.is_some_and(|last| mi < last) {
                     writeln!(out, "      let prev_mut_{mi} = {lval}").unwrap();
                 }
                 let rhs = if rm.needs_enum_check && rm.deferred_enum {
@@ -3063,8 +3127,28 @@ pub fn guest_canonical_state() -> Int32 {
                 };
                 match rm.op {
                     MutationOp::Set => writeln!(out, "      {lval} = {rhs}").unwrap(),
-                    MutationOp::Add => writeln!(out, "      {lval} = {lval} + ({rhs})").unwrap(),
-                    MutationOp::Sub => writeln!(out, "      {lval} = {lval} - ({rhs})").unwrap(),
+                    MutationOp::Add | MutationOp::Sub => {
+                        let fn_name = if rm.op == MutationOp::Add {
+                            "checked_add_i64"
+                        } else {
+                            "checked_sub_i64"
+                        };
+                        writeln!(out, "      match {fn_name}({lval}, {rhs}) {{").unwrap();
+                        writeln!(out, "        Some(next_mut_{mi}) => {lval} = next_mut_{mi}").unwrap();
+                        writeln!(out, "        None => {{").unwrap();
+                        for k in (0..mi).rev() {
+                            let klval = mutation_lvalue(k, &resolved_muts[k].target);
+                            writeln!(out, "          {klval} = prev_mut_{k}").unwrap();
+                        }
+                        writeln!(
+                            out,
+                            "          return (@sdk.STATUS_DOMAIN_ERR, @sdk.format_compact_error_utf8(\"ARITHMETIC_OVERFLOW\", action_name, {}), false)",
+                            mbt_str_lit(&format!("integer overflow on {}", rm.target_str))
+                        )
+                        .unwrap();
+                        writeln!(out, "        }}").unwrap();
+                        writeln!(out, "      }}").unwrap();
+                    }
                 }
             }
 
@@ -3646,6 +3730,36 @@ fn get_bool(obj : Map[String, Json], key : String) -> Bool? {
     Some(Json::True) => Some(true)
     Some(Json::False) => Some(false)
     _ => None
+  }
+}
+"#,
+            );
+        }
+        if body.contains("checked_add_i64(") {
+            final_out.push_str(
+                r#"
+///|
+fn checked_add_i64(a : Int64, b : Int64) -> Int64? {
+  let res = a + b
+  if ((res ^ a) & (res ^ b)) < 0L {
+    None
+  } else {
+    Some(res)
+  }
+}
+"#,
+            );
+        }
+        if body.contains("checked_sub_i64(") {
+            final_out.push_str(
+                r#"
+///|
+fn checked_sub_i64(a : Int64, b : Int64) -> Int64? {
+  let res = a - b
+  if ((a ^ b) & (res ^ a)) < 0L {
+    None
+  } else {
+    Some(res)
   }
 }
 "#,
