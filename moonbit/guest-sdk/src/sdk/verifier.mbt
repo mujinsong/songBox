@@ -123,12 +123,15 @@ pub fn VerificationReport::encode_json_utf8(
   write_raw_ascii(buf, b",\"score\":")
   if self.score == 1.0 {
     write_raw_ascii(buf, b"1.0")
-  } else if self.score == 0.0 {
+  } else if self.score == 0.0 ||
+    self.score != self.score ||
+    self.score > 1.7976931348623157e308 ||
+    self.score < -1.7976931348623157e308 {
     write_raw_ascii(buf, b"0.0")
   } else {
     let s = self.score.to_string()
     buf.write_string_utf8(s[:])
-    if !s.contains(".") {
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
       write_raw_ascii(buf, b".0")
     }
   }

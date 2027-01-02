@@ -813,12 +813,14 @@ impl PySandboxPool {
 
     fn register_http_stub(
         &self,
+        py: Python<'_>,
         endpoint: &str,
-        query_json: &str,
-        response_json: &str,
+        query_json: &Bound<'_, PyAny>,
+        response_json: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        self.pool()?
-            .register_http_stub(endpoint, query_json, response_json);
+        let q_str = encode_single_py_action(py, query_json)?;
+        let r_str = encode_single_py_action(py, response_json)?;
+        self.pool()?.register_http_stub(endpoint, &q_str, &r_str);
         Ok(())
     }
 
@@ -1005,13 +1007,13 @@ impl PySandboxPool {
         py: Python<'_>,
         skill_dir: &str,
         env_id: u64,
-        request_json: &str,
+        request_json: &Bound<'_, PyAny>,
         fuel_budget: Option<u64>,
         epoch_deadline_ms: Option<u64>,
     ) -> PyResult<String> {
         let pool = self.pool()?;
         let dir = skill_dir.to_string();
-        let req = request_json.to_string();
+        let req = encode_single_py_action(py, request_json)?;
         py.allow_threads(|| {
             pool.handle_mcp_rpc_with_options(dir, env_id, &req, fuel_budget, epoch_deadline_ms)
         })

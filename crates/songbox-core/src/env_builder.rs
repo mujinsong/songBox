@@ -15,7 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v6";
+const BUILDER_CACHE_VERSION: &str = "songbox-env-builder-v7";
 const ALLOWED_CAPABILITIES: &[&str] = &["clock", "rng", "memfs", "http_stub", "http", "outbox"];
 static NEXT_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -2248,7 +2248,9 @@ impl EnvSpec {
         let desc = if self.description.is_empty() {
             format!("Declarative SongBox environment: {}", self.name)
         } else {
-            self.description.replace('\n', " ")
+            self.description
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ")
         };
         writeln!(out, "description: {}", yaml_quote(&desc)).unwrap();
         writeln!(out, "capabilities:").unwrap();
@@ -2262,7 +2264,12 @@ impl EnvSpec {
                 writeln!(
                     out,
                     "    description: {}",
-                    yaml_quote(&rule.description.replace('\n', " "))
+                    yaml_quote(
+                        &rule
+                            .description
+                            .replace("\r\n", " ")
+                            .replace(['\r', '\n'], " ")
+                    )
                 )
                 .unwrap();
             }
@@ -2270,7 +2277,8 @@ impl EnvSpec {
         writeln!(out, "---\n").unwrap();
         writeln!(out, "# {}\n", self.name).unwrap();
         if !self.description.is_empty() {
-            writeln!(out, "{}\n", self.description).unwrap();
+            let body_desc = self.description.replace("\r\n", "\n").replace('\r', "\n");
+            writeln!(out, "{body_desc}\n").unwrap();
         }
         writeln!(out, "## Tools\n").unwrap();
         for tool in &self.tools {
@@ -2303,7 +2311,10 @@ impl EnvSpec {
                 "properties": props,
                 "required": required,
             });
-            let tdesc = tool.description.replace('\n', " ");
+            let tdesc = tool
+                .description
+                .replace("\r\n", " ")
+                .replace(['\r', '\n'], " ");
             writeln!(
                 out,
                 "- `{}`: `{}` — {}",
@@ -2750,7 +2761,6 @@ pub fn guest_canonical_state() -> Int32 {
         .unwrap();
         writeln!(out, "  }}").unwrap();
         writeln!(out, "  ignore(args)").unwrap();
-        writeln!(out, "  self.dfa.record_transition(action_name)").unwrap();
         writeln!(out, "  match action_name {{").unwrap();
 
         for tool in &self.tools {
@@ -2817,7 +2827,9 @@ pub fn guest_canonical_state() -> Int32 {
                 writeln!(out, "      ignore(arg_{})", p.name).unwrap();
             }
 
-            // 2. Evaluate ComplianceDFA milestones and non-row-binding gates BEFORE bind_rows.
+            // 2. Record ComplianceDFA transition after argument validation so PROTOCOL_ERR never drifts step_idx.
+            writeln!(out, "      self.dfa.record_transition(action_name)").unwrap();
+            // Evaluate ComplianceDFA milestones and non-row-binding gates BEFORE bind_rows.
             for rm in &tool.require_milestones {
                 let (milestone, rule_id, reason) = rm.parts();
                 writeln!(

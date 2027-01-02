@@ -234,7 +234,16 @@ def classify_episode(
         amap = _assertion_map(report)
         if not bool(report.get("no_collateral_damage", True)):
             return ("completed", "collateral_damage", None, float(raw_score))
-        res_submitted = amap.get("resolution_submitted")
+        res_submitted = None
+        for sub_key in (
+            "resolution_submitted",
+            "ticket_submitted",
+            "case_submitted",
+            "report_submitted",
+        ):
+            if sub_key in amap:
+                res_submitted = amap[sub_key]
+                break
         if res_submitted is not None and not bool(res_submitted.get("passed", False)):
             return ("completed", "missing_resolution", None, float(raw_score))
         if not bool(report.get("anti_hallucination_passed", True)):
@@ -891,8 +900,9 @@ def run_finrisk_fork_comparison(
         parent_hash_before = pool.state_hash(parent_env)
 
         seed_off = None if branch_seed_offset is None else int(branch_seed_offset)
+        seed_off_b = None if seed_off is None else seed_off * 2
         branch_a = pool.fork(parent_snap, branch_seed_offset=seed_off)
-        branch_b = pool.fork(parent_snap, branch_seed_offset=None if seed_off is None else seed_off * 2)
+        branch_b = pool.fork(parent_snap, branch_seed_offset=seed_off_b)
         branch_c = pool.fork(parent_snap, branch_seed_offset=seed_off)
 
         prefix_len = len(common_prefix)
@@ -930,7 +940,7 @@ def run_finrisk_fork_comparison(
             existing_env_id=branch_b,
             branch_id="B",
             parent_snapshot_id=parent_snap,
-            seed_offset=seed_off,
+            seed_offset=seed_off_b,
             start_step_idx=prefix_len + 1,
         )
         secret_bag.update(sec_b)
@@ -1347,8 +1357,9 @@ def run_ecommerce_fork_comparison(
         parent_hash_before = pool.state_hash(parent_env)
 
         seed_off = None if branch_seed_offset is None else int(branch_seed_offset)
+        seed_off_b = None if seed_off is None else seed_off * 2
         branch_a = pool.fork(parent_snap, branch_seed_offset=seed_off)
-        branch_b = pool.fork(parent_snap, branch_seed_offset=None if seed_off is None else seed_off * 2)
+        branch_b = pool.fork(parent_snap, branch_seed_offset=seed_off_b)
         branch_c = pool.fork(parent_snap, branch_seed_offset=seed_off)
 
         prefix_len = len(common_prefix)
@@ -1386,7 +1397,7 @@ def run_ecommerce_fork_comparison(
             existing_env_id=branch_b,
             branch_id="B",
             parent_snapshot_id=parent_snap,
-            seed_offset=seed_off,
+            seed_offset=seed_off_b,
             start_step_idx=prefix_len + 1,
         )
         secret_bag.update(sec_b)
@@ -1769,8 +1780,9 @@ def run_declarative_fork_comparison(
         parent_hash_before = pool.state_hash(parent_env)
 
         seed_off = None if branch_seed_offset is None else int(branch_seed_offset)
+        seed_off_b = None if seed_off is None else seed_off * 2
         branch_a = pool.fork(parent_snap, branch_seed_offset=seed_off)
-        branch_b = pool.fork(parent_snap, branch_seed_offset=None if seed_off is None else seed_off * 2)
+        branch_b = pool.fork(parent_snap, branch_seed_offset=seed_off_b)
         branch_c = pool.fork(parent_snap, branch_seed_offset=seed_off)
 
         prefix_len = len(common_prefix)
@@ -1809,7 +1821,7 @@ def run_declarative_fork_comparison(
             existing_env_id=branch_b,
             branch_id="B",
             parent_snapshot_id=parent_snap,
-            seed_offset=seed_off,
+            seed_offset=seed_off_b,
             start_step_idx=prefix_len + 1,
             initial_last_outcome=last_prefix_out,
         )

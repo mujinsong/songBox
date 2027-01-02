@@ -4,7 +4,7 @@ import argparse
 import sys
 from typing import Optional, Sequence
 
-from .builder import main as builder_main
+from .builder import configure_build_parser, run_build_from_args
 from .eval import load_and_format_replay, run_eval_to_dir
 
 
@@ -32,9 +32,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     bd = sub.add_parser("build", help="Compile a declarative YAML/JSON spec to native MoonBit .wasm")
-    bd.add_argument("builder_args", nargs=argparse.REMAINDER, help="Arguments forwarded to songbox.builder build")
+    configure_build_parser(bd)
 
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_argv) >= 2 and raw_argv[0] == "build" and raw_argv[1] == "build":
+        raw_argv = ["build"] + raw_argv[2:]
+    args = parser.parse_args(raw_argv)
     if args.command == "eval":
         summary = run_eval_to_dir(
             args.out,
@@ -76,8 +79,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "build":
-        forwarded = ["build"] + list(args.builder_args)
-        return builder_main(forwarded)
+        return run_build_from_args(args)
 
     return 1
 

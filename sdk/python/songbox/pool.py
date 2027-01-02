@@ -319,9 +319,7 @@ class SandboxPool:
     def register_http_stub(
         self, endpoint: str, query: str | Dict[str, Any], response: str | Dict[str, Any]
     ) -> None:
-        q_str = query if isinstance(query, str) else json.dumps(query, separators=(",", ":"))
-        r_str = response if isinstance(response, str) else json.dumps(response, separators=(",", ":"))
-        self._inner.register_http_stub(endpoint, q_str, r_str)
+        self._inner.register_http_stub(endpoint, query, response)
 
     def read_memfs(self, env_id: int, path: str) -> Optional[bytes]:
         return self._inner.read_memfs(int(env_id), path)
@@ -476,9 +474,8 @@ class SandboxPool:
         fuel_budget: Optional[int] = None,
         epoch_deadline_ms: Optional[int] = None,
     ) -> Any:
-        req_str = request if isinstance(request, str) else json.dumps(request)
         raw = self._inner.handle_mcp_rpc(
-            str(skill_dir), int(env_id), req_str, fuel_budget, epoch_deadline_ms
+            str(skill_dir), int(env_id), request, fuel_budget, epoch_deadline_ms
         )
         return json.loads(raw)
 

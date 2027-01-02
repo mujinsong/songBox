@@ -1206,6 +1206,49 @@ func TestSkillDirPolicyAndCodeModeParity(t *testing.T) {
 	if err != nil || !diagR23.OK || diagR23.CheckLatencyMs != 0 {
 		t.Fatalf("expected offline CheckAndDistill cache hit, got %+v err=%v", diagR23, err)
 	}
+
+	// Round 25: Nil receiver safety and concurrent Close() synchronization without races or panics.
+	(*Pool)(nil).Close()
+	(*CodeModeEngine)(nil).Close()
+	if _, err := (*Pool)(nil).Metrics(); err == nil {
+		t.Fatalf("expected error from nil Pool.Metrics")
+	}
+	racePool, err := NewPool(PoolConfig{
+		WasmPath:          wasmPath,
+		CacheDir:          t.TempDir(),
+		NumWorkers:        2,
+		DefaultFuelBudget: 2_000_000,
+	})
+	if err != nil {
+		t.Fatalf("NewPool racePool failed: %v", err)
+	}
+	raceEnvs, err := racePool.CreateEnvs(1, 250, "{}")
+	if err != nil || len(raceEnvs) != 1 {
+		t.Fatalf("racePool CreateEnvs failed: %v %v", raceEnvs, err)
+	}
+	var closeWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			for j := 0; j < 20; j++ {
+				_, _ = racePool.StepTransactional(raceEnvs[0], `{"action":"lookup_customer","args":{"user_id":"USR-1001"}}`, 0)
+				_, _ = racePool.StateHash(raceEnvs[0])
+				_, _ = racePool.Metrics()
+			}
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			racePool.Close()
+		}()
+	}
+	closeWG.Wait()
+	if _, err := racePool.StateHash(raceEnvs[0]); err == nil || !strings.Contains(err.Error(), "closed or nil") {
+		t.Fatalf("expected closed or nil error after concurrent Close, got %v", err)
+	}
 }
 
 func fmtString(v any) string {

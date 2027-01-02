@@ -395,13 +395,7 @@ class EnvBuilder:
         )
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="python -m songbox.builder",
-        description="Build native MoonBit Wasm environments from YAML or JSON specs.",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-    b = sub.add_parser("build", help="Compile a YAML/JSON spec file to .wasm")
+def configure_build_parser(b: argparse.ArgumentParser) -> argparse.ArgumentParser:
     b.add_argument("spec", help="Path to YAML or JSON EnvSpec file")
     b.add_argument("-o", "--output", required=True, help="Output .wasm file path")
     b.add_argument("--skill-dir", default=None, help="Directory to write generated SKILL.md")
@@ -411,35 +405,50 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     b.add_argument("--moon-home", default=None, help="MOON_HOME directory")
     b.add_argument("--no-opt", action="store_true", help="Skip wasm-opt -O3 optimization")
     b.add_argument("--timeout-ms", type=int, default=None, help="Compile timeout in milliseconds")
+    return b
+
+
+def run_build_from_args(args: argparse.Namespace) -> int:
+    art = build_wasm_from_file(
+        args.spec,
+        args.output,
+        cache_dir=args.cache_dir,
+        skill_dir=args.skill_dir,
+        emit_adjacent_skill_md=args.skill_dir is None,
+        keep_build_dir=args.export_src,
+        moon_bin=args.moon_bin,
+        moon_home=args.moon_home,
+        optimize=not args.no_opt,
+        compile_timeout_ms=args.timeout_ms,
+    )
+    print(
+        json.dumps(
+            {
+                "wasm_path": str(art.wasm_path),
+                "skill_md_path": str(art.skill_md_path) if art.skill_md_path else None,
+                "wasm_bytes_len": art.wasm_bytes_len,
+                "spec_hash": art.spec_hash,
+                "cache_hit": art.cache_hit,
+                "compile_ms": round(art.compile_ms, 2),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m songbox.builder",
+        description="Build native MoonBit Wasm environments from YAML or JSON specs.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    b = sub.add_parser("build", help="Compile a YAML/JSON spec file to .wasm")
+    configure_build_parser(b)
 
     args = parser.parse_args(argv)
     if args.command == "build":
-        art = build_wasm_from_file(
-            args.spec,
-            args.output,
-            cache_dir=args.cache_dir,
-            skill_dir=args.skill_dir,
-            emit_adjacent_skill_md=args.skill_dir is None,
-            keep_build_dir=args.export_src,
-            moon_bin=args.moon_bin,
-            moon_home=args.moon_home,
-            optimize=not args.no_opt,
-            compile_timeout_ms=args.timeout_ms,
-        )
-        print(
-            json.dumps(
-                {
-                    "wasm_path": str(art.wasm_path),
-                    "skill_md_path": str(art.skill_md_path) if art.skill_md_path else None,
-                    "wasm_bytes_len": art.wasm_bytes_len,
-                    "spec_hash": art.spec_hash,
-                    "cache_hit": art.cache_hit,
-                    "compile_ms": round(art.compile_ms, 2),
-                },
-                indent=2,
-            )
-        )
-        return 0
+        return run_build_from_args(args)
     return 1
 
 

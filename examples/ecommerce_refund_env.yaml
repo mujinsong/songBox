@@ -108,6 +108,10 @@ scenarios:
         left: $table.orders.ORD-100.supervisor_approved
         op: eq
         right: true
+      - name: ticket_submitted
+        left: $state.ticket_submitted
+        op: eq
+        right: true
     anti_hallucination:
       - name: claimed_matches_vip_ledger
         left: $state.claimed_refund_cents

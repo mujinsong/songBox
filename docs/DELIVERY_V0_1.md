@@ -55,12 +55,12 @@ env -u MOON_HOME -u CARGO_HOME -u RUSTUP_HOME -u GOROOT -u GOPATH \
 
 ---
 
-## 3. 测试与验收结果（最新至 Round 23）
+## 3. 测试与验收结果（最新至 Round 27）
 
-- **MoonBit Guest SDK**：`21/21` PASS（`moon test --target wasm`）
-- **Rust Workspace**：`25/25` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 22 `EnvBuilder` `songbox-env-builder-v6` `Int64` `Add`/`Sub` 溢出原子回滚 `ARITHMETIC_OVERFLOW` 与 YAML 块标量字面 `\t` 保留，以及 Round 23 `CodeModeEngine::check_and_distill` 离线技能缓存快速路径）
-- **Python SDK**：`74/74` PASS（`pytest -v sdk/python/tests`，含 Round 22 声明式 `fork_experiment.common_prefix` `$last.<path>` 跨快照边界传递与前缀失败熔断，以及 Round 23 `run_atomic_workflow` 单遍免 `moon` 离线推理、`GRPOGroupRunner` 前缀 `StepOutcome` 跨分叉透传与 `step_batch` 4 槽位指针记忆化防生成器别名）
-- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 22 `BaseClockMsPtr` / `ClockStepDeltaMsPtr` 显式零时钟配置与 `Uint64Ptr`/`BoolPtr` 辅助函数，以及 Round 23 `CheckAndDistill` 无 `moon` 离线缓存命中）
+- **MoonBit Guest SDK**：`22/22` PASS（`moon test --target wasm`，另通过 Wasm 集成测试校验 `@sdk.write_output_bytes` `> 32 KiB` 自动溢出无截断，新增 Round 25 `VerificationReport::encode_json_utf8` 科学计数法与 `NaN`/`Infinity` 非有限浮点数安全 JSON 编码单测）
+- **Rust Workspace**：`27/27` PASS（`cargo test --workspace --release --offline`，`0` warnings，含 Round 22 `EnvBuilder` `songbox-env-builder-v6` `Int64` `Add`/`Sub` 溢出原子回滚 `ARITHMETIC_OVERFLOW` 与 YAML 块标量字面 `\t` 保留，Round 23 `CodeModeEngine::check_and_distill` 离线技能缓存快速路径，Round 24 `songbox-env-builder-v7` `STATUS_PROTOCOL_ERR` 零 `ComplianceDFA` `step_idx` 漂移、CRLF `SKILL.md` 清洗与 `@sdk.write_output_bytes` `> 32 KiB` 自动溢出提交，以及 Round 25 `collect_workspace_files` 跳过软链防成环并忽略 `_build/` 与 `src/runner/pkg.generated.mbti` 临时产物）
+- **Python SDK**：`76/76` PASS（`pytest -v sdk/python/tests`，含 Round 22 声明式 `fork_experiment.common_prefix` `$last.<path>` 跨快照边界传递与前缀失败熔断，Round 23 `run_atomic_workflow` 单遍免 `moon` 离线推理、`GRPOGroupRunner` 前缀 `StepOutcome` 跨分叉透传与 `step_batch` 4 槽位指针记忆化防生成器别名，Round 24 电商 `vip_large_refund` `ticket_submitted` 目标补全、`missing_resolution` 分类泛化与分支 B `seed_offset` 准确记录，以及 Round 25 `songbox build` 子命令完整参数解析/帮助提示、`build build` 兼容与 `register_http_stub` / `handle_mcp_rpc` Rust 原生快速 JSON 序列化）
+- **Go SDK (CGO)**：`2/2` PASS（`go test -count=1 -v ./...`，含 Round 22 `BaseClockMsPtr` / `ClockStepDeltaMsPtr` 显式零时钟配置与 `Uint64Ptr`/`BoolPtr` 辅助函数，Round 23 `CheckAndDistill` 无 `moon` 离线缓存命中，以及 Round 25 `Pool` / `CodeModeEngine` `sync.RWMutex` 并发 `Close()` 内存安全防护与空指针防御测试）
 - **端到端 Demo**：`examples/grpo_mcts_demo.py` 与 `examples/verl_grpo_pipeline.py` 通过
 
 ---

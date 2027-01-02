@@ -1518,3 +1518,41 @@ test "round11_trimmed_json_whitespace_and_msgpack_uint8_fixint" {
   assert_eq(act_ok_arr.length(), act_ok_b.length())
   assert_eq(act_bad_arr.length(), act_bad_b.length())
 }
+
+///|
+test "verification_report_encodes_scientific_and_non_finite_scores_as_valid_json" {
+  fn make_report(score : Double) -> @sdk.VerificationReport {
+    {
+      hard_gate_passed: score > 0.0,
+      score,
+      compliance_passed: true,
+      goal_passed: true,
+      no_collateral_damage: true,
+      anti_hallucination_passed: true,
+      prune_branch: false,
+      violations: [],
+      assertions: [],
+      soft_judge_slice: None,
+    }
+  }
+  fn parse_score(score : Double) -> Double raise Error {
+    let encoded = make_report(score).encode_json_utf8()
+    let parsed = @json.parse(@utf8.decode_lossy(encoded[:]))
+    match parsed {
+      Object(obj) =>
+        match obj.get("score") {
+          Some(Number(n, ..)) => n
+          _ => fail("missing numeric score")
+        }
+      _ => fail("expected JSON object")
+    }
+  }
+  assert_eq(parse_score(1.0e-7), 1.0e-7)
+  assert_eq(parse_score(-2.0e-9), -2.0e-9)
+  assert_eq(parse_score(2.0), 2.0)
+  assert_eq(parse_score(0.5), 0.5)
+  let z = 0.0
+  assert_eq(parse_score(z / z), 0.0)
+  assert_eq(parse_score(1.0 / z), 0.0)
+  assert_eq(parse_score(-1.0 / z), 0.0)
+}

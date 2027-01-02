@@ -4255,3 +4255,176 @@ pub fn skill_run(x : Int32) -> Int32 {
 
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn test_round24_builder_protocol_err_preserves_dfa_step_idx_crlf_skill_md_and_overflow_write() {
+    use songbox_core::{build_env_wasm_from_str, BuildEnvOptions, EnvSpec, SkillPackage};
+
+    let spec_yaml = concat!(
+        "name: r24-dfa-crlf\n",
+        "description: \"line1\\r\\nline2\"\n",
+        "capabilities: [clock]\n",
+        "compliance_rules:\n",
+        "  - id: R1\n",
+        "    description: \"rule line1\\r\\nrule line2\"\n",
+        "state:\n",
+        "  - { name: done, type: bool, default: false }\n",
+        "scenarios:\n",
+        "  - name: s1\n",
+        "    goals:\n",
+        "      - { name: ok_done, left: $state.done, op: eq, right: true }\n",
+        "tools:\n",
+        "  - name: guarded_op\n",
+        "    description: \"tool line1\\r\\ntool line2\"\n",
+        "    params:\n",
+        "      - { name: amount, type: i64, required: true }\n",
+        "    require_milestones:\n",
+        "      - { milestone: auth_ok, rule_id: R1, reason: \"must auth\" }\n",
+        "    mutations:\n",
+        "      - { target: $state.done, op: set, value: true }\n",
+        "    response: { ok: true }\n",
+        "  - name: overflow_probe\n",
+        "    description: \"verify @sdk.write_output_bytes > 32 KiB overflow commit\"\n",
+        "    custom_moonbit: |\n",
+        "      let bbuf = Buffer(capacity=40000)\n",
+        "      let mut k = 0\n",
+        "      while k < 40000 { bbuf.write_byte(b'a'); k = k + 1 }\n",
+        "      let _st = @sdk.write_output_bytes(@sdk.STATUS_OK, bbuf.to_bytes())\n",
+        "      let ptr_ok = @sdk.mem_load32(@sdk.HDR_OUT_PTR) >= @sdk.OUT_BUF_BASE + @sdk.OUT_BUF_CAP\n",
+        "      let len_ok = @sdk.mem_load32(@sdk.HDR_OUT_LEN) == 40000\n",
+        "      @sdk.abi_reset_header()\n",
+        "      if !ptr_ok || !len_ok {\n",
+        "        return (@sdk.STATUS_DOMAIN_ERR, b\"{\\\"ok\\\":false,\\\"err\\\":\\\"OVERFLOW_FAILED\\\"}\", false)\n",
+        "      }\n",
+        "    response: { ok: true }\n",
+    );
+
+    let spec = EnvSpec::from_yaml_or_json(spec_yaml).expect("parse r24 EnvSpec");
+    let sources = spec.render_sources().expect("render r24 sources");
+    assert!(
+        !sources.skill_md.contains('\r'),
+        "rendered SKILL.md must not contain raw CR bytes: {:?}",
+        sources.skill_md
+    );
+    let _pkg = SkillPackage::parse_skill_md(&sources.skill_md).expect("parse r24 SKILL.md");
+
+    let cache_dir = temp_cache_dir("round24_builder_dfa");
+    let out_wasm = cache_dir.join("r24_dfa.wasm");
+    let mut opts = BuildEnvOptions::new(&out_wasm);
+    opts.cache_dir = Some(cache_dir.join("builder_cache"));
+    opts.optimize = true;
+    build_env_wasm_from_str(spec_yaml, &opts).expect("compile r24 env");
+
+    let mut cfg = PoolConfig::new(&out_wasm);
+    cfg.cache_dir = cache_dir.join("pool_cache");
+    cfg.num_workers = 1;
+    let pool = SandboxPool::new(cfg).expect("pool init");
+    let env_id = pool.create_envs(1, 24, r#"{"scenario":"s1"}"#).unwrap()[0];
+
+    // Non-transactional protocol errors must NOT advance ComplianceDFA.step_idx.
+    let unk = pool
+        .step(env_id, r#"{"action":"unknown_tool","args":{}}"#, None, None)
+        .unwrap();
+    assert_eq!(unk.status, 3);
+    let miss_arg = pool
+        .step(env_id, r#"{"action":"guarded_op","args":{}}"#, None, None)
+        .unwrap();
+    assert_eq!(miss_arg.status, 3);
+
+    // First valid tool call hits R1 violation at step_idx == 1 (not 3!).
+    let r1 = pool
+        .step(
+            env_id,
+            r#"{"action":"guarded_op","args":{"amount":100}}"#,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(r1.status, 2);
+    let ev = pool.evaluate(env_id).unwrap();
+    let rep: serde_json::Value = serde_json::from_str(&ev.report_json).unwrap();
+    assert_eq!(rep["violations"][0]["rule_id"], "R1");
+    assert_eq!(
+        rep["violations"][0]["step_idx"], 1,
+        "protocol errors must not advance ComplianceDFA step_idx: {rep}"
+    );
+
+    // Verify @sdk.write_output_bytes automatically commits > 32 KiB payloads to overflow memory.
+    let ovf_env = pool.create_envs(1, 25, r#"{"scenario":"s1"}"#).unwrap()[0];
+    let ovf = pool
+        .step_transactional(
+            ovf_env,
+            r#"{"action":"overflow_probe","args":{}}"#,
+            Some(10_000_000),
+            None,
+        )
+        .unwrap();
+    assert_eq!(ovf.status, 0, "overflow probe failed: {}", ovf.response_json);
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn test_round25_codemode_fingerprint_ignores_symlink_cycles_and_ephemeral_runner_artifacts() {
+    fn copy_ws_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap().flatten() {
+            let ft = entry.file_type().unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if ft.is_dir() {
+                if entry.file_name() == "target" || entry.file_name() == "_build" {
+                    continue;
+                }
+                copy_ws_dir(&from, &to);
+            } else if ft.is_file() {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    let tmp = temp_cache_dir("round25_cm_fp");
+    let ws_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("moonbit")
+        .join("codemode-workspace");
+    let ws_copy = tmp.join("ws");
+    let cm_cache = tmp.join("cache");
+    copy_ws_dir(&ws_src, &ws_copy);
+
+    let script = r#"
+///|
+#export_name("skill_run")
+pub fn skill_run(x : Int32) -> Int32 {
+  x + 9
+}
+"#;
+    let cm1 = CodeModeEngine::new(&ws_copy, &cm_cache, "moon", None).expect("cm1 init");
+    let built = cm1.run_script_jit(script, 4, 100_000).expect("cm1 build");
+    assert!(built.ok && built.return_value == 13);
+    drop(cm1);
+
+    // Inject ephemeral build artifacts and a directory symlink cycle inside src/runner.
+    std::fs::create_dir_all(ws_copy.join("src").join("_build")).unwrap();
+    std::fs::write(ws_copy.join("src").join("_build").join("ephemeral.tmp"), b"noise").unwrap();
+    let mbti_path = ws_copy.join("src").join("runner").join("pkg.generated.mbti");
+    let mut mbti = std::fs::read_to_string(&mbti_path).unwrap_or_default();
+    mbti.push_str("\n// ephemeral change\n");
+    std::fs::write(&mbti_path, mbti).unwrap();
+    #[cfg(unix)]
+    {
+        let cycle = ws_copy.join("src").join("runner").join("cycle_link");
+        let _ = std::fs::remove_file(&cycle);
+        std::os::unix::fs::symlink("..", &cycle).unwrap();
+    }
+
+    let cm2 =
+        CodeModeEngine::new(&ws_copy, &cm_cache, "/nonexistent/moon_binary", None).expect("cm2 init");
+    let diag = cm2.check_and_distill(script).expect("offline check_and_distill");
+    assert!(diag.ok && diag.check_latency_ms == 0.0);
+    let hit = cm2.run_script_jit(script, 4, 100_000).expect("offline jit hit");
+    assert!(hit.ok && hit.cache_hit && hit.return_value == 13);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1049,20 +1049,29 @@ fn collect_workspace_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == "target" || name == "_build" {
+            continue;
+        }
         let path = entry.path();
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str == "target"
-            || rel_str.starts_with("target/")
-            || rel_str == "src/runner/script.mbt"
+        if rel_str == "src/runner/script.mbt"
+            || rel_str == "src/runner/pkg.generated.mbti"
         {
             continue;
         }
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_workspace_files(&path, root, out);
-        } else if path.is_file() {
+        } else if ft.is_file() {
             out.push(path);
         }
     }
@@ -1075,12 +1084,12 @@ fn compute_workspace_fingerprint(workspace_dir: &Path) -> String {
     let mut files = Vec::new();
     for manifest in ["moon.mod", "moon.mod.json"] {
         let p = workspace_dir.join(manifest);
-        if p.is_file() {
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
             files.push(p);
         }
     }
     let src_dir = workspace_dir.join("src");
-    if src_dir.is_dir() {
+    if fs::symlink_metadata(&src_dir).is_ok_and(|m| m.is_dir()) {
         collect_workspace_files(&src_dir, workspace_dir, &mut files);
     }
     files.sort();

@@ -15,6 +15,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 )
 
@@ -160,6 +161,7 @@ type CodeModeExecResult struct {
 
 // CodeModeEngine wraps a native warm MoonBit static check + JIT .cwasm engine.
 type CodeModeEngine struct {
+	mu  sync.RWMutex
 	ptr *C.SongBoxCodeMode
 }
 
@@ -340,6 +342,7 @@ type PoolMetrics struct {
 
 // Pool wraps a native Rust + Wasmtime SandboxPool handle.
 type Pool struct {
+	mu  sync.RWMutex
 	ptr *C.SongBoxPool
 }
 
@@ -376,15 +379,25 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 	return &Pool{ptr: ptr}, nil
 }
 
-func (p *Pool) checkOpen() error {
-	if p == nil || p.ptr == nil {
+func (p *Pool) rlockOpen() error {
+	if p == nil {
+		return errors.New("songbox: pool is closed or nil")
+	}
+	p.mu.RLock()
+	if p.ptr == nil {
+		p.mu.RUnlock()
 		return errors.New("songbox: pool is closed or nil")
 	}
 	return nil
 }
 
-func (c *CodeModeEngine) checkOpen() error {
-	if c == nil || c.ptr == nil {
+func (c *CodeModeEngine) rlockOpen() error {
+	if c == nil {
+		return errors.New("songbox: codemode engine is closed or nil")
+	}
+	c.mu.RLock()
+	if c.ptr == nil {
+		c.mu.RUnlock()
 		return errors.New("songbox: codemode engine is closed or nil")
 	}
 	return nil
@@ -392,18 +405,27 @@ func (c *CodeModeEngine) checkOpen() error {
 
 // Close destroys the underlying native SandboxPool.
 func (p *Pool) Close() {
-	if p == nil || p.ptr == nil {
+	if p == nil {
 		return
 	}
-	C.songbox_pool_destroy(p.ptr)
+	p.mu.Lock()
+	ptr := p.ptr
 	p.ptr = nil
+	p.mu.Unlock()
+	if ptr == nil {
+		return
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.songbox_pool_destroy(ptr)
 }
 
 // CreateEnvs creates `count` live CoW environments sharing the mmap'd .cwasm module.
 func (p *Pool) CreateEnvs(count uint64, baseSeed uint64, initConfigJSON string) ([]uint64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if initConfigJSON == "" {
 		initConfigJSON = "{}"
 	}
@@ -424,9 +446,10 @@ func (p *Pool) CreateEnvs(count uint64, baseSeed uint64, initConfigJSON string) 
 
 // ResetBatch resets a batch of environments in parallel.
 func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 && len(seeds) == 0 && len(configs) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -473,9 +496,10 @@ func (p *Pool) ResetBatch(envIDs []uint64, seeds []uint64, configs []string) ([]
 
 // StepBatch runs parallel vectorized steps across multiple environments.
 func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, fuelBudget uint64) ([]StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 && len(actions) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -517,9 +541,10 @@ func (p *Pool) StepBatch(envIDs []uint64, actions []string, transactional bool, 
 
 // StepBatchSameAction broadcasts one action JSON across raw uint64 envIDs without marshaling ID/action arrays.
 func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transactional bool, fuelBudget uint64) ([]StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -551,9 +576,10 @@ func (p *Pool) StepBatchSameAction(envIDs []uint64, actionJSON string, transacti
 
 // Step runs a single non-transactional step against envID.
 func (p *Pool) Step(envID uint64, actionJSON string, fuelBudget uint64) (StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return StepOutcome{}, err
 	}
+	defer p.mu.RUnlock()
 	cAct := C.CString(actionJSON)
 	defer C.free(unsafe.Pointer(cAct))
 	runtime.LockOSThread()
@@ -571,9 +597,10 @@ func (p *Pool) Step(envID uint64, actionJSON string, fuelBudget uint64) (StepOut
 
 // StepTransactional runs a single step with automatic microsecond rollback on trap.
 func (p *Pool) StepTransactional(envID uint64, actionJSON string, fuelBudget uint64) (StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return StepOutcome{}, err
 	}
+	defer p.mu.RUnlock()
 	cAct := C.CString(actionJSON)
 	defer C.free(unsafe.Pointer(cAct))
 	runtime.LockOSThread()
@@ -598,9 +625,10 @@ type StepOptions struct {
 
 // StepWithOptions executes a single step with explicit transactional, fuel, and epoch deadline settings.
 func (p *Pool) StepWithOptions(envID uint64, actionJSON string, opts StepOptions) (StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return StepOutcome{}, err
 	}
+	defer p.mu.RUnlock()
 	cAct := C.CString(actionJSON)
 	defer C.free(unsafe.Pointer(cAct))
 	txFlag := C.int32_t(0)
@@ -629,9 +657,10 @@ func (p *Pool) StepWithOptions(envID uint64, actionJSON string, opts StepOptions
 
 // StepBatchWithOptions runs parallel vectorized steps with explicit transactional, fuel, and epoch deadline settings.
 func (p *Pool) StepBatchWithOptions(envIDs []uint64, actions []string, opts StepOptions) ([]StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 && len(actions) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -680,9 +709,10 @@ func (p *Pool) StepBatchWithOptions(envIDs []uint64, actions []string, opts Step
 
 // StepBatchSameActionWithOptions broadcasts one action JSON with explicit transactional, fuel, and epoch deadline settings.
 func (p *Pool) StepBatchSameActionWithOptions(envIDs []uint64, actionJSON string, opts StepOptions) ([]StepOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 {
 		return []StepOutcome{}, nil
 	}
@@ -715,9 +745,10 @@ func (p *Pool) StepBatchSameActionWithOptions(envIDs []uint64, actionJSON string
 
 // Snapshot captures an atomic (Memory, Globals, HostCtx) TripletSnapshot.
 func (p *Pool) Snapshot(envID uint64) (uint64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	id := uint64(C.songbox_snapshot(p.ptr, C.uint64_t(envID)))
@@ -729,9 +760,10 @@ func (p *Pool) Snapshot(envID uint64) (uint64, error) {
 
 // Fork spawns a new environment from a snapshot ID.
 func (p *Pool) Fork(snapshotID uint64, seedOffset *uint64) (uint64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	hasOffset := C.int32_t(0)
 	offset := C.uint64_t(0)
 	if seedOffset != nil {
@@ -749,9 +781,10 @@ func (p *Pool) Fork(snapshotID uint64, seedOffset *uint64) (uint64, error) {
 
 // ForkN spawns `count` sibling environments from a snapshot ID in one call.
 func (p *Pool) ForkN(snapshotID uint64, count uint64, seedOffset *uint64) ([]uint64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	hasOffset := C.int32_t(0)
 	offset := C.uint64_t(0)
 	if seedOffset != nil {
@@ -773,9 +806,10 @@ func (p *Pool) ForkN(snapshotID uint64, count uint64, seedOffset *uint64) ([]uin
 
 // Rollback restores an environment to a previously captured snapshot.
 func (p *Pool) Rollback(envID uint64, snapshotID uint64) error {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	rc := C.songbox_rollback(p.ptr, C.uint64_t(envID), C.uint64_t(snapshotID))
@@ -787,9 +821,10 @@ func (p *Pool) Rollback(envID uint64, snapshotID uint64) error {
 
 // StateHash returns the O(1) BLAKE3 canonical state hash hex string.
 func (p *Pool) StateHash(envID uint64) (string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return "", err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_state_hash(p.ptr, C.uint64_t(envID))
@@ -801,9 +836,10 @@ func (p *Pool) StateHash(envID uint64) (string, error) {
 
 // MemoryHash returns the BLAKE3 raw linear memory, globals, and host context hash hex string.
 func (p *Pool) MemoryHash(envID uint64) (string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return "", err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_memory_hash(p.ptr, C.uint64_t(envID))
@@ -816,9 +852,10 @@ func (p *Pool) MemoryHash(envID uint64) (string, error) {
 // ReadMemFS reads a file from envID's copy-on-write MemFS.
 // Returns (bytes, true, nil) when found (including empty files) or (nil, false, nil) when absent.
 func (p *Pool) ReadMemFS(envID uint64, path string) ([]byte, bool, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, false, err
 	}
+	defer p.mu.RUnlock()
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	var outLen C.size_t
@@ -844,9 +881,10 @@ func (p *Pool) ReadMemFS(envID uint64, path string) ([]byte, bool, error) {
 
 // WriteMemFS writes a file into envID's copy-on-write MemFS.
 func (p *Pool) WriteMemFS(envID uint64, path string, data []byte) (bool, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return false, err
 	}
+	defer p.mu.RUnlock()
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	var ptr *C.uint8_t
@@ -864,9 +902,10 @@ func (p *Pool) WriteMemFS(envID uint64, path string, data []byte) (bool, error) 
 
 // DrainOutbox drains and returns all committed outbox events for envID.
 func (p *Pool) DrainOutbox(envID uint64) ([]OutboxEvent, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_drain_outbox(p.ptr, C.uint64_t(envID))
@@ -882,9 +921,10 @@ func (p *Pool) DrainOutbox(envID uint64) ([]OutboxEvent, error) {
 
 // DrainTrajectories drains and returns all buffered trajectory telemetry records.
 func (p *Pool) DrainTrajectories() ([]TrajectoryRecord, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_drain_trajectories(p.ptr)
@@ -900,9 +940,10 @@ func (p *Pool) DrainTrajectories() ([]TrajectoryRecord, error) {
 
 // ExportTrajectoriesJSONL writes all buffered trajectory records as JSONL to path.
 func (p *Pool) ExportTrajectoriesJSONL(path string) (int64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	runtime.LockOSThread()
@@ -916,9 +957,10 @@ func (p *Pool) ExportTrajectoriesJSONL(path string) (int64, error) {
 
 // ExportATIFJSON exports one environment's full episode history as Harbor ATIF-v1.6 JSON.
 func (p *Pool) ExportATIFJSON(envID uint64, opts *AtifExportOptions) (string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return "", err
 	}
+	defer p.mu.RUnlock()
 	var cOpts *C.char
 	if opts != nil {
 		b, err := json.Marshal(opts)
@@ -952,9 +994,10 @@ func (p *Pool) ExportATIF(envID uint64, opts *AtifExportOptions) (AtifTrajectory
 
 // ExportATIFBatch exports multiple environments' episode histories as typed AtifTrajectory values.
 func (p *Pool) ExportATIFBatch(envIDs []uint64, opts *AtifExportOptions) ([]AtifTrajectory, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 {
 		return []AtifTrajectory{}, nil
 	}
@@ -988,9 +1031,10 @@ func (p *Pool) ExportATIFBatch(envIDs []uint64, opts *AtifExportOptions) ([]Atif
 
 // SaveATIF writes one environment's Harbor ATIF-v1.6 trajectory as pretty JSON; returns step count.
 func (p *Pool) SaveATIF(envID uint64, path string, opts *AtifExportOptions) (int64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	cPath := C.CString(path)
 	defer C.free(unsafe.Pointer(cPath))
 	var cOpts *C.char
@@ -1013,9 +1057,10 @@ func (p *Pool) SaveATIF(envID uint64, path string, opts *AtifExportOptions) (int
 
 // ExportATIFJSONL writes multiple environments' Harbor ATIF-v1.6 trajectories as JSONL.
 func (p *Pool) ExportATIFJSONL(envIDs []uint64, path string, opts *AtifExportOptions) (int64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	if envIDs == nil {
 		envIDs = []uint64{}
 	}
@@ -1047,9 +1092,10 @@ func (p *Pool) ExportATIFJSONL(envIDs []uint64, path string, opts *AtifExportOpt
 
 // Telemetry returns a typed snapshot of pool telemetry counters.
 func (p *Pool) Telemetry() (TelemetrySnapshot, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return TelemetrySnapshot{}, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_telemetry_snapshot(p.ptr)
@@ -1078,9 +1124,10 @@ func (p *Pool) Metrics() (PoolMetrics, error) {
 
 // StateHashBatch computes BLAKE3 canonical state hashes for a batch of environments in parallel.
 func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 {
 		return []string{}, nil
 	}
@@ -1105,9 +1152,10 @@ func (p *Pool) StateHashBatch(envIDs []uint64) ([]string, error) {
 
 // Evaluate invokes the co-located guest_verify evaluator in linear memory.
 func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return EvalOutcome{}, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_evaluate(p.ptr, C.uint64_t(envID))
@@ -1123,9 +1171,10 @@ func (p *Pool) Evaluate(envID uint64) (EvalOutcome, error) {
 
 // EvaluateBatch runs co-located guest_verify across multiple environments in parallel.
 func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 {
 		return []EvalOutcome{}, nil
 	}
@@ -1150,9 +1199,10 @@ func (p *Pool) EvaluateBatch(envIDs []uint64) ([]EvalOutcome, error) {
 
 // RegisterHTTPStub registers a semantic HTTP stub response on the deterministic host bus.
 func (p *Pool) RegisterHTTPStub(endpoint string, queryJSON string, responseJSON string) error {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return err
 	}
+	defer p.mu.RUnlock()
 	cEp := C.CString(endpoint)
 	cQuery := C.CString(queryJSON)
 	cResp := C.CString(responseJSON)
@@ -1170,9 +1220,10 @@ func (p *Pool) RegisterHTTPStub(endpoint string, queryJSON string, responseJSON 
 
 // SnapshotStats returns adaptive CoW memory deduplication metrics for a snapshot ID.
 func (p *Pool) SnapshotStats(snapshotID uint64) (SnapshotStats, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return SnapshotStats{}, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_snapshot_stats(p.ptr, C.uint64_t(snapshotID))
@@ -1188,9 +1239,10 @@ func (p *Pool) SnapshotStats(snapshotID uint64) (SnapshotStats, error) {
 
 // RemoveEnv releases one environment handle from the sharded pool table.
 func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return false, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	rc := C.songbox_remove_env(p.ptr, C.uint64_t(envID))
@@ -1202,9 +1254,10 @@ func (p *Pool) RemoveEnv(envID uint64) (bool, error) {
 
 // RemoveEnvs releases a batch of environment handles in shard-grouped order.
 func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	if len(envIDs) == 0 {
 		return 0, nil
 	}
@@ -1225,9 +1278,10 @@ func (p *Pool) RemoveEnvs(envIDs []uint64) (int64, error) {
 
 // RemoveSnapshot releases a stored snapshot handle from the sharded snapshot table.
 func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return false, err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	rc := C.songbox_remove_snapshot(p.ptr, C.uint64_t(snapshotID))
@@ -1239,9 +1293,10 @@ func (p *Pool) RemoveSnapshot(snapshotID uint64) (bool, error) {
 
 // ExportSnapshot serializes a snapshot as a sparse zero-suppressed SBSN v1 binary blob.
 func (p *Pool) ExportSnapshot(snapshotID uint64) ([]byte, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return nil, err
 	}
+	defer p.mu.RUnlock()
 	var outLen C.size_t
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -1258,9 +1313,10 @@ func (p *Pool) ExportSnapshot(snapshotID uint64) ([]byte, error) {
 
 // ImportSnapshot validates and imports an SBSN v1 snapshot blob into this pool.
 func (p *Pool) ImportSnapshot(blob []byte) (uint64, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return 0, err
 	}
+	defer p.mu.RUnlock()
 	if len(blob) == 0 {
 		return 0, errors.New("songbox: empty snapshot blob")
 	}
@@ -1362,18 +1418,27 @@ func NewCodeModeEngine(cfg CodeModeConfig) (*CodeModeEngine, error) {
 
 // Close destroys the underlying native CodeModeEngine.
 func (c *CodeModeEngine) Close() {
-	if c == nil || c.ptr == nil {
+	if c == nil {
 		return
 	}
-	C.songbox_codemode_destroy(c.ptr)
+	c.mu.Lock()
+	ptr := c.ptr
 	c.ptr = nil
+	c.mu.Unlock()
+	if ptr == nil {
+		return
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.songbox_codemode_destroy(ptr)
 }
 
 // RegisterSymbols adds known identifiers for Levenshtein typo suggestions.
 func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
-	if err := c.checkOpen(); err != nil {
+	if err := c.rlockOpen(); err != nil {
 		return err
 	}
+	defer c.mu.RUnlock()
 	if len(symbols) == 0 {
 		return nil
 	}
@@ -1393,9 +1458,10 @@ func (c *CodeModeEngine) RegisterSymbols(symbols []string) error {
 
 // CheckAndDistill runs warm `moon check --output-json` and distills static errors.
 func (c *CodeModeEngine) CheckAndDistill(scriptSrc string) (DistilledDiagnostics, error) {
-	if err := c.checkOpen(); err != nil {
+	if err := c.rlockOpen(); err != nil {
 		return DistilledDiagnostics{}, err
 	}
+	defer c.mu.RUnlock()
 	cs := C.CString(scriptSrc)
 	defer C.free(unsafe.Pointer(cs))
 	runtime.LockOSThread()
@@ -1418,9 +1484,10 @@ func (c *CodeModeEngine) RunScriptJIT(scriptSrc string, param int32, fuelBudget 
 
 // RunScriptJITWithOptions compiles/promotes scriptSrc and executes skill_run(param) with explicit Fuel and EpochDeadlineMs limits.
 func (c *CodeModeEngine) RunScriptJITWithOptions(scriptSrc string, param int32, fuelBudget uint64, epochDeadlineMs uint64) (CodeModeExecResult, error) {
-	if err := c.checkOpen(); err != nil {
+	if err := c.rlockOpen(); err != nil {
 		return CodeModeExecResult{}, err
 	}
+	defer c.mu.RUnlock()
 	cs := C.CString(scriptSrc)
 	defer C.free(unsafe.Pointer(cs))
 	runtime.LockOSThread()
@@ -1444,17 +1511,19 @@ func (c *CodeModeEngine) RunScriptJITWithOptions(scriptSrc string, param int32, 
 
 // CachedSkillCount returns the number of JIT skills cached in memory.
 func (c *CodeModeEngine) CachedSkillCount() uint64 {
-	if c == nil || c.ptr == nil {
+	if err := c.rlockOpen(); err != nil {
 		return 0
 	}
+	defer c.mu.RUnlock()
 	return uint64(C.songbox_codemode_cached_count(c.ptr))
 }
 
 // HandleMCPRPC serves one MCP JSON-RPC 2.0 request against a sandboxed env.
 func (p *Pool) HandleMCPRPC(skillDir string, envID uint64, requestJSON string, fuelBudget uint64) (string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return "", err
 	}
+	defer p.mu.RUnlock()
 	cDir := C.CString(skillDir)
 	cReq := C.CString(requestJSON)
 	defer C.free(unsafe.Pointer(cDir))
@@ -1470,9 +1539,10 @@ func (p *Pool) HandleMCPRPC(skillDir string, envID uint64, requestJSON string, f
 
 // HandleMCPRPCWithOptions serves one MCP JSON-RPC 2.0 request with explicit Fuel and EpochDeadlineMs limits.
 func (p *Pool) HandleMCPRPCWithOptions(skillDir string, envID uint64, requestJSON string, opts StepOptions) (string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return "", err
 	}
+	defer p.mu.RUnlock()
 	cDir := C.CString(skillDir)
 	cReq := C.CString(requestJSON)
 	defer C.free(unsafe.Pointer(cDir))
@@ -1495,9 +1565,10 @@ func (p *Pool) HandleMCPRPCWithOptions(skillDir string, envID uint64, requestJSO
 
 // MetricsJSON returns pool and OpenTelemetry metrics as JSON.
 func (p *Pool) MetricsJSON() (string, error) {
-	if err := p.checkOpen(); err != nil {
+	if err := p.rlockOpen(); err != nil {
 		return "", err
 	}
+	defer p.mu.RUnlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	raw := C.songbox_pool_metrics(p.ptr)

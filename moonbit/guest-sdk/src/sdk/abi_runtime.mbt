@@ -219,6 +219,11 @@ pub fn write_output_bytes(
   bytes : Bytes,
   prune_branch? : Bool = false,
 ) -> Int32 {
+  if staged_overflow_slice.val is None &&
+    staged_overflow_out.val is None &&
+    bytes.length() > OUT_BUF_CAP {
+    return commit_overflow_bytes(status, bytes, prune_branch=prune_branch)
+  }
   let n = write_bytes_prefix_to_mem(OUT_BUF_BASE, bytes, OUT_BUF_CAP)
   commit_mmio_output(status, n, prune_branch=prune_branch)
 }

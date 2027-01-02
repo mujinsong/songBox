@@ -949,4 +949,120 @@ def test_round22_fork_prefix_last_chaining_across_snapshot_and_prefix_guard(tmp_
         )
 
 
+def test_round24_ecommerce_missing_ticket_vip_goal_and_fork_b_seed_offset(tmp_path: Path) -> None:
+    """Missing ticket_submitted classifies as missing_resolution, vip_large_refund enforces submission, and Branch B records its exact seed_offset."""
+    from songbox.eval import run_declarative_selfcheck
+
+    spec_path = resolve_builtin_spec_path("ecommerce")
+    out_wasm = tmp_path / "ecom_r24.wasm"
+    skill_dir = tmp_path / "ecom_r24_skill"
+    build_wasm_from_file(
+        spec_path,
+        out_wasm,
+        cache_dir=tmp_path / "r24_builder_cache",
+        skill_dir=skill_dir,
+    )
+    with SandboxPool(
+        out_wasm,
+        cache_dir=tmp_path / "r24_ecom_pool",
+        skill_dir=skill_dir,
+        num_workers=2,
+    ) as ecom_pool:
+        sc = run_declarative_selfcheck(
+            ecom_pool,
+            [
+                {
+                    "case_id": "std_no_ticket",
+                    "scenario": "standard_refund",
+                    "steps": [
+                        {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "2468"}},
+                        {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 12000}},
+                    ],
+                    "expected_business_pass": False,
+                    "expected_failure_category": "missing_resolution",
+                    "expected_failed_assertion": "ticket_submitted",
+                },
+                {
+                    "case_id": "vip_no_ticket",
+                    "scenario": "vip_large_refund",
+                    "steps": [
+                        {"action": "verify_identity", "args": {"user_id": "USR-1", "pin": "9999"}},
+                        {"action": "approve_high_value_refund", "args": {"order_id": "ORD-100", "note": "vip"}},
+                        {"action": "issue_refund", "args": {"order_id": "ORD-100", "amount_cents": 75000}},
+                    ],
+                    "expected_business_pass": False,
+                    "expected_goal_passed": False,
+                    "expected_failure_category": "missing_resolution",
+                    "expected_failed_assertion": "ticket_submitted",
+                },
+            ],
+            env_name="ecommerce",
+            seed=42,
+        )
+        assert sc["selfcheck_passed_count"] == 2
+        assert sc["cases"][0]["failure_category"] == "missing_resolution"
+        assert sc["cases"][1]["failure_category"] == "missing_resolution"
+        assert sc["cases"][1]["goal_passed"] is False
+
+    with SandboxPool.from_builtin("finrisk", cache_dir=tmp_path / "r24_fr_pool", num_workers=2) as fr_pool:
+        fk = run_finrisk_fork_comparison(fr_pool, seed=42, branch_seed_offset=100)
+        assert fk["branches"]["A"]["seed_offset"] == 100
+        assert fk["branches"]["B"]["seed_offset"] == 200
+        assert fk["branches"]["C"]["seed_offset"] == 100
+
+
+def test_round25_cli_build_parser_leading_flags_and_native_stub_mcp_encoding(tmp_path: Path, capsys) -> None:
+    """`python -m songbox build` exposes --help, accepts leading flags and redundant `build build`, and native stub/MCP encoding accepts dicts/lists."""
+    from songbox.cli import main as cli_main
+
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["build", "--help"])
+    assert exc.value.code == 0
+    help_out = capsys.readouterr().out
+    assert "--output" in help_out
+    assert "--no-opt" in help_out
+
+    spec_path = resolve_builtin_spec_path("ecommerce")
+    bcache = tmp_path / "r25_bcache"
+    w1 = tmp_path / "r25_leading.wasm"
+    w2 = tmp_path / "r25_dup_cmd.wasm"
+    assert cli_main(["build", "-o", str(w1), str(spec_path), "--cache-dir", str(bcache)]) == 0
+    assert w1.is_file() and w1.stat().st_size > 0
+    assert cli_main(["build", "build", str(spec_path), "-o", str(w2), "--cache-dir", str(bcache)]) == 0
+    assert w2.is_file() and w2.stat().st_size > 0
+
+    artifact = resolve_builtin_env("finrisk")
+    with SandboxPool.from_builtin("finrisk", cache_dir=tmp_path / "r25_pool", num_workers=2) as pool:
+        pool.register_http_stub(
+            "/risk/detail",
+            {"tier": "gold", "account_id": "ACC-1001"},
+            {"risk_tier": "low", "flag": "native_dict_stub"},
+        )
+        env_id = pool.create_envs(1, base_seed=25)[0]
+        kyc = pool.step_transactional(env_id, {"action": "verify_kyc", "args": {"user_id": "USR-1001", "kyc_pin": "4829"}})
+        assert kyc.status == 0
+        detail = pool.step_transactional(env_id, {"action": "get_account_risk_detail", "args": {"account_id": "ACC-1001"}})
+        assert detail.status == 0
+        assert detail.response["data"]["risk_stub"]["flag"] == "native_dict_stub"
+
+        rpc = pool.handle_mcp_rpc(
+            artifact.skill_dir,
+            env_id,
+            [
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "lookup_customer", "arguments": {"user_id": "USR-1001"}},
+                },
+            ],
+        )
+        assert isinstance(rpc, list) and len(rpc) == 2
+        assert rpc[0]["id"] == 1
+        assert rpc[1]["result"]["isError"] is False
+
+
+
+
 
